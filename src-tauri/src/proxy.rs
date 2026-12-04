@@ -1,6 +1,7 @@
 use crate::host::{
-    configure_hidden_command, find_easytier_core, unix_now, HandshakeResponse, HostManager,
-    HANDSHAKE_PORT, MOONLIGHT_HTTPS_PORT, MOONLIGHT_WS_PORT,
+    build_direct_http_client, configure_hidden_command, find_easytier_core, is_process_elevated,
+    resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager, HANDSHAKE_PORT,
+    MOONLIGHT_HTTPS_PORT, MOONLIGHT_WS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake};
 use rand::Rng;
@@ -136,8 +137,27 @@ async fn spawn_easytier_client(
     network_secret: &str,
     bootstrap_peers: &[String],
 ) -> Result<(Child, u16, u16), String> {
-    // Try full TUN mode first for lowest latency WebRTC UDP
-    match try_spawn_client(
+    let elevated = is_process_elevated().await;
+    if elevated {
+        if let Ok(child) = try_spawn_client(
+            et_bin,
+            instance_name,
+            client_ip,
+            target_ip,
+            network_name,
+            network_secret,
+            bootstrap_peers,
+            None,
+        )
+        .await
+        {
+            return Ok((child, 0, 0));
+        }
+    }
+
+    let fwd_hs = free_loopback_port()?;
+    let fwd_https = free_loopback_port()?;
+    let child = try_spawn_client(
         et_bin,
         instance_name,
         client_ip,
@@ -145,28 +165,10 @@ async fn spawn_easytier_client(
         network_name,
         network_secret,
         bootstrap_peers,
-        None,
+        Some((fwd_hs, fwd_https)),
     )
-    .await
-    {
-        Ok(child) => Ok((child, 0, 0)),
-        Err(_) => {
-            let fwd_hs = free_loopback_port()?;
-            let fwd_https = free_loopback_port()?;
-            let child = try_spawn_client(
-                et_bin,
-                instance_name,
-                client_ip,
-                target_ip,
-                network_name,
-                network_secret,
-                bootstrap_peers,
-                Some((fwd_hs, fwd_https)),
-            )
-            .await?;
-            Ok((child, fwd_hs, fwd_https))
-        }
-    }
+    .await?;
+    Ok((child, fwd_hs, fwd_https))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -182,19 +184,25 @@ async fn try_spawn_client(
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
+    let cidr_ip = format!("{client_ip}/24");
     cmd.args([
         "--instance-name",
         instance_name,
         "--rpc-portal",
         "127.0.0.1:0",
         "-i",
-        client_ip,
+        &cidr_ip,
         "--network-name",
         network_name,
         "--network-secret",
         network_secret,
         "--latency-first",
-        "--enable-ipv6",
+        "--bind-device",
+        "true",
+        "-l",
+        "udp://0.0.0.0:0",
+        "-l",
+        "udp://[::]:0",
     ]);
     for p in bootstrap_peers {
         cmd.arg("-p").arg(p);
@@ -207,16 +215,28 @@ async fn try_spawn_client(
             &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
             "--port-forward",
             &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
-            "--port-forward",
-            &format!("tcp://127.0.0.1:{MOONLIGHT_WS_PORT}/{target_ip}:{MOONLIGHT_WS_PORT}"),
-            "--port-forward",
-            &format!("udp://127.0.0.1:48550/{target_ip}:48550"),
         ]);
+        if std::net::TcpListener::bind(("127.0.0.1", MOONLIGHT_WS_PORT)).is_ok() {
+            cmd.args([
+                "--port-forward",
+                &format!("tcp://127.0.0.1:{MOONLIGHT_WS_PORT}/{target_ip}:{MOONLIGHT_WS_PORT}"),
+            ]);
+        }
+        for udp_port in [48550u16, 3478u16] {
+            if std::net::UdpSocket::bind(("127.0.0.1", udp_port)).is_ok() {
+                cmd.args([
+                    "--port-forward",
+                    &format!("udp://127.0.0.1:{udp_port}/{target_ip}:{udp_port}"),
+                ]);
+            }
+        }
     }
     let mut child = cmd.spawn().map_err(|e| format!("启动客户端 EasyTier 失败: {e}"))?;
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("EasyTier exited with {status}"));
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("EasyTier exited with {status}"));
+        }
     }
     Ok(child)
 }
@@ -235,6 +255,7 @@ pub async fn connect_to_remote(
     }
 
     let et_bin = find_easytier_core(app).ok_or_else(|| "未找到 EasyTier 核心程序".to_string())?;
+    let resolved_peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
     let salt: u8 = rand::thread_rng().gen();
     let client_ip = creds.controller_ip(salt);
     let label = format!("session-{}", &creds.device_id);
@@ -250,7 +271,7 @@ pub async fn connect_to_remote(
         &creds.host_ip,
         &creds.network_name,
         &creds.network_secret,
-        &cfg.bootstrap_peers,
+        &resolved_peers,
     )
     .await?;
 
@@ -260,10 +281,7 @@ pub async fn connect_to_remote(
         format!("{}:{HANDSHAKE_PORT}", creds.host_ip)
     };
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http_client = build_direct_http_client(Duration::from_secs(3))?;
 
     let mut hs_resp: Option<HandshakeResponse> = None;
     for _ in 0..20 {

@@ -16,6 +16,7 @@ export interface UiState {
   tun_mode: "tun" | "no-tun" | string;
   host_ip: string;
   p2p_active: boolean;
+  relay_online?: boolean;
   access_pin: string;
   bootstrap_peers: string[];
   recent_peers: RecentPeer[];

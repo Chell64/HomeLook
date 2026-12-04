@@ -1,12 +1,16 @@
 use crate::protocol::{
     clean_device_id, derive_mesh_credentials, generate_device_id, generate_passcode,
-    verify_handshake, DEFAULT_BOOTSTRAP_PEERS,
+    is_fake_ip, is_usable_public_ip, sanitize_bootstrap_peers, verify_handshake,
+    DEFAULT_BOOTSTRAP_PEERS,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -61,6 +65,7 @@ pub struct UiState {
     pub tun_mode: String,
     pub host_ip: String,
     pub p2p_active: bool,
+    pub relay_online: bool,
     pub access_pin: String,
     pub bootstrap_peers: Vec<String>,
     pub recent_peers: Vec<RecentPeer>,
@@ -84,7 +89,9 @@ pub struct HostManager {
     moonlight_child: Option<Child>,
     host_status: String,
     tun_mode: String,
+    rpc_port: u16,
     p2p_active: bool,
+    relay_online: bool,
     access_pin: String,
     cert_sha256: String,
     last_error: Option<String>,
@@ -111,9 +118,7 @@ impl HostManager {
         if config.passcode.trim().len() < 4 {
             config.passcode = generate_passcode();
         }
-        if config.bootstrap_peers.is_empty() {
-            config.bootstrap_peers = DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| s.to_string()).collect();
-        }
+        config.bootstrap_peers = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
 
         let mgr = Self {
             config,
@@ -123,7 +128,9 @@ impl HostManager {
             moonlight_child: None,
             host_status: "stopped".to_string(),
             tun_mode: "tun".to_string(),
+            rpc_port: HOST_RPC_PORT,
             p2p_active: false,
+            relay_online: false,
             access_pin: String::new(),
             cert_sha256: String::new(),
             last_error: None,
@@ -151,6 +158,7 @@ impl HostManager {
             tun_mode: self.tun_mode.clone(),
             host_ip,
             p2p_active: self.p2p_active,
+            relay_online: self.relay_online,
             access_pin: self.access_pin.clone(),
             bootstrap_peers: self.config.bootstrap_peers.clone(),
             recent_peers: self.config.recent_peers.clone(),
@@ -176,11 +184,7 @@ impl HostManager {
     }
 
     pub fn set_bootstrap_peers(&mut self, peers: Vec<String>) {
-        self.config.bootstrap_peers = if peers.is_empty() {
-            DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| s.to_string()).collect()
-        } else {
-            peers
-        };
+        self.config.bootstrap_peers = sanitize_bootstrap_peers(peers);
         self.save_sync();
     }
 
@@ -208,6 +212,7 @@ impl HostManager {
         }
         self.host_status = "stopped".to_string();
         self.p2p_active = false;
+        self.relay_online = false;
     }
 }
 
@@ -224,8 +229,192 @@ pub fn configure_hidden_command(cmd: &mut Command) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("NO_PROXY", "*").env("no_proxy", "*");
+}
+
+pub fn build_direct_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn pick_rpc_port(preferred: u16) -> u16 {
+    if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        preferred
+    } else if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        l.local_addr().map(|a| a.port()).unwrap_or(preferred)
+    } else {
+        preferred
+    }
+}
+
+pub async fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("fltMC.exe");
+        configure_hidden_command(&mut cmd);
+        cmd.output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
     #[cfg(not(windows))]
-    let _ = cmd;
+    {
+        let mut cmd = Command::new("id");
+        cmd.arg("-u");
+        configure_hidden_command(&mut cmd);
+        cmd.output()
+            .await
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
+    }
+}
+
+async fn doh_resolve_ipv4(client: &reqwest::Client, host: &str) -> Option<Vec<IpAddr>> {
+    for endpoint in ["https://223.5.5.5/resolve", "https://223.6.6.6/resolve"] {
+        let url = format!("{endpoint}?name={host}&type=A");
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            continue;
+        };
+        let status = val.get("Status").and_then(|s| s.as_u64()).unwrap_or(1);
+        if status == 3 {
+            // Authoritative NXDOMAIN; do not fall back to poisoned Fake-IP OS resolver
+            return Some(Vec::new());
+        }
+        if status == 0 {
+            let mut ips = Vec::new();
+            if let Some(answers) = val.get("Answer").and_then(|a| a.as_array()) {
+                for ans in answers {
+                    if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
+                        continue;
+                    }
+                    if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
+                        if let Ok(ip) = data.parse::<IpAddr>() {
+                            if is_usable_public_ip(ip) {
+                                ips.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(ips);
+        }
+    }
+    None
+}
+
+pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
+    let doh_client = build_direct_http_client(Duration::from_millis(2500)).ok();
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_unique = |uri: String| {
+        if seen.insert(uri.clone()) {
+            resolved.push(uri);
+        }
+    };
+
+    for raw in peers {
+        let peer = raw.trim();
+        if peer.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = url::Url::parse(peer) else {
+            push_unique(peer.to_string());
+            continue;
+        };
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let Some(host_str) = parsed.host_str() else {
+            push_unique(peer.to_string());
+            continue;
+        };
+        let raw_socket_scheme = matches!(scheme.as_str(), "tcp" | "udp" | "quic" | "wg" | "faketcp");
+        if !raw_socket_scheme {
+            push_unique(peer.to_string());
+            continue;
+        }
+        let Some(port) = parsed.port() else {
+            push_unique(peer.to_string());
+            continue;
+        };
+
+        let clean_host = host_str.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            if !is_fake_ip(ip) && !ip.is_unspecified() && !ip.is_loopback() {
+                push_unique(peer.to_string());
+            }
+            continue;
+        }
+
+        let mut resolved_for_host = false;
+        if let Some(ref client) = doh_client {
+            if let Some(ips) = doh_resolve_ipv4(client, clean_host).await {
+                for ip in ips.into_iter().take(2) {
+                    push_unique(format!("{scheme}://{ip}:{port}"));
+                }
+                resolved_for_host = true;
+            }
+        }
+
+        if !resolved_for_host {
+            if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    if !is_fake_ip(ip) && !ip.is_unspecified() && !ip.is_loopback() {
+                        match ip {
+                            IpAddr::V4(v4) => push_unique(format!("{scheme}://{v4}:{port}")),
+                            IpAddr::V6(v6) => push_unique(format!("{scheme}://[{v6}]:{port}")),
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        peers.to_vec()
+    } else {
+        resolved
+    }
+}
+
+fn prepare_moonlightweb_config(mw_cfg: &Path) {
+    let mut map: Map<String, Value> = std::fs::read_to_string(mw_cfg)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    map.insert("http_port".to_string(), json!(MOONLIGHT_HTTP_PORT));
+    map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
+    map.insert("internet_access_enabled".to_string(), json!(false));
+    map.insert("update_relay_enabled".to_string(), json!(false));
+    map.insert("setup_completed".to_string(), json!(true));
+    map.remove("public_ip");
+
+    if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
+        let _ = std::fs::write(mw_cfg, pretty);
+    }
 }
 
 fn resource_candidates(app: &AppHandle, rel: &str) -> Vec<PathBuf> {
@@ -377,11 +566,12 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         }
     };
 
-    // 1. Start MoonlightWeb
+    // 1. Start MoonlightWeb (force local-only config before spawn to prevent proxy STUN/UPnP)
     let mw_dir = app_data_dir.join("moonlightweb");
     let _ = std::fs::create_dir_all(&mw_dir);
     let mw_cfg = mw_dir.join("settings.json");
     let mw_log = mw_dir.join("server.log");
+    prepare_moonlightweb_config(&mw_cfg);
 
     let mut mw_ok = false;
     if let Some(mw_bin) = find_moonlightweb(app) {
@@ -417,22 +607,64 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         mgr.last_error = Some("未找到 MoonlightWeb 核心程序".to_string());
     }
 
-    // 2. Start EasyTier Host (try TUN first, fall back to --no-tun --use-smoltcp)
-    let mut et_mode = "tun".to_string();
+    // 2. Resolve bootstrap peers via Direct DoH (bypassing Fake-IP DNS) and start EasyTier Host
+    let resolved_peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
+    let elevated = is_process_elevated().await;
+    let rpc_port = pick_rpc_port(HOST_RPC_PORT);
+    let mut et_mode = if elevated { "tun" } else { "no-tun" }.to_string();
     let mut et_child_opt = None;
+
     if let Some(et_bin) = find_easytier_core(app) {
-        match spawn_easytier_host(&et_bin, &creds.host_ip, &creds.network_name, &creds.network_secret, &cfg.bootstrap_peers, false).await {
-            Ok(child) => {
-                et_child_opt = Some(child);
-            }
-            Err(_) => {
-                et_mode = "no-tun".to_string();
-                match spawn_easytier_host(&et_bin, &creds.host_ip, &creds.network_name, &creds.network_secret, &cfg.bootstrap_peers, true).await {
-                    Ok(child) => et_child_opt = Some(child),
-                    Err(e) => {
-                        let mut mgr = state.lock().await;
-                        mgr.last_error = Some(format!("启动 EasyTier 失败: {e}"));
+        if elevated {
+            match spawn_easytier_host(
+                &et_bin,
+                rpc_port,
+                &creds.host_ip,
+                &creds.network_name,
+                &creds.network_secret,
+                &resolved_peers,
+                false,
+            )
+            .await
+            {
+                Ok(child) => et_child_opt = Some(child),
+                Err(_) => {
+                    et_mode = "no-tun".to_string();
+                    match spawn_easytier_host(
+                        &et_bin,
+                        rpc_port,
+                        &creds.host_ip,
+                        &creds.network_name,
+                        &creds.network_secret,
+                        &resolved_peers,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(child) => et_child_opt = Some(child),
+                        Err(e) => {
+                            let mut mgr = state.lock().await;
+                            mgr.last_error = Some(format!("启动 EasyTier 失败: {e}"));
+                        }
                     }
+                }
+            }
+        } else {
+            match spawn_easytier_host(
+                &et_bin,
+                rpc_port,
+                &creds.host_ip,
+                &creds.network_name,
+                &creds.network_secret,
+                &resolved_peers,
+                true,
+            )
+            .await
+            {
+                Ok(child) => et_child_opt = Some(child),
+                Err(e) => {
+                    let mut mgr = state.lock().await;
+                    mgr.last_error = Some(format!("启动 EasyTier 失败: {e}"));
                 }
             }
         }
@@ -445,6 +677,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         let mut mgr = state.lock().await;
         mgr.easytier_child = et_child_opt;
         mgr.tun_mode = et_mode;
+        mgr.rpc_port = rpc_port;
     }
 
     // 3. Probe MoonlightWeb TLS cert SHA-256 and PIN
@@ -466,9 +699,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
     }
 
     let mut mgr = state.lock().await;
-    if mgr.easytier_child.is_some() && mgr.moonlight_child.is_some() {
-        mgr.host_status = "ready".to_string();
-    } else if mgr.easytier_child.is_some() {
+    if mgr.easytier_child.is_some() {
         mgr.host_status = "ready".to_string();
     } else {
         mgr.host_status = "error".to_string();
@@ -478,6 +709,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
 
 async fn spawn_easytier_host(
     et_bin: &Path,
+    rpc_port: u16,
     host_ip: &str,
     network_name: &str,
     network_secret: &str,
@@ -486,41 +718,44 @@ async fn spawn_easytier_host(
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
+    let cidr_ip = format!("{host_ip}/24");
+    let rpc_addr = format!("127.0.0.1:{rpc_port}");
     cmd.args([
         "--instance-name",
         "homelook-host",
         "--rpc-portal",
-        &format!("127.0.0.1:{HOST_RPC_PORT}"),
+        &rpc_addr,
         "-i",
-        host_ip,
+        &cidr_ip,
         "--network-name",
         network_name,
         "--network-secret",
         network_secret,
         "--latency-first",
-        "--enable-ipv6",
+        "--bind-device",
+        "true",
+        "-l",
+        "tcp://0.0.0.0:0",
+        "-l",
+        "udp://0.0.0.0:0",
+        "-l",
+        "tcp://[::]:0",
+        "-l",
+        "udp://[::]:0",
     ]);
     for peer in bootstrap_peers {
         cmd.arg("-p").arg(peer);
     }
     if no_tun {
-        cmd.args([
-            "--no-tun",
-            "--use-smoltcp",
-            "--port-forward",
-            &format!("tcp://0.0.0.0:{HANDSHAKE_PORT}/127.0.0.1:{HANDSHAKE_PORT}"),
-            "--port-forward",
-            &format!("tcp://0.0.0.0:{MOONLIGHT_HTTPS_PORT}/127.0.0.1:{MOONLIGHT_HTTPS_PORT}"),
-            "--port-forward",
-            &format!("tcp://0.0.0.0:{MOONLIGHT_WS_PORT}/127.0.0.1:{MOONLIGHT_WS_PORT}"),
-            "--port-forward",
-            "udp://0.0.0.0:48550/127.0.0.1:48550",
-        ]);
+        // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding
+        cmd.args(["--no-tun", "--use-smoltcp"]);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    if let Ok(Some(status)) = child.try_wait() {
-        return Err(format!("easytier-core exited immediately with {status}"));
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("easytier-core exited early with {status}"));
+        }
     }
     Ok(child)
 }
@@ -652,19 +887,60 @@ pub async fn probe_local_cert_sha256(port: u16) -> Result<String, String> {
 pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        let mut restart_cooldown: u8 = 0;
         loop {
             interval.tick().await;
+            if restart_cooldown > 0 {
+                restart_cooldown -= 1;
+            }
+
+            let (enabled, rpc_port, subnet_dot, dead_et) = {
+                let mut mgr = state.lock().await;
+                let dead = if mgr.config.host_enabled {
+                    match mgr.easytier_child.as_mut() {
+                        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                        None => true,
+                    }
+                } else {
+                    false
+                };
+                let prefix = derive_mesh_credentials(&mgr.config.device_id, &mgr.config.passcode)
+                    .map(|c| format!("{}.", c.subnet_prefix))
+                    .unwrap_or_default();
+                (mgr.config.host_enabled, mgr.rpc_port, prefix, dead)
+            };
+
+            if enabled && dead_et && restart_cooldown == 0 {
+                restart_cooldown = 3;
+                start_or_restart_host(&app, &state).await;
+                continue;
+            }
+
             let mut changed = false;
             let mut p2p = false;
-            if let Some(cli) = find_easytier_cli(&app) {
-                let mut cmd = Command::new(cli);
-                configure_hidden_command(&mut cmd);
-                cmd.args(["--rpc-portal", &format!("127.0.0.1:{HOST_RPC_PORT}"), "peer"]);
-                if let Ok(out) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
-                    if let Ok(res) = out {
-                        let txt = String::from_utf8_lossy(&res.stdout).to_ascii_lowercase();
-                        if txt.contains("p2p") {
-                            p2p = true;
+            let mut relay_online = false;
+            if enabled {
+                if let Some(cli) = find_easytier_cli(&app) {
+                    let mut cmd = Command::new(cli);
+                    configure_hidden_command(&mut cmd);
+                    cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc_port}"), "peer"]);
+                    if let Ok(out) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
+                        if let Ok(res) = out {
+                            let txt = String::from_utf8_lossy(&res.stdout).to_ascii_lowercase();
+                            for line in txt.lines() {
+                                let has_tunnel = line.contains("p2p") || line.contains("relay");
+                                if !has_tunnel {
+                                    continue;
+                                }
+                                relay_online = true;
+                                if !subnet_dot.is_empty()
+                                    && line.contains(&subnet_dot)
+                                    && !line.contains("local")
+                                    && line.contains("p2p")
+                                {
+                                    p2p = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -673,6 +949,10 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 let mut mgr = state.lock().await;
                 if mgr.p2p_active != p2p {
                     mgr.p2p_active = p2p;
+                    changed = true;
+                }
+                if mgr.relay_online != relay_online {
+                    mgr.relay_online = relay_online;
                     changed = true;
                 }
                 if mgr.cert_sha256.is_empty() && mgr.moonlight_child.is_some() {

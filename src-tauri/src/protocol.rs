@@ -3,13 +3,81 @@ use qrcode::{render::svg, QrCode};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::net::IpAddr;
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
-    "tcp://public.easytier.cn:11010",
-    "tcp://public.easytier.top:11010",
+    "tcp://easytier.weiai.org.cn:11010",
+    "tcp://et1.fuis.top:11010",
+    "tcp://183.230.36.171:11010",
+    "tcp://225284.xyz:11010",
 ];
+
+pub const LEGACY_DEAD_PEERS: &[&str] = &[
+    "public.easytier.cn",
+    "public.easytier.top",
+];
+
+pub fn sanitize_bootstrap_peers(peers: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for raw in peers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if LEGACY_DEAD_PEERS.iter().any(|dead| lower.contains(dead)) {
+            continue;
+        }
+        if seen.insert(lower) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    if cleaned.is_empty() {
+        DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        cleaned
+    }
+}
+
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            // Reject RFC 2544 / Clash Fake-IP 198.18.0.0/15
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+pub fn is_usable_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            let oct = v4.octets();
+            if is_fake_ip(ip) {
+                return false;
+            }
+            if oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000 {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_loopback() && !v6.is_multicast(),
+    }
+}
 
 const PASSCODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
@@ -180,5 +248,33 @@ mod tests {
         let svg = render_qr_svg("https://10.88.12.1:48443").unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn test_sanitize_bootstrap_peers_migrates_dead_defaults() {
+        let migrated = sanitize_bootstrap_peers(vec![
+            "tcp://public.easytier.cn:11010".to_string(),
+            "tcp://public.easytier.top:11010".to_string(),
+        ]);
+        assert_eq!(migrated.len(), DEFAULT_BOOTSTRAP_PEERS.len());
+        assert_eq!(migrated[0], DEFAULT_BOOTSTRAP_PEERS[0]);
+
+        let mixed = sanitize_bootstrap_peers(vec![
+            "tcp://public.easytier.cn:11010".to_string(),
+            "tcp://1.2.3.4:11010".to_string(),
+            "tcp://1.2.3.4:11010".to_string(),
+        ]);
+        assert_eq!(mixed, vec!["tcp://1.2.3.4:11010".to_string()]);
+    }
+
+    #[test]
+    fn test_usable_public_ip_rejects_fake_ip_and_local() {
+        assert!(!is_usable_public_ip("198.18.1.44".parse().unwrap()));
+        assert!(!is_usable_public_ip("198.19.0.1".parse().unwrap()));
+        assert!(!is_usable_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_usable_public_ip("10.64.1.1".parse().unwrap()));
+        assert!(!is_usable_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_usable_public_ip("101.251.179.30".parse().unwrap()));
+        assert!(is_usable_public_ip("183.230.36.171".parse().unwrap()));
     }
 }

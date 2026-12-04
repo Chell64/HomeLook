@@ -31,9 +31,21 @@ import type {
 
 const DESIGN_STORAGE_KEY = "homelook-design";
 const DEFAULT_PEERS = [
-  "tcp://public.easytier.cn:11010",
-  "tcp://public.easytier.top:11010",
+  "tcp://easytier.weiai.org.cn:11010",
+  "tcp://et1.fuis.top:11010",
+  "tcp://183.230.36.171:11010",
+  "tcp://225284.xyz:11010",
 ];
+const CLASH_DIRECT_RULES = [
+  "# HomeLook Direct Rules (Clash / Mihomo)",
+  "  - PROCESS-NAME,homelook.exe,DIRECT",
+  "  - PROCESS-NAME,easytier-core.exe,DIRECT",
+  "  - PROCESS-NAME,MoonlightWeb.exe,DIRECT",
+  "  - PROCESS-NAME,homelook,DIRECT",
+  "  - PROCESS-NAME,easytier-core,DIRECT",
+  "  - PROCESS-NAME,MoonlightWeb,DIRECT",
+  "  - IP-CIDR,10.64.0.0/10,DIRECT,no-resolve",
+].join("\n");
 
 function detectPlatformDesign(): ResolvedDesign {
   const ua = navigator.userAgent.toLowerCase();
@@ -297,10 +309,17 @@ export default function App() {
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-slate-600 dark:text-slate-300">
               {statusMeta.text}
             </span>
-            {state?.p2p_active && (
+            {state?.p2p_active ? (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400">
                 P2P
               </span>
+            ) : (
+              state?.host_status === "ready" &&
+              state?.relay_online && (
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                  节点在线
+                </span>
+              )
             )}
           </div>
 
@@ -598,21 +617,30 @@ export default function App() {
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex items-center justify-between gap-2">
               <Button
-                clear
+                tonal
                 small
-                onClick={() => setPeersText(DEFAULT_PEERS.join("\n"))}
+                onClick={() => void copyText(CLASH_DIRECT_RULES, " Clash 直连规则")}
               >
-                恢复默认
+                复制 Clash 直连规则
               </Button>
-              <Button
-                rounded={resolvedDesign !== "fluent"}
-                small
-                onClick={() => void handleSavePeers()}
-              >
-                保存
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  clear
+                  small
+                  onClick={() => setPeersText(DEFAULT_PEERS.join("\n"))}
+                >
+                  恢复默认
+                </Button>
+                <Button
+                  rounded={resolvedDesign !== "fluent"}
+                  small
+                  onClick={() => void handleSavePeers()}
+                >
+                  保存
+                </Button>
+              </div>
             </div>
           </div>
         </Sheet>

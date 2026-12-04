@@ -169,5 +169,5 @@ jobs:
           name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.0-ci-{0}', github.run_number) }}
           draft: true
           files: |
-            artifacts/HomeLook-windows-x64/*.exe
-            artifacts/HomeLook-macos-arm64/*.dmg
+            artifacts/HomeLook-windows-x64/**/*.exe
+            artifacts/HomeLook-macos-arm64/**/*.dmg

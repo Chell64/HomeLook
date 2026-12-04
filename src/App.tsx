@@ -321,6 +321,15 @@ export default function App() {
                 </span>
               )
             )}
+            {state?.web_url && (
+              <button
+                type="button"
+                onClick={() => void openMobileSheet()}
+                className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/25 transition cursor-pointer"
+              >
+                Web 就绪
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -512,7 +521,7 @@ export default function App() {
         >
           <div className="p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-bold">手机连接</span>
+              <span className="text-sm font-bold">网页 / 手机访问</span>
               <button
                 type="button"
                 onClick={() => setMobileOpen(false)}
@@ -533,10 +542,11 @@ export default function App() {
                 <div className="flex flex-col gap-1.5">
                   {(
                     [
+                      ["公网 Web", mobileGuide.web_url || "正在分配..."],
+                      ["访问 PIN", mobileGuide.access_pin || "--"],
+                      ["组网地址", mobileGuide.url],
                       ["网络名", mobileGuide.network_name],
                       ["密钥", mobileGuide.network_secret],
-                      ["地址", mobileGuide.url],
-                      ["PIN", mobileGuide.access_pin || "--"],
                     ] as const
                   ).map(([label, val]) => (
                     <div

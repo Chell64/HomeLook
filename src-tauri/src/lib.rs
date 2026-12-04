@@ -18,6 +18,7 @@ struct AppShared {
 
 #[derive(Serialize)]
 struct MobileGuide {
+    web_url: String,
     network_name: String,
     network_secret: String,
     url: String,
@@ -83,8 +84,14 @@ async fn get_mobile_guide(shared: State<'_, AppShared>) -> Result<MobileGuide, S
     let ui = shared.host.lock().await.ui_state();
     let creds = derive_mesh_credentials(&ui.device_id, &ui.passcode)?;
     let url = format!("https://{}:{}", creds.host_ip, MOONLIGHT_HTTPS_PORT);
-    let qr_svg = render_qr_svg(&url)?;
+    let qr_target = if !ui.web_url.is_empty() {
+        ui.web_url.clone()
+    } else {
+        url.clone()
+    };
+    let qr_svg = render_qr_svg(&qr_target)?;
     Ok(MobileGuide {
+        web_url: ui.web_url,
         network_name: creds.network_name,
         network_secret: creds.network_secret,
         url,

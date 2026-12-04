@@ -18,12 +18,14 @@ export interface UiState {
   p2p_active: boolean;
   relay_online?: boolean;
   access_pin: string;
+  web_url?: string;
   bootstrap_peers: string[];
   recent_peers: RecentPeer[];
   last_error: string | null;
 }
 
 export interface MobileGuide {
+  web_url: string;
   network_name: string;
   network_secret: string;
   url: string;

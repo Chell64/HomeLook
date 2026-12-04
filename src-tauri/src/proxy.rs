@@ -1,7 +1,7 @@
 use crate::host::{
     build_direct_http_client, configure_hidden_command, find_easytier_core, is_process_elevated,
     resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager, HANDSHAKE_PORT,
-    MOONLIGHT_HTTPS_PORT, MOONLIGHT_WS_PORT,
+    MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake};
 use rand::Rng;
@@ -184,12 +184,14 @@ async fn try_spawn_client(
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
+    let rpc_port = free_loopback_port()?;
+    let rpc_addr = format!("127.0.0.1:{rpc_port}");
     let cidr_ip = format!("{client_ip}/24");
     cmd.args([
         "--instance-name",
         instance_name,
         "--rpc-portal",
-        "127.0.0.1:0",
+        &rpc_addr,
         "-i",
         &cidr_ip,
         "--network-name",
@@ -200,7 +202,11 @@ async fn try_spawn_client(
         "--bind-device",
         "true",
         "-l",
+        "tcp://0.0.0.0:0",
+        "-l",
         "udp://0.0.0.0:0",
+        "-l",
+        "tcp://[::]:0",
         "-l",
         "udp://[::]:0",
     ]);
@@ -216,14 +222,10 @@ async fn try_spawn_client(
             "--port-forward",
             &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
         ]);
-        if std::net::TcpListener::bind(("127.0.0.1", MOONLIGHT_WS_PORT)).is_ok() {
-            cmd.args([
-                "--port-forward",
-                &format!("tcp://127.0.0.1:{MOONLIGHT_WS_PORT}/{target_ip}:{MOONLIGHT_WS_PORT}"),
-            ]);
-        }
         for udp_port in [48550u16, 3478u16] {
-            if std::net::UdpSocket::bind(("127.0.0.1", udp_port)).is_ok() {
+            if std::net::UdpSocket::bind(("127.0.0.1", udp_port)).is_ok()
+                && std::net::UdpSocket::bind(("::1", udp_port)).is_ok()
+            {
                 cmd.args([
                     "--port-forward",
                     &format!("udp://127.0.0.1:{udp_port}/{target_ip}:{udp_port}"),
@@ -338,10 +340,35 @@ pub async fn connect_to_remote(
     };
 
     let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
-    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
         .inner_size(1280.0, 800.0)
-        .resizable(true)
+        .resizable(true);
+    let safe_pin = hs.access_pin.trim();
+    if !safe_pin.is_empty() && safe_pin.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let auto_unlock_js = format!(
+            r#"(function() {{
+  const pin = "{safe_pin}";
+  let done = false;
+  const timer = setInterval(() => {{
+    if (done) {{ clearInterval(timer); return; }}
+    const input = document.getElementById("login-pin-input");
+    const btn = document.getElementById("btn-login-unlock");
+    if (input && btn && !input.disabled) {{
+      done = true;
+      clearInterval(timer);
+      input.value = pin;
+      input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+      setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 120);
+    }}
+  }}, 250);
+  setTimeout(() => clearInterval(timer), 20000);
+}})();"#
+        );
+        builder = builder.initialization_script(&auto_unlock_js);
+    }
+    let win = builder
         .build()
         .map_err(|e| format!("打开控屏窗口失败: {e}"))?;
 

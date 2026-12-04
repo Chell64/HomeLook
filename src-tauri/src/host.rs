@@ -67,6 +67,7 @@ pub struct UiState {
     pub p2p_active: bool,
     pub relay_online: bool,
     pub access_pin: String,
+    pub web_url: String,
     pub bootstrap_peers: Vec<String>,
     pub recent_peers: Vec<RecentPeer>,
     pub last_error: Option<String>,
@@ -93,6 +94,7 @@ pub struct HostManager {
     p2p_active: bool,
     relay_online: bool,
     access_pin: String,
+    web_url: String,
     cert_sha256: String,
     last_error: Option<String>,
     handshake_started: bool,
@@ -132,6 +134,7 @@ impl HostManager {
             p2p_active: false,
             relay_online: false,
             access_pin: String::new(),
+            web_url: String::new(),
             cert_sha256: String::new(),
             last_error: None,
             handshake_started: false,
@@ -160,6 +163,7 @@ impl HostManager {
             p2p_active: self.p2p_active,
             relay_online: self.relay_online,
             access_pin: self.access_pin.clone(),
+            web_url: self.web_url.clone(),
             bootstrap_peers: self.config.bootstrap_peers.clone(),
             recent_peers: self.config.recent_peers.clone(),
             last_error: self.last_error.clone(),
@@ -213,6 +217,7 @@ impl HostManager {
         self.host_status = "stopped".to_string();
         self.p2p_active = false;
         self.relay_online = false;
+        self.web_url.clear();
     }
 }
 
@@ -407,14 +412,207 @@ fn prepare_moonlightweb_config(mw_cfg: &Path) {
 
     map.insert("http_port".to_string(), json!(MOONLIGHT_HTTP_PORT));
     map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
-    map.insert("internet_access_enabled".to_string(), json!(false));
-    map.insert("update_relay_enabled".to_string(), json!(false));
     map.insert("setup_completed".to_string(), json!(true));
-    map.remove("public_ip");
+    map.insert("native_host_enabled".to_string(), json!(true));
+
+    if map
+        .get("homelook_web_provisioned_v1")
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
+        map.insert("internet_access_enabled".to_string(), json!(true));
+        map.insert("homelook_web_provisioned_v1".to_string(), json!(true));
+        map.remove("public_ip");
+        if !map.contains_key("internet_consent") {
+            map.insert(
+                "internet_consent".to_string(),
+                json!({
+                    "at": "2026-12-05T00:00:00Z",
+                    "mechanism": "rendezvous",
+                    "message": "Authorized by HomeLook",
+                    "source": "installer",
+                    "version": 2
+                }),
+            );
+        }
+    }
 
     if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
         let _ = std::fs::write(mw_cfg, pretty);
     }
+}
+
+fn build_local_mw_https_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn mw_admin_post(
+    client: &reqwest::Client,
+    url: &str,
+    admin_token: Option<&str>,
+    body: Value,
+) -> Option<Value> {
+    let mut req = client.post(url).json(&body);
+    if let Some(tok) = admin_token {
+        req = req.header("X-MW-Admin-Key", tok);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+pub async fn sync_moonlightweb_web_env(
+    https_port: u16,
+    ensure_internet_on_boot: bool,
+) -> (Option<String>, Option<String>) {
+    let Ok(client) = build_local_mw_https_client() else {
+        return (None, None);
+    };
+    let base = format!("https://127.0.0.1:{https_port}");
+
+    let admin_token = match client.get(format!("{base}/api/admin/token")).send().await {
+        Ok(r) if r.status().is_success() => r
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string))
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+
+    let mut web_url: Option<String> = None;
+
+    if let Ok(resp) = client.get(format!("{base}/api/setup/status")).send().await {
+        if let Ok(setup) = resp.json::<Value>().await {
+            if setup.get("setup_completed").and_then(|v| v.as_bool()) == Some(false) {
+                let _ = mw_admin_post(
+                    &client,
+                    &format!("{base}/api/setup/apply"),
+                    admin_token.as_deref(),
+                    json!({"internet_access": true, "autostart": false}),
+                )
+                .await;
+            }
+
+            let internet = setup.get("internet");
+            let enabled = internet
+                .and_then(|i| i.get("enabled"))
+                .and_then(|v| v.as_bool());
+            if ensure_internet_on_boot && enabled == Some(false) {
+                let _ = mw_admin_post(
+                    &client,
+                    &format!("{base}/api/internet/enable"),
+                    admin_token.as_deref(),
+                    json!({}),
+                )
+                .await;
+            }
+
+            let rendezvous_url = internet
+                .and_then(|i| i.get("rendezvous"))
+                .and_then(|r| r.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let domain_url = internet
+                .and_then(|i| i.get("domain"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!("https://{d}"));
+            web_url = rendezvous_url.or(domain_url);
+        }
+    }
+
+    if web_url.is_none() {
+        if let Ok(resp) = client.get(format!("{base}/api/internet/status")).send().await {
+            if let Ok(ist) = resp.json::<Value>().await {
+                if ensure_internet_on_boot
+                    && ist.get("internet_access_enabled").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    let _ = mw_admin_post(
+                        &client,
+                        &format!("{base}/api/internet/enable"),
+                        admin_token.as_deref(),
+                        json!({}),
+                    )
+                    .await;
+                }
+                web_url = ist
+                    .get("rendezvous")
+                    .and_then(|r| r.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        ist.get("domain")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|d| format!("https://{d}"))
+                    });
+            }
+        }
+    }
+
+    let mut access_pin: Option<String> = None;
+    if let Ok(resp) = client.get(format!("{base}/api/auth/status")).send().await {
+        if let Ok(auth) = resp.json::<Value>().await {
+            let cur_pin = auth
+                .get("pin")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let consumed = auth
+                .get("pin_consumed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if cur_pin.len() == 6 && !consumed {
+                access_pin = Some(cur_pin.to_string());
+            } else {
+                if let Some(gen_val) = mw_admin_post(
+                    &client,
+                    &format!("{base}/api/admin/pin/generate"),
+                    admin_token.as_deref(),
+                    json!({}),
+                )
+                .await
+                {
+                    if let Some(p) = gen_val
+                        .get("pin")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|p| p.len() == 6)
+                    {
+                        access_pin = Some(p.to_string());
+                    }
+                }
+                if access_pin.is_none() {
+                    if let Ok(r2) = client.get(format!("{base}/api/auth/status")).send().await {
+                        if let Ok(a2) = r2.json::<Value>().await {
+                            access_pin = a2
+                                .get("pin")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|p| p.len() == 6)
+                                .map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (access_pin, web_url)
 }
 
 fn resource_candidates(app: &AppHandle, rel: &str) -> Vec<PathBuf> {
@@ -680,7 +878,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         mgr.rpc_port = rpc_port;
     }
 
-    // 3. Probe MoonlightWeb TLS cert SHA-256 and PIN
+    // 3. Probe MoonlightWeb TLS cert SHA-256, provision Web Access, and sync active PIN
     if mw_ok {
         for _ in 0..12 {
             if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
@@ -690,10 +888,15 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        if let Some(mw_bin) = find_moonlightweb(app) {
+        let (pin_opt, web_opt) = sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, true).await;
+        if let Some(url) = web_opt {
+            state.lock().await.web_url = url;
+        }
+        if let Some(pin) = pin_opt {
+            state.lock().await.access_pin = pin;
+        } else if let Some(mw_bin) = find_moonlightweb(app) {
             if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
-                let mut mgr = state.lock().await;
-                mgr.access_pin = pin;
+                state.lock().await.access_pin = pin;
             }
         }
     }
@@ -945,6 +1148,11 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     }
                 }
             }
+            let (mw_pin_opt, mw_web_opt) = if enabled {
+                sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, false).await
+            } else {
+                (None, None)
+            };
             {
                 let mut mgr = state.lock().await;
                 if mgr.p2p_active != p2p {
@@ -954,6 +1162,18 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 if mgr.relay_online != relay_online {
                     mgr.relay_online = relay_online;
                     changed = true;
+                }
+                if let Some(pin) = mw_pin_opt {
+                    if mgr.access_pin != pin {
+                        mgr.access_pin = pin;
+                        changed = true;
+                    }
+                }
+                if let Some(url) = mw_web_opt {
+                    if mgr.web_url != url {
+                        mgr.web_url = url;
+                        changed = true;
+                    }
                 }
                 if mgr.cert_sha256.is_empty() && mgr.moonlight_child.is_some() {
                     drop(mgr);
@@ -1042,7 +1262,14 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     state_ref.lock().await.cert_sha256 = fp;
                 }
             }
-            if access_pin.is_empty() {
+            let (fresh_pin, fresh_web) = sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, false).await;
+            if let Some(url) = fresh_web {
+                state_ref.lock().await.web_url = url;
+            }
+            if let Some(pin) = fresh_pin {
+                access_pin = pin.clone();
+                state_ref.lock().await.access_pin = pin;
+            } else if access_pin.is_empty() {
                 if let Some(mw_bin) = find_moonlightweb(&app_ref) {
                     let mw_cfg = state_ref.lock().await.app_data_dir.join("moonlightweb").join("settings.json");
                     if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {

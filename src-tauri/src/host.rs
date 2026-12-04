@@ -468,6 +468,10 @@ async fn mw_admin_post(
     resp.json::<Value>().await.ok()
 }
 
+fn is_valid_6_digit_pin(s: &str) -> bool {
+    s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())
+}
+
 pub async fn sync_moonlightweb_web_env(
     https_port: u16,
     ensure_internet_on_boot: bool,
@@ -576,7 +580,7 @@ pub async fn sync_moonlightweb_web_env(
                 .get("pin_consumed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if cur_pin.len() == 6 && !consumed {
+            if is_valid_6_digit_pin(cur_pin) && !consumed {
                 access_pin = Some(cur_pin.to_string());
             } else {
                 if let Some(gen_val) = mw_admin_post(
@@ -591,7 +595,7 @@ pub async fn sync_moonlightweb_web_env(
                         .get("pin")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|p| p.len() == 6)
+                        .filter(|p| is_valid_6_digit_pin(p))
                     {
                         access_pin = Some(p.to_string());
                     }
@@ -603,7 +607,7 @@ pub async fn sync_moonlightweb_web_env(
                                 .get("pin")
                                 .and_then(|v| v.as_str())
                                 .map(str::trim)
-                                .filter(|p| p.len() == 6)
+                                .filter(|p| is_valid_6_digit_pin(p))
                                 .map(str::to_string);
                         }
                     }
@@ -1261,6 +1265,9 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     cert_sha256 = fp.clone();
                     state_ref.lock().await.cert_sha256 = fp;
                 }
+            }
+            if !is_valid_6_digit_pin(&access_pin) {
+                access_pin.clear();
             }
             let (fresh_pin, fresh_web) = sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, false).await;
             if let Some(url) = fresh_web {

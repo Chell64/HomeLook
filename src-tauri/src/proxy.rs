@@ -22,6 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectResult {
@@ -128,6 +129,21 @@ fn free_loopback_port() -> Result<u16, String> {
     listener.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
 }
 
+fn free_loopback_udp_port() -> Result<u16, String> {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    sock.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+async fn bind_preferred_loopback_listener(device_id: &str) -> Result<TcpListener, String> {
+    let preferred = 49200u16 + ((device_id.parse::<u64>().unwrap_or(0) % 10000) as u16);
+    if let Ok(l) = TcpListener::bind(("127.0.0.1", preferred)).await {
+        return Ok(l);
+    }
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("绑定本地代理端口失败: {e}"))
+}
+
 async fn spawn_easytier_client(
     et_bin: &Path,
     instance_name: &str,
@@ -136,7 +152,7 @@ async fn spawn_easytier_client(
     network_name: &str,
     network_secret: &str,
     bootstrap_peers: &[String],
-) -> Result<(Child, u16, u16), String> {
+) -> Result<(Child, u16, u16, u16), String> {
     let elevated = is_process_elevated().await;
     if elevated {
         if let Ok(child) = try_spawn_client(
@@ -151,12 +167,13 @@ async fn spawn_easytier_client(
         )
         .await
         {
-            return Ok((child, 0, 0));
+            return Ok((child, 0, 0, 0));
         }
     }
 
     let fwd_hs = free_loopback_port()?;
     let fwd_https = free_loopback_port()?;
+    let fwd_media_udp = free_loopback_udp_port().unwrap_or(0);
     let child = try_spawn_client(
         et_bin,
         instance_name,
@@ -165,10 +182,10 @@ async fn spawn_easytier_client(
         network_name,
         network_secret,
         bootstrap_peers,
-        Some((fwd_hs, fwd_https)),
+        Some((fwd_hs, fwd_https, fwd_media_udp)),
     )
     .await?;
-    Ok((child, fwd_hs, fwd_https))
+    Ok((child, fwd_hs, fwd_https, fwd_media_udp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,7 +197,7 @@ async fn try_spawn_client(
     network_name: &str,
     network_secret: &str,
     bootstrap_peers: &[String],
-    no_tun_ports: Option<(u16, u16)>,
+    no_tun_ports: Option<(u16, u16, u16)>,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
@@ -213,7 +230,7 @@ async fn try_spawn_client(
     for p in bootstrap_peers {
         cmd.arg("-p").arg(p);
     }
-    if let Some((fwd_hs, fwd_https)) = no_tun_ports {
+    if let Some((fwd_hs, fwd_https, fwd_media_udp)) = no_tun_ports {
         cmd.args([
             "--no-tun",
             "--use-smoltcp",
@@ -222,15 +239,11 @@ async fn try_spawn_client(
             "--port-forward",
             &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
         ]);
-        for udp_port in [48550u16, 3478u16] {
-            if std::net::UdpSocket::bind(("127.0.0.1", udp_port)).is_ok()
-                && std::net::UdpSocket::bind(("::1", udp_port)).is_ok()
-            {
-                cmd.args([
-                    "--port-forward",
-                    &format!("udp://127.0.0.1:{udp_port}/{target_ip}:{udp_port}"),
-                ]);
-            }
+        if fwd_media_udp > 0 {
+            cmd.args([
+                "--port-forward",
+                &format!("udp://127.0.0.1:{fwd_media_udp}/{target_ip}:48550"),
+            ]);
         }
     }
     let mut child = cmd.spawn().map_err(|e| format!("启动客户端 EasyTier 失败: {e}"))?;
@@ -266,7 +279,7 @@ pub async fn connect_to_remote(
     // Close any prior session with same target label
     session_state.lock().await.close_session(&label).await;
 
-    let (mut et_child, fwd_hs, fwd_https) = spawn_easytier_client(
+    let (mut et_child, fwd_hs, fwd_https, fwd_media_udp) = spawn_easytier_client(
         &et_bin,
         &instance_name,
         &client_ip,
@@ -329,14 +342,23 @@ pub async fn connect_to_remote(
         hs.https_port
     };
 
-    let (local_port, proxy_task) =
-        start_tls_loopback_proxy(upstream_host, upstream_port, expected_sha256).await?;
-    let local_url = format!("http://localhost:{local_port}");
+    let (local_port, proxy_task) = start_tls_loopback_proxy(
+        &creds.device_id,
+        upstream_host,
+        upstream_port,
+        expected_sha256,
+    )
+    .await?;
+    let local_url = format!("http://127.0.0.1:{local_port}");
 
-    let title = if hs.access_pin.is_empty() {
+    let raw_pin = hs.access_pin.trim();
+    let valid_pin = raw_pin.len() == 6 && raw_pin.chars().all(|c| c.is_ascii_digit());
+    let safe_pin = if valid_pin { raw_pin } else { "" };
+
+    let title = if safe_pin.is_empty() {
         format!("HomeLook — {}", hs.hostname)
     } else {
-        format!("HomeLook — {} (PIN: {})", hs.hostname, hs.access_pin)
+        format!("HomeLook — {} (PIN: {})", hs.hostname, safe_pin)
     };
 
     let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
@@ -344,29 +366,51 @@ pub async fn connect_to_remote(
         .title(&title)
         .inner_size(1280.0, 800.0)
         .resizable(true);
-    let safe_pin = hs.access_pin.trim();
-    if !safe_pin.is_empty() && safe_pin.chars().all(|c| c.is_ascii_alphanumeric()) {
-        let auto_unlock_js = format!(
+    if !safe_pin.is_empty() || fwd_media_udp > 0 {
+        let init_js = format!(
             r#"(function() {{
   const pin = "{safe_pin}";
-  let done = false;
-  const timer = setInterval(() => {{
-    if (done) {{ clearInterval(timer); return; }}
-    const input = document.getElementById("login-pin-input");
-    const btn = document.getElementById("btn-login-unlock");
-    if (input && btn && !input.disabled) {{
-      done = true;
-      clearInterval(timer);
-      input.value = pin;
-      input.dispatchEvent(new Event("input", {{ bubbles: true }}));
-      input.dispatchEvent(new Event("change", {{ bubbles: true }}));
-      setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 120);
-    }}
-  }}, 250);
-  setTimeout(() => clearInterval(timer), 20000);
+  if (pin) {{
+    let done = false;
+    const timer = setInterval(() => {{
+      if (done) {{ clearInterval(timer); return; }}
+      const input = document.getElementById("login-pin-input");
+      const btn = document.getElementById("btn-login-unlock");
+      if (input && btn && !input.disabled) {{
+        done = true;
+        clearInterval(timer);
+        input.value = pin;
+        input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+        setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 120);
+      }}
+    }}, 250);
+    setTimeout(() => clearInterval(timer), 25000);
+  }}
+  const mediaPort = {fwd_media_udp};
+  if (mediaPort > 0 && typeof RTCPeerConnection === "function") {{
+    const proto = RTCPeerConnection.prototype;
+    const origAdd = proto.addIceCandidate;
+    const injected = new WeakSet();
+    proto.addIceCandidate = function(cand) {{
+      const res = origAdd.apply(this, arguments);
+      if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {{
+        injected.add(this);
+        const extra = {{
+          candidate: "candidate:999 1 UDP 2130706430 127.0.0.1 " + mediaPort + " typ host",
+          sdpMid: cand.sdpMid || "0",
+          sdpMLineIndex: cand.sdpMLineIndex != null ? cand.sdpMLineIndex : 0
+        }};
+        try {{
+          Promise.resolve(origAdd.call(this, extra)).catch(function() {{}});
+        }} catch (_) {{}}
+      }}
+      return res;
+    }};
+  }}
 }})();"#
         );
-        builder = builder.initialization_script(&auto_unlock_js);
+        builder = builder.initialization_script(&init_js);
     }
     let win = builder
         .build()
@@ -406,32 +450,47 @@ pub async fn connect_to_remote(
 }
 
 async fn start_tls_loopback_proxy(
+    device_id: &str,
     upstream_host: String,
     upstream_port: u16,
     expected_sha256: [u8; 32],
 ) -> Result<(u16, JoinHandle<()>), String> {
     let verifier = Arc::new(PinnedSha256Verifier { expected_sha256 });
-    let tls_cfg = Arc::new(
+    let tls_cfg_http = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
+        .with_no_client_auth();
+    let tls_cfg_ws = Arc::new(
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls(tls_cfg_http)
+        .http1_only()
+        .pool_max_idle_per_host(8)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("初始化本地 HTTP 连接池失败: {e}"))?;
+
+    let listener = bind_preferred_loopback_listener(device_id).await?;
     let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let handle = tokio::spawn(async move {
-        let connector = TlsConnector::from(tls_cfg);
+        let connector = TlsConnector::from(tls_cfg_ws);
         loop {
             let Ok((client_sock, _)) = listener.accept().await else {
                 break;
             };
+            let _ = client_sock.set_nodelay(true);
+            let hc = http_client.clone();
             let conn = connector.clone();
             let host = upstream_host.clone();
             tokio::spawn(async move {
-                let _ = handle_proxy_connection(client_sock, conn, &host, upstream_port).await;
+                let _ = handle_proxy_client(client_sock, hc, conn, &host, upstream_port).await;
             });
         }
     });
@@ -439,150 +498,227 @@ async fn start_tls_loopback_proxy(
     Ok((local_port, handle))
 }
 
-async fn handle_proxy_connection(
+async fn handle_proxy_client(
     mut client: TcpStream,
+    http_client: reqwest::Client,
     connector: TlsConnector,
     upstream_host: &str,
     upstream_port: u16,
 ) -> Result<(), String> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 2048];
-    let header_end;
+    let mut carry: Vec<u8> = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let upstream_authority = format!("{upstream_host}:{upstream_port}");
+    let upstream_origin = format!("https://{upstream_host}:{upstream_port}");
+
     loop {
-        let n = client.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Ok(());
+        let header_end;
+        loop {
+            if let Some(pos) = find_double_crlf(&carry) {
+                header_end = pos;
+                break;
+            }
+            if carry.len() > 64 * 1024 {
+                return Err("request headers too large".to_string());
+            }
+            let read_res = tokio::time::timeout(Duration::from_secs(15), client.read(&mut tmp))
+                .await
+                .map_err(|_| "client header read timeout".to_string())?;
+            let n = read_res.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            if carry.is_empty() && tmp[0] == 0x16 {
+                return Err("unexpected TLS ClientHello on plain HTTP loopback".to_string());
+            }
+            carry.extend_from_slice(&tmp[..n]);
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_double_crlf(&buf) {
-            header_end = pos;
-            break;
+
+        let head_str = String::from_utf8_lossy(&carry[..header_end]).to_string();
+        carry.drain(..header_end + 4);
+
+        let mut lines = head_str.split("\r\n");
+        let first_line = lines.next().unwrap_or("");
+        let mut req_parts = first_line.split_whitespace();
+        let method_str = req_parts.next().unwrap_or("GET");
+        let target_path = req_parts.next().unwrap_or("/");
+
+        let mut is_ws = false;
+        let mut content_len: usize = 0;
+        let mut client_wants_close = false;
+        let mut raw_headers: Vec<(&str, &str)> = Vec::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let val_trim = val.trim();
+                let lower = name.trim().to_ascii_lowercase();
+                if lower == "upgrade" && val_trim.to_ascii_lowercase().contains("websocket") {
+                    is_ws = true;
+                } else if lower == "content-length" {
+                    content_len = val_trim.parse().unwrap_or(0);
+                } else if lower == "connection" && val_trim.to_ascii_lowercase().contains("close") {
+                    client_wants_close = true;
+                }
+                raw_headers.push((name.trim(), val_trim));
+            }
         }
-        if buf.len() > 64 * 1024 {
-            return Err("request headers too large".to_string());
-        }
-    }
 
-    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let trailing = &buf[header_end + 4..];
-
-    let is_ws = head_str
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("upgrade:") && l.to_ascii_lowercase().contains("websocket"));
-
-    let upstream_tcp = TcpStream::connect((upstream_host, upstream_port))
-        .await
-        .map_err(|e| e.to_string())?;
-    let server_name = if let Ok(ip) = upstream_host.parse::<IpAddr>() {
-        ServerName::IpAddress(ip.into())
-    } else {
-        ServerName::try_from("homelook.local").map_err(|e| e.to_string())?
-    };
-    let mut tls = connector
-        .connect(server_name, upstream_tcp)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if is_ws {
-        let mut req_out = String::new();
-        for (idx, line) in head_str.split("\r\n").enumerate() {
-            if idx == 0 {
-                req_out.push_str(line);
-                req_out.push_str("\r\nX-Forwarded-Proto: https\r\n");
+        if is_ws {
+            let upstream_tcp = TcpStream::connect((upstream_host, upstream_port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = upstream_tcp.set_nodelay(true);
+            let server_name = if let Ok(ip) = upstream_host.parse::<IpAddr>() {
+                ServerName::IpAddress(ip.into())
             } else {
-                req_out.push_str(line);
-                req_out.push_str("\r\n");
+                ServerName::try_from("homelook.local").map_err(|e| e.to_string())?
+            };
+            let mut tls = connector
+                .connect(server_name, upstream_tcp)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut ws_req = format!("{first_line}\r\n");
+            let mut saw_host = false;
+            let mut saw_origin = false;
+            for (name, val) in raw_headers {
+                let lower = name.to_ascii_lowercase();
+                if lower == "x-forwarded-proto" {
+                    continue;
+                } else if lower == "host" {
+                    saw_host = true;
+                    ws_req.push_str(&format!("Host: {upstream_authority}\r\n"));
+                } else if lower == "origin" {
+                    saw_origin = true;
+                    ws_req.push_str(&format!("Origin: {upstream_origin}\r\n"));
+                } else {
+                    ws_req.push_str(&format!("{name}: {val}\r\n"));
+                }
             }
-        }
-        req_out.push_str("\r\n");
-        tls.write_all(req_out.as_bytes()).await.map_err(|e| e.to_string())?;
-        if !trailing.is_empty() {
-            tls.write_all(trailing).await.map_err(|e| e.to_string())?;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut tls).await;
-        return Ok(());
-    }
-
-    // Standard HTTP request: force Connection: close and read exact Content-Length if present
-    let mut content_len: usize = 0;
-    let mut req_lines = Vec::new();
-    for (idx, line) in head_str.split("\r\n").enumerate() {
-        if idx == 0 {
-            req_lines.push(line.to_string());
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("connection:") {
-            continue;
-        }
-        if let Some(val) = lower.strip_prefix("content-length:") {
-            content_len = val.trim().parse().unwrap_or(0);
-        }
-        req_lines.push(line.to_string());
-    }
-    req_lines.push("Connection: close".to_string());
-    req_lines.push("X-Forwarded-Proto: https".to_string());
-    let req_head = format!("{}\r\n\r\n", req_lines.join("\r\n"));
-    tls.write_all(req_head.as_bytes()).await.map_err(|e| e.to_string())?;
-
-    let mut sent_body = trailing.len();
-    if !trailing.is_empty() {
-        tls.write_all(trailing).await.map_err(|e| e.to_string())?;
-    }
-    while sent_body < content_len {
-        let n = client.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        tls.write_all(&tmp[..n]).await.map_err(|e| e.to_string())?;
-        sent_body += n;
-    }
-
-    // Read upstream response headers and strip `; Secure` from Set-Cookie
-    let mut resp_buf = Vec::with_capacity(8192);
-    let resp_header_end;
-    loop {
-        let n = tls.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            if !resp_buf.is_empty() {
-                client.write_all(&resp_buf).await.map_err(|e| e.to_string())?;
+            if !saw_host {
+                ws_req.push_str(&format!("Host: {upstream_authority}\r\n"));
             }
+            if !saw_origin {
+                ws_req.push_str(&format!("Origin: {upstream_origin}\r\n"));
+            }
+            ws_req.push_str("\r\n");
+            tls.write_all(ws_req.as_bytes()).await.map_err(|e| e.to_string())?;
+            if !carry.is_empty() {
+                tls.write_all(&carry).await.map_err(|e| e.to_string())?;
+                carry.clear();
+            }
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut tls).await;
             return Ok(());
         }
-        resp_buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_double_crlf(&resp_buf) {
-            resp_header_end = pos;
-            break;
-        }
-        if resp_buf.len() > 64 * 1024 {
-            client.write_all(&resp_buf).await.map_err(|e| e.to_string())?;
-            let _ = tokio::io::copy(&mut tls, &mut client).await;
-            return Ok(());
-        }
-    }
 
-    let resp_head_raw = String::from_utf8_lossy(&resp_buf[..resp_header_end]);
-    let mut out_headers = Vec::new();
-    for line in resp_head_raw.split("\r\n") {
-        if line.to_ascii_lowercase().starts_with("set-cookie:") {
-            let cleaned = line
-                .replace("; Secure", "")
-                .replace("; secure", "")
-                .replace(";Secure", "")
-                .replace(";secure", "");
-            out_headers.push(cleaned);
+        while carry.len() < content_len {
+            let n = tokio::time::timeout(Duration::from_secs(15), client.read(&mut tmp))
+                .await
+                .map_err(|_| "client body read timeout".to_string())?
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            carry.extend_from_slice(&tmp[..n]);
+        }
+        let req_body: Vec<u8> = if content_len > 0 {
+            carry.drain(..content_len).collect()
         } else {
-            out_headers.push(line.to_string());
+            Vec::new()
+        };
+
+        let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
+            .unwrap_or(reqwest::Method::GET);
+        let url = format!("{upstream_origin}{target_path}");
+        let mut req_builder = http_client.request(req_method, &url);
+        let skip_req: HashSet<&'static str> = [
+            "host",
+            "connection",
+            "keep-alive",
+            "transfer-encoding",
+            "content-length",
+            "x-forwarded-proto",
+        ]
+        .into_iter()
+        .collect();
+        for (name, val) in raw_headers {
+            let lower = name.to_ascii_lowercase();
+            if skip_req.contains(lower.as_str()) {
+                continue;
+            }
+            let out_val = if lower == "origin" {
+                upstream_origin.as_str()
+            } else {
+                val
+            };
+            req_builder = req_builder.header(name, out_val);
+        }
+        if !req_body.is_empty() {
+            req_builder = req_builder.body(req_body);
+        }
+
+        match req_builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let resp_headers = resp.headers().clone();
+                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let reason = status.canonical_reason().unwrap_or("OK");
+                let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
+                for (name, val) in resp_headers.iter() {
+                    let lower = name.as_str().to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "transfer-encoding"
+                            | "content-length"
+                            | "connection"
+                            | "keep-alive"
+                            | "strict-transport-security"
+                            | "content-security-policy"
+                    ) {
+                        continue;
+                    }
+                    let Ok(val_str) = val.to_str() else {
+                        continue;
+                    };
+                    if lower == "set-cookie" {
+                        let cleaned = val_str
+                            .replace("; Secure", "")
+                            .replace("; secure", "")
+                            .replace(";Secure", "")
+                            .replace(";secure", "")
+                            .replace("SameSite=None", "SameSite=Lax")
+                            .replace("samesite=none", "SameSite=Lax");
+                        out.push_str(&format!("{}: {}\r\n", name.as_str(), cleaned));
+                    } else {
+                        out.push_str(&format!("{}: {}\r\n", name.as_str(), val_str));
+                    }
+                }
+                let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
+                out.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: {}\r\n\r\n",
+                    body_bytes.len(),
+                    conn_hdr
+                ));
+                client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;
+                if !body_bytes.is_empty() {
+                    client.write_all(&body_bytes).await.map_err(|e| e.to_string())?;
+                }
+                client.flush().await.map_err(|e| e.to_string())?;
+                if client_wants_close {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                let msg = format!("upstream proxy error: {e}");
+                let err_resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    msg.len(),
+                    msg
+                );
+                let _ = client.write_all(err_resp.as_bytes()).await;
+                let _ = client.flush().await;
+                return Err(msg);
+            }
         }
     }
-    let resp_head = format!("{}\r\n\r\n", out_headers.join("\r\n"));
-    client.write_all(resp_head.as_bytes()).await.map_err(|e| e.to_string())?;
-    let resp_tail = &resp_buf[resp_header_end + 4..];
-    if !resp_tail.is_empty() {
-        client.write_all(resp_tail).await.map_err(|e| e.to_string())?;
-    }
-    let _ = tokio::io::copy(&mut tls, &mut client).await;
-    Ok(())
 }
 
 fn find_double_crlf(data: &[u8]) -> Option<usize> {

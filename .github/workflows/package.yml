@@ -25,6 +25,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -65,7 +73,6 @@ jobs:
           Get-ChildItem -Recurse "src-tauri/resources/bin" | Select-Object FullName, Length
 
       - name: Build Windows NSIS installer
-        working-directory: src-tauri
         run: cargo tauri build --bundles nsis
 
       - name: Upload Windows installer artifact
@@ -79,6 +86,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -125,7 +140,6 @@ jobs:
           ls -la src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
 
       - name: Build macOS DMG and App bundle
-        working-directory: src-tauri
         run: cargo tauri build --bundles dmg,app
 
       - name: Upload macOS DMG artifact

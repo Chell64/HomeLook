@@ -13,7 +13,7 @@ All-in-one open-source remote desktop carrier built on **EasyTier** (LGPL-3.0) +
 
 ## Repository Layout
 
-- `ui/` — Zero-build vanilla HTML/CSS/JS frontend (`withGlobalTauri: true`).
+- `src/` — **React 19 + TypeScript + Vite + Tailwind CSS v4 + Konsta UI v5** adaptive UI (Apple Liquid Glass, Google Material Design 3, Windows 11 Fluent Mica).
 - `src-tauri/` — Tauri v2 Rust backend (`protocol.rs`, `host.rs`, `proxy.rs`, `tray.rs`, `lib.rs`).
 - `scripts/gen_icons.py` — Pure stdlib icon generator (`ico`, `icns`, `png`).
 - `.github/workflows/` — Cloud-first CI (`check.yml` on Ubuntu 1x; `package.yml` on Windows & macOS).

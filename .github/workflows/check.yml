@@ -12,6 +12,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies and build
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
       - name: Install Tauri Linux system dependencies
         run: |
           sudo apt-get update

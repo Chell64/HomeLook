@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "konsta/react/theme.css";
+
+html,
+body,
+#root {
+  background: transparent;
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  overflow-x: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+}
+
+.theme-backdrop-glass {
+  background:
+    radial-gradient(circle at 14% 10%, rgba(56, 189, 248, 0.22), transparent 44%),
+    radial-gradient(circle at 86% 24%, rgba(99, 102, 241, 0.18), transparent 48%),
+    radial-gradient(circle at 50% 92%, rgba(14, 165, 233, 0.14), transparent 52%),
+    rgba(241, 245, 249, 0.56);
+}
+
+@media (prefers-color-scheme: dark) {
+  .theme-backdrop-glass {
+    background:
+      radial-gradient(circle at 14% 10%, rgba(56, 189, 248, 0.2), transparent 45%),
+      radial-gradient(circle at 86% 24%, rgba(129, 140, 248, 0.16), transparent 48%),
+      radial-gradient(circle at 50% 92%, rgba(14, 165, 233, 0.14), transparent 52%),
+      rgba(9, 14, 28, 0.68);
+  }
+}
+
+.theme-backdrop-md3 {
+  background: rgba(246, 248, 253, 0.92);
+}
+
+@media (prefers-color-scheme: dark) {
+  .theme-backdrop-md3 {
+    background: rgba(16, 20, 28, 0.92);
+  }
+}
+
+.theme-backdrop-fluent {
+  background: rgba(243, 245, 249, 0.72);
+}
+
+@media (prefers-color-scheme: dark) {
+  .theme-backdrop-fluent {
+    background: rgba(18, 24, 36, 0.74);
+  }
+}
+
+.glass-specular {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 12px 32px rgba(15, 23, 42, 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+  .glass-specular {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 14px 36px rgba(0, 0, 0, 0.42);
+  }
+}

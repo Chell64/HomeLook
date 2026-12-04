@@ -2,34 +2,31 @@ import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  App as KonstaApp,
-  Button,
-  Chip,
-  Glass,
-  Segmented,
-  SegmentedButton,
-  Sheet,
-  Toggle,
-} from "konsta/react";
-import {
   Check,
   Copy,
   Eye,
   EyeOff,
-  QrCode,
+  Laptop,
+  Monitor,
+  Pencil,
+  Play,
   RefreshCw,
   Settings,
+  SlidersHorizontal,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
   ConnectResult,
-  DesignPreference,
-  MobileGuide,
-  ResolvedDesign,
+  RecentPeer,
+  StreamSettings,
+  ThemeMode,
   UiState,
 } from "./types";
 
-const DESIGN_STORAGE_KEY = "homelook-design";
+type NavTab = "remote" | "devices" | "media" | "settings";
+
+const THEME_STORAGE_KEY = "homelook-theme";
 const DEFAULT_PEERS = [
   "tcp://easytier.weiai.org.cn:11010",
   "tcp://et1.fuis.top:11010",
@@ -47,14 +44,19 @@ const CLASH_DIRECT_RULES = [
   "  - IP-CIDR,10.64.0.0/10,DIRECT,no-resolve",
 ].join("\n");
 
-function detectPlatformDesign(): ResolvedDesign {
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("android")) return "md3";
-  if (ua.includes("mac") || ua.includes("iphone") || ua.includes("ipad")) {
-    return "glass";
-  }
-  return "fluent";
-}
+const DEFAULT_STREAM_SETTINGS: StreamSettings = {
+  quality_preset: "auto",
+  bitrate_mbps: 25,
+  fps: 60,
+  resolution: "device",
+  video_codec: "auto",
+  chroma_444: true,
+  hdr: false,
+  gaming_mode: false,
+  mute_host_audio: true,
+  audio_source: "system",
+  video_enhancement: false,
+};
 
 function formatDeviceId(raw: string): string {
   const digits = String(raw || "")
@@ -63,45 +65,101 @@ function formatDeviceId(raw: string): string {
   return digits.replace(/(\d{3})(?=\d)/g, "$1 ").trim();
 }
 
+function osShortLabel(os?: string): string {
+  const v = (os || "").toLowerCase();
+  if (v.includes("macos") || v.includes("darwin")) return "Mac";
+  if (v.includes("linux")) return "Linux";
+  if (v.includes("windows")) return "Win";
+  return "PC";
+}
+
+function Switch({
+  checked,
+  onChange,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange: () => void;
+  ariaLabel?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      onClick={onChange}
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+        checked ? "bg-sky-500" : "bg-slate-300 dark:bg-slate-600"
+      }`}
+    >
+      <span
+        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+          checked ? "translate-x-4" : "translate-x-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+function SegmentedGroup<T extends string | number>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onChange: (val: T) => void;
+}) {
+  return (
+    <div className="inline-flex flex-wrap gap-1 rounded-xl bg-slate-200/75 dark:bg-slate-800/90 p-1">
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={String(opt.value)}
+            type="button"
+            onClick={() => onChange(opt.value)}
+            className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              active
+                ? "bg-white dark:bg-slate-700 text-sky-600 dark:text-sky-400 shadow-xs"
+                : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function App() {
+  const [tab, setTab] = useState<NavTab>("remote");
   const [state, setState] = useState<UiState | null>(null);
+
   const [showPass, setShowPass] = useState(false);
+  const [editingPass, setEditingPass] = useState(false);
+  const [inlinePassInput, setInlinePassInput] = useState("");
+
   const [targetId, setTargetId] = useState("");
   const [targetPass, setTargetPass] = useState("");
   const [connecting, setConnecting] = useState(false);
 
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [mobileGuide, setMobileGuide] = useState<MobileGuide | null>(null);
-
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [customPassInput, setCustomPassInput] = useState("");
   const [peersText, setPeersText] = useState(DEFAULT_PEERS.join("\n"));
+  const [peersDirty, setPeersDirty] = useState(false);
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const [designPref, setDesignPref] = useState<DesignPreference>(() => {
-    const saved = localStorage.getItem(DESIGN_STORAGE_KEY);
-    if (
-      saved === "auto" ||
-      saved === "glass" ||
-      saved === "md3" ||
-      saved === "fluent"
-    ) {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "system" || saved === "light" || saved === "dark") {
       return saved;
     }
-    return "auto";
+    return "system";
   });
-
-  const [isDark, setIsDark] = useState(() =>
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
-
-  const resolvedDesign: ResolvedDesign = useMemo(
-    () => (designPref === "auto" ? detectPlatformDesign() : designPref),
-    [designPref]
-  );
-
-  const konstaTheme = resolvedDesign === "glass" ? "ios" : "material";
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -114,20 +172,25 @@ export default function App() {
   }, [toastMsg]);
 
   useEffect(() => {
+    localStorage.setItem(THEME_STORAGE_KEY, themeMode);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (e: MediaQueryListEvent) => setIsDark(e.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem(DESIGN_STORAGE_KEY, designPref);
-  }, [designPref]);
+    const apply = () => {
+      const dark =
+        themeMode === "dark" || (themeMode === "system" && mq.matches);
+      document.documentElement.classList.toggle("dark", dark);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themeMode]);
 
   const refreshState = async () => {
     try {
       const s = await invoke<UiState>("get_state");
       setState(s);
+      setPeersText((prev) =>
+        peersDirty ? prev : (s.bootstrap_peers || DEFAULT_PEERS).join("\n")
+      );
     } catch (err) {
       showToast(String(err));
     }
@@ -148,7 +211,7 @@ export default function App() {
       if (unlisten) unlisten();
       clearInterval(timer);
     };
-  }, []);
+  }, [peersDirty]);
 
   const copyText = async (text: string, label: string, key?: string) => {
     try {
@@ -187,10 +250,24 @@ export default function App() {
     }
   };
 
-  const handleConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanId = targetId.replace(/\D/g, "");
-    const cleanPass = targetPass.trim().toUpperCase();
+  const handleApplyPasscode = async (raw: string) => {
+    try {
+      const next = await invoke<UiState>("set_custom_passcode", {
+        passcode: raw,
+      });
+      setState(next);
+      setEditingPass(false);
+      setCustomPassInput("");
+      setShowPass(true);
+      showToast("验证码已更新");
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const connectWithCredentials = async (idRaw: string, passRaw: string) => {
+    const cleanId = idRaw.replace(/\D/g, "");
+    const cleanPass = passRaw.trim().toUpperCase();
     if (cleanId.length !== 9 || cleanPass.length < 4) {
       showToast("请输入 9 位设备码和验证码");
       return;
@@ -210,21 +287,42 @@ export default function App() {
     }
   };
 
-  const openMobileSheet = async () => {
+  const handleConnectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await connectWithCredentials(targetId, targetPass);
+  };
+
+  const handleConnectPeer = async (peer: RecentPeer) => {
+    setTargetId(formatDeviceId(peer.device_id));
+    setTargetPass(peer.passcode || "");
+    await connectWithCredentials(peer.device_id, peer.passcode);
+  };
+
+  const handleRemovePeer = async (deviceId: string) => {
     try {
-      const g = await invoke<MobileGuide>("get_mobile_guide");
-      setMobileGuide(g);
-      setMobileOpen(true);
+      const next = await invoke<UiState>("remove_recent_peer", { deviceId });
+      setState(next);
+      showToast("已移除设备");
     } catch (err) {
       showToast(String(err));
     }
   };
 
-  const openSettingsSheet = () => {
+  const streamSettings = state?.stream_settings || DEFAULT_STREAM_SETTINGS;
+
+  const updateStreamSettings = async (patch: Partial<StreamSettings>) => {
+    const updated: StreamSettings = { ...streamSettings, ...patch };
     if (state) {
-      setPeersText((state.bootstrap_peers || DEFAULT_PEERS).join("\n"));
+      setState({ ...state, stream_settings: updated });
     }
-    setSettingsOpen(true);
+    try {
+      const next = await invoke<UiState>("save_stream_settings", {
+        settings: updated,
+      });
+      setState(next);
+    } catch (err) {
+      showToast(String(err));
+    }
   };
 
   const handleSavePeers = async () => {
@@ -235,433 +333,704 @@ export default function App() {
     try {
       const next = await invoke<UiState>("save_bootstrap_peers", { peers });
       setState(next);
-      setSettingsOpen(false);
-      showToast("已保存");
+      setPeersDirty(false);
+      showToast("节点已保存");
     } catch (err) {
       showToast(String(err));
     }
   };
 
-  const statusMeta = useMemo(() => {
-    if (!state || !state.host_enabled) {
-      return { text: "已停止", dot: "bg-slate-400" };
-    }
-    if (state.host_status === "ready") {
-      return {
-        text: state.tun_mode === "no-tun" ? "就绪 (No-TUN)" : "就绪",
-        dot: "bg-emerald-500",
-      };
-    }
-    if (state.host_status === "error") {
-      return { text: "异常", dot: "bg-rose-500" };
-    }
-    return { text: "启动中", dot: "bg-amber-400" };
+  const statusDotClass = useMemo(() => {
+    if (!state || !state.host_enabled) return "bg-slate-400";
+    if (state.host_status === "ready") return "bg-emerald-500";
+    if (state.host_status === "error") return "bg-rose-500";
+    return "bg-amber-400";
   }, [state]);
 
-  const backdropClass =
-    resolvedDesign === "glass"
-      ? "theme-backdrop-glass"
-      : resolvedDesign === "md3"
-        ? "theme-backdrop-md3"
-        : "theme-backdrop-fluent";
-
-  const surfaceCardClass =
-    resolvedDesign === "md3"
-      ? "rounded-[28px] bg-slate-200/70 dark:bg-slate-800/80 p-4 shadow-sm"
-      : "rounded-[12px] border border-black/[0.06] dark:border-white/[0.09] bg-white/75 dark:bg-slate-900/65 backdrop-blur-xl p-4 shadow-sm";
-
-  const inputSurfaceClass =
-    resolvedDesign === "glass"
-      ? "rounded-2xl bg-white/50 dark:bg-white/10 border border-white/40 dark:border-white/15 backdrop-blur-md"
-      : resolvedDesign === "md3"
-        ? "rounded-2xl bg-white/80 dark:bg-slate-900/70 border border-slate-300/70 dark:border-slate-700"
-        : "rounded-lg bg-white/80 dark:bg-slate-950/60 border border-black/10 dark:border-white/12";
-
-  const renderPanel = (key: string, children: React.ReactNode) => {
-    if (resolvedDesign === "glass") {
-      return (
-        <Glass
-          key={key}
-          highlight
-          className="rounded-3xl p-4 glass-specular border border-white/45 dark:border-white/15"
-        >
-          {children}
-        </Glass>
-      );
-    }
-    return (
-      <div key={key} className={surfaceCardClass}>
-        {children}
-      </div>
-    );
-  };
+  const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
+    { id: "remote", label: "远程控制", icon: <Monitor className="w-4 h-4" /> },
+    { id: "devices", label: "设备列表", icon: <Laptop className="w-4 h-4" /> },
+    {
+      id: "media",
+      label: "画面与声音",
+      icon: <SlidersHorizontal className="w-4 h-4" />,
+    },
+  ];
 
   return (
-    <KonstaApp theme={konstaTheme} dark={isDark} safeAreas={false}>
-      <div
-        className={`min-h-screen w-full p-4 flex flex-col gap-3.5 text-slate-900 dark:text-slate-100 transition-colors ${backdropClass}`}
-      >
-        {/* Topbar */}
-        <header className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className={`w-2.5 h-2.5 rounded-full ${statusMeta.dot}`} />
-            <span className="text-[16px] font-bold tracking-tight">HomeLook</span>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-slate-600 dark:text-slate-300">
-              {statusMeta.text}
+    <div className="desktop-shell h-screen w-screen flex text-slate-900 dark:text-slate-100">
+      {/* Left Sidebar */}
+      <aside className="sidebar-surface w-44 shrink-0 border-r border-black/[0.06] dark:border-white/[0.08] flex flex-col justify-between p-3">
+        <div className="flex flex-col gap-5">
+          <div className="flex items-center gap-2.5 px-2 pt-1">
+            <span className={`w-2.5 h-2.5 rounded-full ${statusDotClass}`} />
+            <span className="text-[15px] font-bold tracking-tight">
+              HomeLook
             </span>
-            {state?.p2p_active ? (
-              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-400">
-                P2P
-              </span>
-            ) : (
-              state?.host_status === "ready" &&
-              state?.relay_online && (
-                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                  节点在线
-                </span>
-              )
-            )}
-            {state?.web_url && (
-              <button
-                type="button"
-                onClick={() => void openMobileSheet()}
-                className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/25 transition cursor-pointer"
-              >
-                Web 就绪
-              </button>
-            )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void openMobileSheet()}
-              aria-label="手机连接"
-              title="手机连接"
-              className="w-8 h-8 rounded-full flex items-center justify-center bg-white/60 dark:bg-white/10 border border-black/[0.06] dark:border-white/15 hover:bg-white/90 dark:hover:bg-white/20 transition cursor-pointer"
-            >
-              <QrCode className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={openSettingsSheet}
-              aria-label="设置"
-              title="设置"
-              className="w-8 h-8 rounded-full flex items-center justify-center bg-white/60 dark:bg-white/10 border border-black/[0.06] dark:border-white/15 hover:bg-white/90 dark:hover:bg-white/20 transition cursor-pointer"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-            <Toggle
-              checked={Boolean(state?.host_enabled)}
-              onChange={() => void handleToggleHost()}
-            />
-          </div>
-        </header>
-
-        {/* Host Card */}
-        {renderPanel(
-          "host-card",
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-slate-500 dark:text-slate-400">
-                本机
-              </span>
-              <span className="mono text-[11px] px-2 py-0.5 rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-slate-500 dark:text-slate-300">
-                {state?.host_ip || "--"}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="mono text-[28px] font-bold tracking-wider select-text">
-                {state ? formatDeviceId(state.device_id) : "--- --- ---"}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  state && void copyText(state.device_id, "设备码", "id")
-                }
-                className="h-8 px-2.5 rounded-xl flex items-center gap-1 text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.1] hover:bg-black/[0.1] dark:hover:bg-white/[0.18] transition cursor-pointer"
-              >
-                {copiedKey === "id" ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>复制</span>
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/[0.04] dark:bg-white/[0.07]">
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                验证码
-              </span>
-              <span className="mono text-[15px] font-bold tracking-[0.16em] select-text">
-                {state ? (showPass ? state.passcode : "••••••") : "••••••"}
-              </span>
-              <div className="flex items-center gap-1">
+          <nav className="flex flex-col gap-1">
+            {navItems.map((item) => {
+              const active = tab === item.id;
+              return (
                 <button
+                  key={item.id}
                   type="button"
-                  onClick={() => setShowPass((v) => !v)}
-                  aria-label="显示验证码"
-                  className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.07] dark:hover:bg-white/[0.12] transition cursor-pointer"
+                  onClick={() => setTab(item.id)}
+                  className={`flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-semibold transition cursor-pointer ${
+                    active
+                      ? "bg-sky-500/12 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400"
+                      : "text-slate-600 dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                  }`}
                 >
-                  {showPass ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
+                  {item.icon}
+                  <span>{item.label}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleRotatePass()}
-                  aria-label="刷新验证码"
-                  className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.07] dark:hover:bg-white/[0.12] transition cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
+              );
+            })}
+          </nav>
+        </div>
 
-            <Button
-              rounded={resolvedDesign !== "fluent"}
-              tonal
-              onClick={() =>
-                state &&
-                void copyText(
-                  `设备码: ${formatDeviceId(state.device_id)}\n验证码: ${state.passcode}`,
-                  "连接信息",
-                  "bundle"
-                )
-              }
-            >
-              复制连接信息
-            </Button>
-          </div>
-        )}
-
-        {/* Connect Card */}
-        {renderPanel(
-          "connect-card",
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-slate-500 dark:text-slate-400">
-                远程连接
-              </span>
-            </div>
-
-            <form onSubmit={(e) => void handleConnect(e)} className="flex flex-col gap-2.5">
-              <div className="grid grid-cols-[1.5fr_1fr] gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  placeholder="目标设备码"
-                  maxLength={11}
-                  value={targetId}
-                  onChange={(e) => setTargetId(formatDeviceId(e.target.value))}
-                  autoComplete="off"
-                  required
-                  className={`mono px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-sky-500/50 ${inputSurfaceClass}`}
-                />
-                <input
-                  type="text"
-                  placeholder="验证码"
-                  maxLength={6}
-                  value={targetPass}
-                  onChange={(e) =>
-                    setTargetPass(
-                      e.target.value
-                        .toUpperCase()
-                        .replace(/[^A-Z0-9]/g, "")
-                        .slice(0, 6)
-                    )
-                  }
-                  autoComplete="off"
-                  required
-                  className={`mono px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-sky-500/50 ${inputSurfaceClass}`}
-                />
-              </div>
-
-              <Button
-                type="submit"
-                rounded={resolvedDesign !== "fluent"}
-                large
-                disabled={connecting}
-              >
-                {connecting ? "连接中..." : "连接"}
-              </Button>
-            </form>
-
-            {state && state.recent_peers.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {state.recent_peers.map((item) => (
-                  <Chip
-                    key={item.device_id}
-                    className="cursor-pointer"
-                    onClick={() => {
-                      setTargetId(formatDeviceId(item.device_id));
-                      setTargetPass(item.passcode || "");
-                    }}
-                  >
-                    <span className="mono mr-1">
-                      {formatDeviceId(item.device_id)}
-                    </span>
-                    {item.hostname && <span>{item.hostname}</span>}
-                  </Chip>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Mobile QR Sheet */}
-        <Sheet
-          opened={mobileOpen}
-          onBackdropClick={() => setMobileOpen(false)}
-          className="pb-4"
+        <button
+          type="button"
+          onClick={() => setTab("settings")}
+          className={`flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-semibold transition cursor-pointer ${
+            tab === "settings"
+              ? "bg-sky-500/12 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400"
+              : "text-slate-600 dark:text-slate-400 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+          }`}
         >
-          <div className="p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-bold">网页 / 手机访问</span>
-              <button
-                type="button"
-                onClick={() => setMobileOpen(false)}
-                aria-label="关闭"
-                className="w-7 h-7 rounded-full flex items-center justify-center bg-black/[0.06] dark:bg-white/10 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+          <Settings className="w-4 h-4" />
+          <span>设置</span>
+        </button>
+      </aside>
 
-            {mobileGuide && (
-              <>
-                <div
-                  className="bg-white rounded-2xl p-3 flex justify-center mx-auto [&>svg]:w-40 [&>svg]:h-40"
-                  dangerouslySetInnerHTML={{ __html: mobileGuide.qr_svg }}
-                />
-
-                <div className="flex flex-col gap-1.5">
-                  {(
-                    [
-                      ["公网 Web", mobileGuide.web_url || "正在分配..."],
-                      ["访问 PIN", mobileGuide.access_pin || "--"],
-                      ["组网地址", mobileGuide.url],
-                      ["网络名", mobileGuide.network_name],
-                      ["密钥", mobileGuide.network_secret],
-                    ] as const
-                  ).map(([label, val]) => (
-                    <div
-                      key={label}
-                      className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-black/[0.05] dark:bg-white/[0.08] text-xs"
-                    >
-                      <span className="text-slate-500 dark:text-slate-400 shrink-0">
-                        {label}
+      {/* Main Content */}
+      <main className="flex-1 overflow-y-auto p-6">
+        {tab === "remote" && (
+          <div className="h-full flex flex-col justify-between gap-4">
+            <div className="grid grid-cols-2 gap-5 flex-1">
+              {/* Local Host Card */}
+              <section className="card-surface rounded-2xl p-5 flex flex-col justify-between">
+                <div className="flex flex-col gap-4">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-sm font-bold truncate">
+                        {state?.hostname || "本机"}
                       </span>
-                      <span className="mono truncate select-text">{val}</span>
+                      <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.1] text-slate-500 dark:text-slate-300">
+                        {osShortLabel(state?.os)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        允许被控
+                      </span>
+                      <Switch
+                        checked={Boolean(state?.host_enabled)}
+                        onChange={() => void handleToggleHost()}
+                        ariaLabel="允许被控"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 pt-2">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      本机设备码
+                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="mono text-[26px] font-bold tracking-wider select-text">
+                        {state ? formatDeviceId(state.device_id) : "--- --- ---"}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => void copyText(val, label)}
-                        className="px-2 py-0.5 rounded-lg bg-white/70 dark:bg-white/15 font-semibold shrink-0 cursor-pointer"
+                        onClick={() =>
+                          state && void copyText(state.device_id, "设备码", "id")
+                        }
+                        className="h-8 px-2.5 rounded-lg flex items-center gap-1 text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
                       >
-                        复制
+                        {copiedKey === "id" ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>复制</span>
                       </button>
                     </div>
-                  ))}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/[0.035] dark:bg-white/[0.06]">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                      验证码
+                    </span>
+                    {editingPass ? (
+                      <div className="flex items-center gap-1 flex-1 justify-end">
+                        <input
+                          type="text"
+                          value={inlinePassInput}
+                          maxLength={8}
+                          onChange={(e) =>
+                            setInlinePassInput(
+                              e.target.value
+                                .toUpperCase()
+                                .replace(/[^A-Z0-9]/g, "")
+                            )
+                          }
+                          className="mono w-24 px-2 py-0.5 text-sm font-bold rounded bg-white dark:bg-slate-900 border border-sky-500 outline-none"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleApplyPasscode(inlinePassInput)}
+                          className="w-7 h-7 rounded-lg flex items-center justify-center bg-sky-500 text-white cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPass(false)}
+                          className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="mono text-[16px] font-bold tracking-[0.16em] select-text">
+                          {state
+                            ? showPass
+                              ? state.passcode
+                              : "••••••"
+                            : "••••••"}
+                        </span>
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowPass((v) => !v)}
+                            aria-label="显示验证码"
+                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.07] dark:hover:bg-white/[0.12] transition cursor-pointer"
+                          >
+                            {showPass ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInlinePassInput(state?.passcode || "");
+                              setEditingPass(true);
+                            }}
+                            aria-label="编辑验证码"
+                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.07] dark:hover:bg-white/[0.12] transition cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRotatePass()}
+                            aria-label="刷新验证码"
+                            className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.07] dark:hover:bg-white/[0.12] transition cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      state &&
+                      void copyText(
+                        `设备码: ${formatDeviceId(state.device_id)}\n验证码: ${state.passcode}`,
+                        "连接信息",
+                        "bundle"
+                      )
+                    }
+                    className="w-full py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer"
+                  >
+                    复制本机连接信息
+                  </button>
                 </div>
-              </>
+
+                {/* Status Pills */}
+                <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  <span className="mono text-[11px] px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300">
+                    {state?.host_ip || "--"}
+                  </span>
+                  {state?.p2p_active ? (
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                      P2P 直连
+                    </span>
+                  ) : (
+                    state?.host_status === "ready" &&
+                    state?.relay_online && (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                        节点在线
+                      </span>
+                    )
+                  )}
+                  {state?.tun_mode === "no-tun" && state?.host_enabled && (
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                      No-TUN
+                    </span>
+                  )}
+                  {state?.last_error && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-600 dark:text-rose-400 truncate max-w-full">
+                      {state.last_error}
+                    </span>
+                  )}
+                </div>
+              </section>
+
+              {/* Remote Connect Card */}
+              <section className="card-surface rounded-2xl p-5 flex flex-col justify-between">
+                <form
+                  onSubmit={(e) => void handleConnectSubmit(e)}
+                  className="flex flex-col gap-4"
+                >
+                  <span className="text-sm font-bold">远程控制</span>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      伙伴设备码
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="输入 9 位设备码"
+                      maxLength={11}
+                      value={targetId}
+                      onChange={(e) => setTargetId(formatDeviceId(e.target.value))}
+                      autoComplete="off"
+                      required
+                      className="mono w-full px-3.5 py-2.5 text-base font-semibold rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      验证码
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="输入 4-8 位验证码"
+                      maxLength={8}
+                      value={targetPass}
+                      onChange={(e) =>
+                        setTargetPass(
+                          e.target.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9]/g, "")
+                            .slice(0, 8)
+                        )
+                      }
+                      autoComplete="off"
+                      required
+                      className="mono w-full px-3.5 py-2.5 text-base font-semibold rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={connecting}
+                    className="mt-1 w-full py-2.5 rounded-xl flex items-center justify-center gap-2 text-sm font-bold bg-sky-500 hover:bg-sky-600 disabled:opacity-60 text-white shadow-sm transition cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    <span>{connecting ? "正在连接..." : "进入桌面"}</span>
+                  </button>
+                </form>
+
+                {/* Recent Chips */}
+                <div className="pt-3 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  {state && state.recent_peers.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {state.recent_peers.slice(0, 4).map((peer) => (
+                        <div
+                          key={peer.device_id}
+                          onClick={() => {
+                            setTargetId(formatDeviceId(peer.device_id));
+                            setTargetPass(peer.passcode || "");
+                          }}
+                          onDoubleClick={() => void handleConnectPeer(peer)}
+                          className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg text-xs bg-black/[0.045] dark:bg-white/[0.08] hover:bg-sky-500/15 dark:hover:bg-sky-500/20 transition cursor-pointer"
+                        >
+                          <span className="font-semibold truncate max-w-[90px]">
+                            {peer.hostname || formatDeviceId(peer.device_id)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleConnectPeer(peer);
+                            }}
+                            aria-label="立即连接"
+                            className="w-5 h-5 rounded flex items-center justify-center text-sky-600 dark:text-sky-400 hover:bg-sky-500 hover:text-white transition cursor-pointer"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-slate-400 dark:text-slate-500">
+                      暂无最近连接记录
+                    </span>
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {tab === "devices" && (
+          <div className="flex flex-col gap-4">
+            <h2 className="text-base font-bold">设备列表</h2>
+            {state && state.recent_peers.length > 0 ? (
+              <div className="grid grid-cols-2 gap-3.5">
+                {state.recent_peers.map((peer) => (
+                  <div
+                    key={peer.device_id}
+                    className="card-surface rounded-2xl p-4 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex flex-col gap-1 min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                          {osShortLabel(peer.os)}
+                        </span>
+                        <span className="text-sm font-bold truncate">
+                          {peer.hostname || "未命名主机"}
+                        </span>
+                      </div>
+                      <span className="mono text-xs text-slate-500 dark:text-slate-400">
+                        {formatDeviceId(peer.device_id)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => void handleConnectPeer(peer)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-60 text-white transition cursor-pointer"
+                      >
+                        连接
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemovePeer(peer.device_id)}
+                        aria-label="删除设备"
+                        className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="card-surface rounded-2xl p-10 text-center text-sm text-slate-400 dark:text-slate-500">
+                暂无历史设备
+              </div>
             )}
           </div>
-        </Sheet>
+        )}
 
-        {/* Settings Sheet */}
-        <Sheet
-          opened={settingsOpen}
-          onBackdropClick={() => setSettingsOpen(false)}
-          className="pb-4"
-        >
-          <div className="p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-bold">设置</span>
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(false)}
-                aria-label="关闭"
-                className="w-7 h-7 rounded-full flex items-center justify-center bg-black/[0.06] dark:bg-white/10 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        {tab === "media" && (
+          <div className="flex flex-col gap-4">
+            <h2 className="text-base font-bold">画面与声音</h2>
+
+            <div className="card-surface rounded-2xl p-4 flex flex-col gap-4">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  画质
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.quality_preset}
+                  options={[
+                    { value: "auto", label: "自动" },
+                    { value: "smooth", label: "流畅 10M" },
+                    { value: "hd", label: "高清 25M" },
+                    { value: "original", label: "原画 50M" },
+                    { value: "custom", label: "自定义" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings({ quality_preset: val })
+                  }
+                />
+              </div>
+
+              {streamSettings.quality_preset === "custom" && (
+                <div className="flex items-center justify-between gap-4 pl-2">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    目标码率
+                  </span>
+                  <div className="flex items-center gap-3 flex-1 max-w-xs">
+                    <input
+                      type="range"
+                      min={5}
+                      max={150}
+                      step={5}
+                      value={streamSettings.bitrate_mbps}
+                      onChange={(e) =>
+                        void updateStreamSettings({
+                          bitrate_mbps: Number(e.target.value),
+                        })
+                      }
+                      className="flex-1 accent-sky-500 cursor-pointer"
+                    />
+                    <span className="mono text-xs font-bold w-16 text-right">
+                      {streamSettings.bitrate_mbps} Mbps
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  帧率
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.fps}
+                  options={[
+                    { value: 30, label: "30" },
+                    { value: 60, label: "60" },
+                    { value: 120, label: "120" },
+                    { value: 144, label: "144 FPS" },
+                  ]}
+                  onChange={(val) => void updateStreamSettings({ fps: val })}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  分辨率
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.resolution}
+                  options={[
+                    { value: "device", label: "匹配窗口" },
+                    { value: "source", label: "原画直出" },
+                    { value: "1080p", label: "1080P" },
+                    { value: "1440p", label: "2K" },
+                    { value: "2160p", label: "4K" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings({ resolution: val })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  编码
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.video_codec}
+                  options={[
+                    { value: "auto", label: "自动" },
+                    { value: "hevc", label: "HEVC" },
+                    { value: "av1", label: "AV1" },
+                    { value: "h264", label: "H.264" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings({ video_codec: val })
+                  }
+                />
+              </div>
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            <div className="card-surface rounded-2xl p-4 grid grid-cols-2 gap-x-8 gap-y-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  4:4:4 真彩
+                </span>
+                <Switch
+                  checked={streamSettings.chroma_444}
+                  onChange={() =>
+                    void updateStreamSettings({
+                      chroma_444: !streamSettings.chroma_444,
+                    })
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  HDR
+                </span>
+                <Switch
+                  checked={streamSettings.hdr}
+                  onChange={() =>
+                    void updateStreamSettings({ hdr: !streamSettings.hdr })
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  游戏鼠标
+                </span>
+                <Switch
+                  checked={streamSettings.gaming_mode}
+                  onChange={() =>
+                    void updateStreamSettings({
+                      gaming_mode: !streamSettings.gaming_mode,
+                    })
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  锐化增强
+                </span>
+                <Switch
+                  checked={streamSettings.video_enhancement}
+                  onChange={() =>
+                    void updateStreamSettings({
+                      video_enhancement: !streamSettings.video_enhancement,
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  被控端静音
+                </span>
+                <Switch
+                  checked={streamSettings.mute_host_audio}
+                  onChange={() =>
+                    void updateStreamSettings({
+                      mute_host_audio: !streamSettings.mute_host_audio,
+                    })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  音源
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.audio_source}
+                  options={[
+                    { value: "system", label: "系统全局" },
+                    { value: "focused", label: "当前焦点窗口" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings({ audio_source: val })
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "settings" && (
+          <div className="flex flex-col gap-4">
+            <h2 className="text-base font-bold">设置</h2>
+
+            <div className="card-surface rounded-2xl p-4 flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                 外观
               </span>
-              <Segmented strong rounded>
-                {(
-                  [
-                    ["auto", "自动"],
-                    ["glass", "Liquid Glass"],
-                    ["md3", "MD3"],
-                    ["fluent", "Fluent"],
-                  ] as const
-                ).map(([val, label]) => (
-                  <SegmentedButton
-                    key={val}
-                    active={designPref === val}
-                    onClick={() => setDesignPref(val)}
-                  >
-                    {label}
-                  </SegmentedButton>
-                ))}
-              </Segmented>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                EasyTier 节点
-              </span>
-              <textarea
-                rows={3}
-                value={peersText}
-                onChange={(e) => setPeersText(e.target.value)}
-                className={`mono w-full px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-sky-500/50 ${inputSurfaceClass}`}
+              <SegmentedGroup
+                value={themeMode}
+                options={[
+                  { value: "system", label: "跟随系统" },
+                  { value: "light", label: "浅色" },
+                  { value: "dark", label: "深色" },
+                ]}
+                onChange={setThemeMode}
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <Button
-                tonal
-                small
-                onClick={() => void copyText(CLASH_DIRECT_RULES, " Clash 直连规则")}
-              >
-                复制 Clash 直连规则
-              </Button>
+            <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                固定验证码
+              </span>
               <div className="flex items-center gap-2">
-                <Button
-                  clear
-                  small
-                  onClick={() => setPeersText(DEFAULT_PEERS.join("\n"))}
+                <input
+                  type="text"
+                  placeholder="4-8 位字母或数字"
+                  maxLength={8}
+                  value={customPassInput}
+                  onChange={(e) =>
+                    setCustomPassInput(
+                      e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "")
+                    )
+                  }
+                  className="mono w-44 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleApplyPasscode(customPassInput)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
+                >
+                  应用
+                </button>
+              </div>
+            </div>
+
+            <div className="card-surface rounded-2xl p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  组网节点
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(CLASH_DIRECT_RULES, "代理直连规则")
+                  }
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
+                >
+                  复制代理直连规则
+                </button>
+              </div>
+
+              <textarea
+                rows={4}
+                value={peersText}
+                onChange={(e) => {
+                  setPeersDirty(true);
+                  setPeersText(e.target.value);
+                }}
+                className="mono w-full px-3 py-2 text-xs rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+              />
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPeersDirty(true);
+                    setPeersText(DEFAULT_PEERS.join("\n"));
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition cursor-pointer"
                 >
                   恢复默认
-                </Button>
-                <Button
-                  rounded={resolvedDesign !== "fluent"}
-                  small
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleSavePeers()}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
                 >
-                  保存
-                </Button>
+                  保存节点
+                </button>
               </div>
             </div>
           </div>
-        </Sheet>
-
-        {/* Floating Toast */}
-        {toastMsg && (
-          <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-1.5 rounded-full text-xs font-semibold bg-slate-900/90 text-white dark:bg-white/90 dark:text-slate-900 shadow-lg backdrop-blur-md">
-            {toastMsg}
-          </div>
         )}
-      </div>
-    </KonstaApp>
+      </main>
+
+      {toastMsg && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-1.5 rounded-full text-xs font-semibold bg-slate-900/90 text-white dark:bg-white/90 dark:text-slate-900 shadow-lg backdrop-blur-md">
+          {toastMsg}
+        </div>
+      )}
+    </div>
   );
 }

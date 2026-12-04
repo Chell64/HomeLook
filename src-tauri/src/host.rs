@@ -22,26 +22,122 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
 pub const HANDSHAKE_PORT: u16 = 48444;
+pub const EASYTIER_LISTEN_PORT: u16 = 48445;
 pub const MOONLIGHT_HTTPS_PORT: u16 = 48443;
 pub const MOONLIGHT_HTTP_PORT: u16 = 48080;
 pub const MOONLIGHT_WS_PORT: u16 = 48001;
 pub const HOST_RPC_PORT: u16 = 15888;
+
+fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "HomeLook-PC".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StreamSettings {
+    pub quality_preset: String,
+    pub bitrate_mbps: u32,
+    pub fps: u32,
+    pub resolution: String,
+    pub video_codec: String,
+    pub chroma_444: bool,
+    pub hdr: bool,
+    pub gaming_mode: bool,
+    pub mute_host_audio: bool,
+    pub audio_source: String,
+    pub video_enhancement: bool,
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        Self {
+            quality_preset: "auto".to_string(),
+            bitrate_mbps: 25,
+            fps: 60,
+            resolution: "device".to_string(),
+            video_codec: "auto".to_string(),
+            chroma_444: true,
+            hdr: false,
+            gaming_mode: false,
+            mute_host_audio: true,
+            audio_source: "system".to_string(),
+            video_enhancement: false,
+        }
+    }
+}
+
+impl StreamSettings {
+    pub fn to_moonlight_json(&self) -> Map<String, Value> {
+        let effective_mbps = match self.quality_preset.as_str() {
+            "smooth" => 10,
+            "hd" => 25,
+            "original" => 50,
+            "custom" => self.bitrate_mbps.clamp(5, 150),
+            _ => 25,
+        };
+        let (res_mode, cw, ch) = match self.resolution.as_str() {
+            "source" => ("source", 1920u32, 1080u32),
+            "1080p" => ("custom", 1920u32, 1080u32),
+            "1440p" => ("custom", 2560u32, 1440u32),
+            "2160p" => ("custom", 3840u32, 2160u32),
+            _ => ("device", 1920u32, 1080u32),
+        };
+        let codec = match self.video_codec.as_str() {
+            "hevc" | "av1" | "h264" => self.video_codec.as_str(),
+            _ => "auto",
+        };
+        let audio_src = if self.audio_source == "focused" {
+            "focused"
+        } else {
+            "system"
+        };
+        let mut map = Map::new();
+        map.insert("stream_bitrate".to_string(), json!(effective_mbps * 1000));
+        map.insert(
+            "stream_bitrate_auto".to_string(),
+            json!(self.quality_preset == "auto"),
+        );
+        map.insert("stream_fps".to_string(), json!(self.fps));
+        map.insert("stream_resolution".to_string(), json!(res_mode));
+        map.insert("stream_custom_width".to_string(), json!(cw));
+        map.insert("stream_custom_height".to_string(), json!(ch));
+        map.insert("stream_height".to_string(), json!(ch));
+        map.insert("video_codec".to_string(), json!(codec));
+        map.insert("chroma_444_enabled".to_string(), json!(self.chroma_444));
+        map.insert("hdr_enabled".to_string(), json!(self.hdr));
+        map.insert("gaming_mode".to_string(), json!(self.gaming_mode));
+        map.insert("mute_host_audio".to_string(), json!(self.mute_host_audio));
+        map.insert("audio_source".to_string(), json!(audio_src));
+        map.insert(
+            "video_enhancement".to_string(),
+            json!(if self.video_enhancement { "on" } else { "off" }),
+        );
+        map.insert("video_enhancement_algo".to_string(), json!("auto"));
+        map
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentPeer {
     pub device_id: String,
     pub passcode: String,
     pub hostname: String,
+    #[serde(default)]
+    pub os: String,
     pub last_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedConfig {
     pub device_id: String,
     pub passcode: String,
     pub host_enabled: bool,
     pub bootstrap_peers: Vec<String>,
     pub recent_peers: Vec<RecentPeer>,
+    pub stream_settings: StreamSettings,
 }
 
 impl Default for PersistedConfig {
@@ -52,12 +148,15 @@ impl Default for PersistedConfig {
             host_enabled: true,
             bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| s.to_string()).collect(),
             recent_peers: Vec::new(),
+            stream_settings: StreamSettings::default(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiState {
+    pub hostname: String,
+    pub os: String,
     pub device_id: String,
     pub passcode: String,
     pub host_enabled: bool,
@@ -70,6 +169,7 @@ pub struct UiState {
     pub web_url: String,
     pub bootstrap_peers: Vec<String>,
     pub recent_peers: Vec<RecentPeer>,
+    pub stream_settings: StreamSettings,
     pub last_error: Option<String>,
 }
 
@@ -83,6 +183,7 @@ pub struct HandshakeResponse {
 }
 
 pub struct HostManager {
+    hostname: String,
     config: PersistedConfig,
     config_path: PathBuf,
     app_data_dir: PathBuf,
@@ -123,6 +224,7 @@ impl HostManager {
         config.bootstrap_peers = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
 
         let mgr = Self {
+            hostname: local_hostname(),
             config,
             config_path,
             app_data_dir: base_dir,
@@ -154,6 +256,8 @@ impl HostManager {
             .map(|c| c.host_ip)
             .unwrap_or_else(|_| "--".to_string());
         UiState {
+            hostname: self.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
             device_id: self.config.device_id.clone(),
             passcode: self.config.passcode.clone(),
             host_enabled: self.config.host_enabled,
@@ -166,11 +270,12 @@ impl HostManager {
             web_url: self.web_url.clone(),
             bootstrap_peers: self.config.bootstrap_peers.clone(),
             recent_peers: self.config.recent_peers.clone(),
+            stream_settings: self.config.stream_settings.clone(),
             last_error: self.last_error.clone(),
         }
     }
 
-    pub fn record_recent_peer(&mut self, device_id: &str, passcode: &str, hostname: &str) {
+    pub fn record_recent_peer(&mut self, device_id: &str, passcode: &str, hostname: &str, os: &str) {
         let clean = clean_device_id(device_id);
         let now = unix_now();
         self.config.recent_peers.retain(|p| p.device_id != clean);
@@ -180,10 +285,17 @@ impl HostManager {
                 device_id: clean,
                 passcode: passcode.to_uppercase(),
                 hostname: hostname.to_string(),
+                os: os.to_string(),
                 last_used: now,
             },
         );
-        self.config.recent_peers.truncate(5);
+        self.config.recent_peers.truncate(12);
+        self.save_sync();
+    }
+
+    pub fn remove_recent_peer(&mut self, device_id: &str) {
+        let clean = clean_device_id(device_id);
+        self.config.recent_peers.retain(|p| p.device_id != clean);
         self.save_sync();
     }
 
@@ -198,6 +310,26 @@ impl HostManager {
         self.config.passcode.clone()
     }
 
+    pub fn set_custom_passcode(&mut self, raw: &str) -> Result<String, String> {
+        let cleaned = normalize_custom_passcode(raw)?;
+        self.config.passcode = cleaned.clone();
+        self.save_sync();
+        Ok(cleaned)
+    }
+
+    pub fn set_stream_settings(&mut self, settings: StreamSettings) {
+        self.config.stream_settings = settings;
+        self.save_sync();
+        self.sync_moonlight_config_file();
+    }
+
+    pub fn sync_moonlight_config_file(&self) {
+        let mw_dir = self.app_data_dir.join("moonlightweb");
+        let _ = std::fs::create_dir_all(&mw_dir);
+        let mw_cfg = mw_dir.join("settings.json");
+        prepare_moonlightweb_config(&mw_cfg, &self.config.stream_settings);
+    }
+
     pub fn set_enabled_flag(&mut self, enabled: bool) {
         self.config.host_enabled = enabled;
         self.save_sync();
@@ -205,6 +337,12 @@ impl HostManager {
 
     pub fn config_snapshot(&self) -> PersistedConfig {
         self.config.clone()
+    }
+
+    pub fn stop_moonlight_only_sync(&mut self) {
+        if let Some(mut c) = self.moonlight_child.take() {
+            let _ = c.start_kill();
+        }
     }
 
     pub fn stop_children_sync(&mut self) {
@@ -219,6 +357,19 @@ impl HostManager {
         self.relay_online = false;
         self.web_url.clear();
     }
+}
+
+pub fn normalize_custom_passcode(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .trim()
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !(4..=8).contains(&cleaned.len()) {
+        return Err("验证码需为 4-8 位字母或数字".to_string());
+    }
+    Ok(cleaned)
 }
 
 pub fn unix_now() -> u64 {
@@ -288,43 +439,49 @@ pub async fn is_process_elevated() -> bool {
     }
 }
 
-async fn doh_resolve_ipv4(client: &reqwest::Client, host: &str) -> Option<Vec<IpAddr>> {
-    for endpoint in ["https://223.5.5.5/resolve", "https://223.6.6.6/resolve"] {
-        let url = format!("{endpoint}?name={host}&type=A");
-        let Ok(resp) = client.get(&url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(val) = resp.json::<Value>().await else {
-            continue;
-        };
-        let status = val.get("Status").and_then(|s| s.as_u64()).unwrap_or(1);
-        if status == 3 {
-            // Authoritative NXDOMAIN; do not fall back to poisoned Fake-IP OS resolver
-            return Some(Vec::new());
-        }
-        if status == 0 {
-            let mut ips = Vec::new();
-            if let Some(answers) = val.get("Answer").and_then(|a| a.as_array()) {
-                for ans in answers {
-                    if ans.get("type").and_then(|t| t.as_u64()) != Some(1) {
-                        continue;
-                    }
-                    if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
-                        if let Ok(ip) = data.parse::<IpAddr>() {
-                            if is_usable_public_ip(ip) {
-                                ips.push(ip);
+async fn doh_resolve_ips(client: &reqwest::Client, host: &str) -> Option<Vec<IpAddr>> {
+    let mut ips = Vec::new();
+    let mut saw_response = false;
+
+    for (qtype, expected_rr) in [("A", 1u64), ("AAAA", 28u64)] {
+        for endpoint in ["https://223.5.5.5/resolve", "https://223.6.6.6/resolve"] {
+            let url = format!("{endpoint}?name={host}&type={qtype}");
+            let Ok(resp) = client.get(&url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<Value>().await else {
+                continue;
+            };
+            saw_response = true;
+            let status = val.get("Status").and_then(|s| s.as_u64()).unwrap_or(1);
+            if status == 0 {
+                if let Some(answers) = val.get("Answer").and_then(|a| a.as_array()) {
+                    for ans in answers {
+                        if ans.get("type").and_then(|t| t.as_u64()) != Some(expected_rr) {
+                            continue;
+                        }
+                        if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
+                            if let Ok(ip) = data.parse::<IpAddr>() {
+                                if is_usable_public_ip(ip) && !ips.contains(&ip) {
+                                    ips.push(ip);
+                                }
                             }
                         }
                     }
                 }
             }
-            return Some(ips);
+            break;
         }
     }
-    None
+
+    if saw_response {
+        Some(ips)
+    } else {
+        None
+    }
 }
 
 pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
@@ -372,9 +529,21 @@ pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
 
         let mut resolved_for_host = false;
         if let Some(ref client) = doh_client {
-            if let Some(ips) = doh_resolve_ipv4(client, clean_host).await {
-                for ip in ips.into_iter().take(2) {
-                    push_unique(format!("{scheme}://{ip}:{port}"));
+            if let Some(ips) = doh_resolve_ips(client, clean_host).await {
+                let mut v4_count = 0usize;
+                let mut v6_count = 0usize;
+                for ip in ips {
+                    match ip {
+                        IpAddr::V4(v4) if v4_count < 2 => {
+                            v4_count += 1;
+                            push_unique(format!("{scheme}://{v4}:{port}"));
+                        }
+                        IpAddr::V6(v6) if v6_count < 1 => {
+                            v6_count += 1;
+                            push_unique(format!("{scheme}://[{v6}]:{port}"));
+                        }
+                        _ => {}
+                    }
                 }
                 resolved_for_host = true;
             }
@@ -403,7 +572,7 @@ pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
     }
 }
 
-fn prepare_moonlightweb_config(mw_cfg: &Path) {
+pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettings) {
     let mut map: Map<String, Value> = std::fs::read_to_string(mw_cfg)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -415,31 +584,44 @@ fn prepare_moonlightweb_config(mw_cfg: &Path) {
     map.insert("setup_completed".to_string(), json!(true));
     map.insert("native_host_enabled".to_string(), json!(true));
 
-    if map
-        .get("homelook_web_provisioned_v1")
-        .and_then(|v| v.as_bool())
-        != Some(true)
-    {
-        map.insert("internet_access_enabled".to_string(), json!(true));
-        map.insert("homelook_web_provisioned_v1".to_string(), json!(true));
-        map.remove("public_ip");
-        if !map.contains_key("internet_consent") {
-            map.insert(
-                "internet_consent".to_string(),
-                json!({
-                    "at": "2026-12-05T00:00:00Z",
-                    "mechanism": "rendezvous",
-                    "message": "Authorized by HomeLook",
-                    "source": "installer",
-                    "version": 2
-                }),
-            );
-        }
+    // Strictly run MoonlightWeb as headless local core: disable public rendezvous, tray notices & telemetry
+    map.insert("internet_access_enabled".to_string(), json!(false));
+    map.insert("stream_notifications".to_string(), json!(false));
+    map.insert("session_metrics_enabled".to_string(), json!(false));
+    map.insert("update_relay_enabled".to_string(), json!(false));
+    map.insert("ice_tcp_passive".to_string(), json!(true));
+    map.remove("public_ip");
+
+    for (k, v) in stream_settings.to_moonlight_json() {
+        map.insert(k, v);
     }
 
     if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
         let _ = std::fs::write(mw_cfg, pretty);
     }
+}
+
+fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Result<Child, String> {
+    let mut cmd = Command::new(mw_bin);
+    configure_hidden_command(&mut cmd);
+    // MW_SERVICE=1 suppresses MoonlightWeb's own TrayManager, desktop shortcuts & browser auto-open
+    // while keeping native capture/encode active in the current desktop session.
+    cmd.env("MW_SERVICE", "1");
+    cmd.args([
+        "--autostart",
+        "--https-port",
+        &MOONLIGHT_HTTPS_PORT.to_string(),
+        "--http-port",
+        &MOONLIGHT_HTTP_PORT.to_string(),
+        "--ws-port",
+        &MOONLIGHT_WS_PORT.to_string(),
+    ])
+    .arg("--config")
+    .arg(mw_cfg)
+    .arg("--log")
+    .arg(mw_log);
+
+    cmd.spawn().map_err(|e| format!("启动 MoonlightWeb 失败: {e}"))
 }
 
 fn build_local_mw_https_client() -> Result<reqwest::Client, String> {
@@ -468,16 +650,24 @@ async fn mw_admin_post(
     resp.json::<Value>().await.ok()
 }
 
+async fn mw_admin_delete(client: &reqwest::Client, url: &str, admin_token: Option<&str>) {
+    let mut req = client.delete(url);
+    if let Some(tok) = admin_token {
+        req = req.header("X-MW-Admin-Key", tok);
+    }
+    let _ = req.send().await;
+}
+
 fn is_valid_6_digit_pin(s: &str) -> bool {
     s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())
 }
 
-pub async fn sync_moonlightweb_web_env(
+pub async fn sync_moonlightweb_local_core(
     https_port: u16,
-    ensure_internet_on_boot: bool,
-) -> (Option<String>, Option<String>) {
+    stream_settings: Option<&StreamSettings>,
+) -> (Option<String>, bool) {
     let Ok(client) = build_local_mw_https_client() else {
-        return (None, None);
+        return (None, true);
     };
     let base = format!("https://127.0.0.1:{https_port}");
 
@@ -491,8 +681,6 @@ pub async fn sync_moonlightweb_web_env(
         _ => None,
     };
 
-    let mut web_url: Option<String> = None;
-
     if let Ok(resp) = client.get(format!("{base}/api/setup/status")).send().await {
         if let Ok(setup) = resp.json::<Value>().await {
             if setup.get("setup_completed").and_then(|v| v.as_bool()) == Some(false) {
@@ -500,70 +688,64 @@ pub async fn sync_moonlightweb_web_env(
                     &client,
                     &format!("{base}/api/setup/apply"),
                     admin_token.as_deref(),
-                    json!({"internet_access": true, "autostart": false}),
+                    json!({"internet_access": false, "autostart": false}),
                 )
                 .await;
             }
-
-            let internet = setup.get("internet");
-            let enabled = internet
-                .and_then(|i| i.get("enabled"))
-                .and_then(|v| v.as_bool());
-            if ensure_internet_on_boot && enabled == Some(false) {
-                let _ = mw_admin_post(
-                    &client,
-                    &format!("{base}/api/internet/enable"),
-                    admin_token.as_deref(),
-                    json!({}),
-                )
-                .await;
-            }
-
-            let rendezvous_url = internet
-                .and_then(|i| i.get("rendezvous"))
-                .and_then(|r| r.get("url"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let domain_url = internet
-                .and_then(|i| i.get("domain"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|d| format!("https://{d}"));
-            web_url = rendezvous_url.or(domain_url);
         }
     }
 
-    if web_url.is_none() {
-        if let Ok(resp) = client.get(format!("{base}/api/internet/status")).send().await {
-            if let Ok(ist) = resp.json::<Value>().await {
-                if ensure_internet_on_boot
-                    && ist.get("internet_access_enabled").and_then(|v| v.as_bool()) == Some(false)
-                {
-                    let _ = mw_admin_post(
-                        &client,
-                        &format!("{base}/api/internet/enable"),
-                        admin_token.as_deref(),
-                        json!({}),
-                    )
-                    .await;
+    if let Some(ss) = stream_settings {
+        let _ = mw_admin_post(
+            &client,
+            &format!("{base}/api/settings/streaming"),
+            admin_token.as_deref(),
+            Value::Object(ss.to_moonlight_json()),
+        )
+        .await;
+        let _ = mw_admin_post(
+            &client,
+            &format!("{base}/api/admin/settings"),
+            admin_token.as_deref(),
+            json!({"stream_notifications": false}),
+        )
+        .await;
+    }
+
+    // Purge stale Sunshine/GameStream entries and detect whether moonlightweb-native-host is alive.
+    let mut native_host_healthy = true;
+    if let Ok(resp) = client.get(format!("{base}/api/hosts")).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                let hosts = val
+                    .get("hosts")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut has_native = false;
+                for h in &hosts {
+                    let uuid = h.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+                    let backend = h.get("backendType").and_then(|v| v.as_str()).unwrap_or("");
+                    if uuid == "moonlightweb-native-host" || backend == "native" {
+                        has_native = true;
+                    } else if !uuid.is_empty() {
+                        mw_admin_delete(
+                            &client,
+                            &format!("{base}/api/hosts/{uuid}"),
+                            admin_token.as_deref(),
+                        )
+                        .await;
+                    }
                 }
-                web_url = ist
-                    .get("rendezvous")
-                    .and_then(|r| r.get("url"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        ist.get("domain")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|d| format!("https://{d}"))
-                    });
+                if !has_native {
+                    if let Ok(nresp) = client.get(format!("{base}/api/native/status")).send().await {
+                        if let Ok(nval) = nresp.json::<Value>().await {
+                            if nval.get("enabled").and_then(|v| v.as_bool()) != Some(false) {
+                                native_host_healthy = false;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -616,7 +798,7 @@ pub async fn sync_moonlightweb_web_env(
         }
     }
 
-    (access_pin, web_url)
+    (access_pin, native_host_healthy)
 }
 
 fn resource_candidates(app: &AppHandle, rel: &str) -> Vec<PathBuf> {
@@ -768,32 +950,16 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         }
     };
 
-    // 1. Start MoonlightWeb (force local-only config before spawn to prevent proxy STUN/UPnP)
+    // 1. Start MoonlightWeb (headless core only: MW_SERVICE=1 suppresses upstream tray/shortcuts/browser)
     let mw_dir = app_data_dir.join("moonlightweb");
     let _ = std::fs::create_dir_all(&mw_dir);
     let mw_cfg = mw_dir.join("settings.json");
     let mw_log = mw_dir.join("server.log");
-    prepare_moonlightweb_config(&mw_cfg);
+    prepare_moonlightweb_config(&mw_cfg, &cfg.stream_settings);
 
     let mut mw_ok = false;
     if let Some(mw_bin) = find_moonlightweb(app) {
-        let mut cmd = Command::new(&mw_bin);
-        configure_hidden_command(&mut cmd);
-        cmd.args([
-            "--autostart",
-            "--https-port",
-            &MOONLIGHT_HTTPS_PORT.to_string(),
-            "--http-port",
-            &MOONLIGHT_HTTP_PORT.to_string(),
-            "--ws-port",
-            &MOONLIGHT_WS_PORT.to_string(),
-        ])
-        .arg("--config")
-        .arg(&mw_cfg)
-        .arg("--log")
-        .arg(&mw_log);
-
-        match cmd.spawn() {
+        match spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log) {
             Ok(child) => {
                 let mut mgr = state.lock().await;
                 mgr.moonlight_child = Some(child);
@@ -801,7 +967,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
             }
             Err(e) => {
                 let mut mgr = state.lock().await;
-                mgr.last_error = Some(format!("启动 MoonlightWeb 失败: {e}"));
+                mgr.last_error = Some(e);
             }
         }
     } else {
@@ -882,7 +1048,7 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
         mgr.rpc_port = rpc_port;
     }
 
-    // 3. Probe MoonlightWeb TLS cert SHA-256, provision Web Access, and sync active PIN
+    // 3. Probe MoonlightWeb TLS cert SHA-256, sync settings & active PIN, purge stale hosts
     if mw_ok {
         for _ in 0..12 {
             if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
@@ -892,10 +1058,8 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        let (pin_opt, web_opt) = sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, true).await;
-        if let Some(url) = web_opt {
-            state.lock().await.web_url = url;
-        }
+        let (pin_opt, _) =
+            sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&cfg.stream_settings)).await;
         if let Some(pin) = pin_opt {
             state.lock().await.access_pin = pin;
         } else if let Some(mw_bin) = find_moonlightweb(app) {
@@ -914,6 +1078,73 @@ pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManage
     let _ = app.emit("homelook://state", mgr.ui_state());
 }
 
+pub async fn bounce_moonlight_only(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
+    let (enabled, app_data_dir, stream_settings) = {
+        let mut mgr = state.lock().await;
+        if !mgr.config.host_enabled {
+            return;
+        }
+        mgr.stop_moonlight_only_sync();
+        mgr.cert_sha256.clear();
+        (
+            mgr.config.host_enabled,
+            mgr.app_data_dir.clone(),
+            mgr.config.stream_settings.clone(),
+        )
+    };
+    if !enabled {
+        return;
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mw_dir = app_data_dir.join("moonlightweb");
+    let _ = std::fs::create_dir_all(&mw_dir);
+    let mw_cfg = mw_dir.join("settings.json");
+    let mw_log = mw_dir.join("server.log");
+    prepare_moonlightweb_config(&mw_cfg, &stream_settings);
+
+    let Some(mw_bin) = find_moonlightweb(app) else {
+        return;
+    };
+    match spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log) {
+        Ok(child) => {
+            state.lock().await.moonlight_child = Some(child);
+        }
+        Err(e) => {
+            state.lock().await.last_error = Some(e);
+            return;
+        }
+    }
+
+    for _ in 0..10 {
+        if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
+            state.lock().await.cert_sha256 = fp;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let (pin_opt, _) =
+        sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&stream_settings)).await;
+    if let Some(pin) = pin_opt {
+        state.lock().await.access_pin = pin;
+    } else if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
+        state.lock().await.access_pin = pin;
+    }
+}
+
+fn pick_easytier_listen_port() -> u16 {
+    let v4_tcp = std::net::TcpListener::bind(("0.0.0.0", EASYTIER_LISTEN_PORT)).is_ok();
+    let v4_udp = std::net::UdpSocket::bind(("0.0.0.0", EASYTIER_LISTEN_PORT)).is_ok();
+    let v6_tcp = std::net::TcpListener::bind(("::", EASYTIER_LISTEN_PORT)).is_ok();
+    let v6_udp = std::net::UdpSocket::bind(("::", EASYTIER_LISTEN_PORT)).is_ok();
+    if v4_tcp && v4_udp && v6_tcp && v6_udp {
+        EASYTIER_LISTEN_PORT
+    } else {
+        0
+    }
+}
+
 async fn spawn_easytier_host(
     et_bin: &Path,
     rpc_port: u16,
@@ -927,6 +1158,11 @@ async fn spawn_easytier_host(
     configure_hidden_command(&mut cmd);
     let cidr_ip = format!("{host_ip}/24");
     let rpc_addr = format!("127.0.0.1:{rpc_port}");
+    let listen_port = pick_easytier_listen_port();
+    let l_v4_tcp = format!("tcp://0.0.0.0:{listen_port}");
+    let l_v4_udp = format!("udp://0.0.0.0:{listen_port}");
+    let l_v6_tcp = format!("tcp://[::]:{listen_port}");
+    let l_v6_udp = format!("udp://[::]:{listen_port}");
     cmd.args([
         "--instance-name",
         "homelook-host",
@@ -939,16 +1175,18 @@ async fn spawn_easytier_host(
         "--network-secret",
         network_secret,
         "--latency-first",
+        "--multi-thread",
+        "--enable-kcp-proxy",
         "--bind-device",
         "true",
         "-l",
-        "tcp://0.0.0.0:0",
+        &l_v4_tcp,
         "-l",
-        "udp://0.0.0.0:0",
+        &l_v4_udp,
         "-l",
-        "tcp://[::]:0",
+        &l_v6_tcp,
         "-l",
-        "udp://[::]:0",
+        &l_v6_udp,
     ]);
     for peer in bootstrap_peers {
         cmd.arg("-p").arg(peer);
@@ -1095,13 +1333,17 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut restart_cooldown: u8 = 0;
+        let mut mw_bounce_cooldown: u8 = 0;
         loop {
             interval.tick().await;
             if restart_cooldown > 0 {
                 restart_cooldown -= 1;
             }
+            if mw_bounce_cooldown > 0 {
+                mw_bounce_cooldown -= 1;
+            }
 
-            let (enabled, rpc_port, subnet_dot, dead_et) = {
+            let (enabled, rpc_port, subnet_dot, dead_et, dead_mw) = {
                 let mut mgr = state.lock().await;
                 let dead = if mgr.config.host_enabled {
                     match mgr.easytier_child.as_mut() {
@@ -1111,15 +1353,31 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 } else {
                     false
                 };
+                let mw_dead = if mgr.config.host_enabled {
+                    match mgr.moonlight_child.as_mut() {
+                        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                        None => true,
+                    }
+                } else {
+                    false
+                };
                 let prefix = derive_mesh_credentials(&mgr.config.device_id, &mgr.config.passcode)
                     .map(|c| format!("{}.", c.subnet_prefix))
                     .unwrap_or_default();
-                (mgr.config.host_enabled, mgr.rpc_port, prefix, dead)
+                (mgr.config.host_enabled, mgr.rpc_port, prefix, dead, mw_dead)
             };
 
             if enabled && dead_et && restart_cooldown == 0 {
                 restart_cooldown = 3;
                 start_or_restart_host(&app, &state).await;
+                continue;
+            }
+
+            if enabled && dead_mw && mw_bounce_cooldown == 0 {
+                mw_bounce_cooldown = 4;
+                bounce_moonlight_only(&app, &state).await;
+                let ui = state.lock().await.ui_state();
+                let _ = app.emit("homelook://state", ui);
                 continue;
             }
 
@@ -1152,11 +1410,20 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     }
                 }
             }
-            let (mw_pin_opt, mw_web_opt) = if enabled {
-                sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, false).await
+            let (mw_pin_opt, native_healthy) = if enabled {
+                sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, None).await
             } else {
-                (None, None)
+                (None, true)
             };
+
+            if enabled && !native_healthy && mw_bounce_cooldown == 0 {
+                mw_bounce_cooldown = 4;
+                bounce_moonlight_only(&app, &state).await;
+                let ui = state.lock().await.ui_state();
+                let _ = app.emit("homelook://state", ui);
+                continue;
+            }
+
             {
                 let mut mgr = state.lock().await;
                 if mgr.p2p_active != p2p {
@@ -1170,12 +1437,6 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 if let Some(pin) = mw_pin_opt {
                     if mgr.access_pin != pin {
                         mgr.access_pin = pin;
-                        changed = true;
-                    }
-                }
-                if let Some(url) = mw_web_opt {
-                    if mgr.web_url != url {
-                        mgr.web_url = url;
                         changed = true;
                     }
                 }
@@ -1200,9 +1461,7 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     let Ok(listener) = TcpListener::bind(("0.0.0.0", HANDSHAKE_PORT)).await else {
         return;
     };
-    let hostname = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "HomeLook-PC".to_string());
+    let hostname = local_hostname();
 
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
@@ -1260,6 +1519,18 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 return;
             }
 
+            let (fresh_pin, native_healthy) =
+                sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, None).await;
+            if !native_healthy {
+                bounce_moonlight_only(&app_ref, &state_ref).await;
+                let mgr = state_ref.lock().await;
+                access_pin = mgr.access_pin.clone();
+                cert_sha256 = mgr.cert_sha256.clone();
+            } else if let Some(pin) = fresh_pin {
+                access_pin = pin.clone();
+                state_ref.lock().await.access_pin = pin;
+            }
+
             if cert_sha256.is_empty() {
                 if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
                     cert_sha256 = fp.clone();
@@ -1269,14 +1540,7 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
             if !is_valid_6_digit_pin(&access_pin) {
                 access_pin.clear();
             }
-            let (fresh_pin, fresh_web) = sync_moonlightweb_web_env(MOONLIGHT_HTTPS_PORT, false).await;
-            if let Some(url) = fresh_web {
-                state_ref.lock().await.web_url = url;
-            }
-            if let Some(pin) = fresh_pin {
-                access_pin = pin.clone();
-                state_ref.lock().await.access_pin = pin;
-            } else if access_pin.is_empty() {
+            if access_pin.is_empty() {
                 if let Some(mw_bin) = find_moonlightweb(&app_ref) {
                     let mw_cfg = state_ref.lock().await.app_data_dir.join("moonlightweb").join("settings.json");
                     if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
@@ -1301,5 +1565,58 @@ async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
             );
             let _ = sock.write_all(resp.as_bytes()).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_settings_to_moonlight_json() {
+        let mut ss = StreamSettings::default();
+        ss.quality_preset = "original".to_string();
+        ss.fps = 120;
+        ss.resolution = "1440p".to_string();
+        ss.video_codec = "hevc".to_string();
+        ss.video_enhancement = true;
+        ss.audio_source = "focused".to_string();
+
+        let map = ss.to_moonlight_json();
+        assert_eq!(map.get("stream_bitrate"), Some(&json!(50000)));
+        assert_eq!(map.get("stream_bitrate_auto"), Some(&json!(false)));
+        assert_eq!(map.get("stream_fps"), Some(&json!(120)));
+        assert_eq!(map.get("stream_resolution"), Some(&json!("custom")));
+        assert_eq!(map.get("stream_custom_width"), Some(&json!(2560)));
+        assert_eq!(map.get("stream_custom_height"), Some(&json!(1440)));
+        assert_eq!(map.get("video_codec"), Some(&json!("hevc")));
+        assert_eq!(map.get("video_enhancement"), Some(&json!("on")));
+        assert_eq!(map.get("audio_source"), Some(&json!("focused")));
+    }
+
+    #[test]
+    fn test_prepare_moonlightweb_config_disables_internet_and_notices() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "homelook-test-mw-{}.json",
+            unix_now()
+        ));
+        let _ = std::fs::write(&tmp_path, r#"{"internet_access_enabled":true,"stream_notifications":true}"#);
+        let ss = StreamSettings::default();
+        prepare_moonlightweb_config(&tmp_path, &ss);
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tmp_path).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(parsed.get("internet_access_enabled"), Some(&json!(false)));
+        assert_eq!(parsed.get("stream_notifications"), Some(&json!(false)));
+        assert_eq!(parsed.get("native_host_enabled"), Some(&json!(true)));
+        assert_eq!(parsed.get("setup_completed"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn test_normalize_custom_passcode_validation() {
+        assert_eq!(normalize_custom_passcode(" ab-12 ").unwrap(), "AB12");
+        assert_eq!(normalize_custom_passcode("k9m4pq88").unwrap(), "K9M4PQ88");
+        assert!(normalize_custom_passcode("123").is_err());
+        assert!(normalize_custom_passcode("123456789").is_err());
     }
 }

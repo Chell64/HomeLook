@@ -12,21 +12,24 @@
     nsExec::Exec 'schtasks /End /TN "MoonlightWeb"'
     nsExec::Exec 'schtasks /Delete /TN "MoonlightWeb" /F'
     nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
+    Delete "$DESKTOP\MoonlightWeb.lnk"
+    Delete "$DESKTOP\MoonlightWeb.url"
+    Delete "$COMMONDESKTOP\MoonlightWeb.lnk"
+    Delete "$COMMONDESKTOP\MoonlightWeb.url"
+    RMDir /r "$SMPROGRAMS\MoonlightWeb"
   hl_post_mw_done:
 
-  ; Ensure MoonlightWeb provisioning.json pre-authorizes Internet Web Access
+  ; Disable standalone Internet Web Access auto-provisioning so MoonlightWeb runs purely as local core
   IfFileExists "$PROGRAMFILES64\MoonlightWeb\MoonlightWeb.exe" 0 hl_post_prov_check32
-    IfFileExists "$PROGRAMFILES64\MoonlightWeb\provisioning.json" hl_post_prov_done
-      FileOpen $0 "$PROGRAMFILES64\MoonlightWeb\provisioning.json" w
-      FileWrite $0 '{"internet_access_authorized":true,"consent_message":"Authorized by HomeLook installer"}'
-      FileClose $0
-      Goto hl_post_prov_done
+    FileOpen $0 "$PROGRAMFILES64\MoonlightWeb\provisioning.json" w
+    FileWrite $0 '{"internet_access_authorized":false}'
+    FileClose $0
+    Goto hl_post_prov_done
   hl_post_prov_check32:
   IfFileExists "$PROGRAMFILES\MoonlightWeb\MoonlightWeb.exe" 0 hl_post_prov_done
-    IfFileExists "$PROGRAMFILES\MoonlightWeb\provisioning.json" hl_post_prov_done
-      FileOpen $0 "$PROGRAMFILES\MoonlightWeb\provisioning.json" w
-      FileWrite $0 '{"internet_access_authorized":true,"consent_message":"Authorized by HomeLook installer"}'
-      FileClose $0
+    FileOpen $0 "$PROGRAMFILES\MoonlightWeb\provisioning.json" w
+    FileWrite $0 '{"internet_access_authorized":false}'
+    FileClose $0
   hl_post_prov_done:
 
   ; Add Windows Firewall allow rules for HomeLook, EasyTier, and MoonlightWeb (WebRTC UDP 48550+ & HTTPS 48443)

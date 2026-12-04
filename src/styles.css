@@ -1,15 +1,15 @@
 @import "tailwindcss";
-@import "konsta/react/theme.css";
+@custom-variant dark (&:where(.dark, .dark *));
 
 html,
 body,
 #root {
   background: transparent;
-  min-height: 100vh;
+  height: 100vh;
   margin: 0;
   padding: 0;
   user-select: none;
-  overflow-x: hidden;
+  overflow: hidden;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
@@ -18,54 +18,46 @@ body,
   font-family: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
 }
 
-.theme-backdrop-glass {
-  background:
-    radial-gradient(circle at 14% 10%, rgba(56, 189, 248, 0.22), transparent 44%),
-    radial-gradient(circle at 86% 24%, rgba(99, 102, 241, 0.18), transparent 48%),
-    radial-gradient(circle at 50% 92%, rgba(14, 165, 233, 0.14), transparent 52%),
-    rgba(241, 245, 249, 0.56);
+.desktop-shell {
+  background: rgba(244, 246, 250, 0.86);
 }
 
-@media (prefers-color-scheme: dark) {
-  .theme-backdrop-glass {
-    background:
-      radial-gradient(circle at 14% 10%, rgba(56, 189, 248, 0.2), transparent 45%),
-      radial-gradient(circle at 86% 24%, rgba(129, 140, 248, 0.16), transparent 48%),
-      radial-gradient(circle at 50% 92%, rgba(14, 165, 233, 0.14), transparent 52%),
-      rgba(9, 14, 28, 0.68);
-  }
+.dark .desktop-shell {
+  background: rgba(15, 20, 30, 0.88);
 }
 
-.theme-backdrop-md3 {
-  background: rgba(246, 248, 253, 0.92);
+.sidebar-surface {
+  background: rgba(255, 255, 255, 0.62);
 }
 
-@media (prefers-color-scheme: dark) {
-  .theme-backdrop-md3 {
-    background: rgba(16, 20, 28, 0.92);
-  }
+.dark .sidebar-surface {
+  background: rgba(22, 28, 41, 0.72);
 }
 
-.theme-backdrop-fluent {
-  background: rgba(243, 245, 249, 0.72);
+.card-surface {
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(15, 23, 42, 0.07);
 }
 
-@media (prefers-color-scheme: dark) {
-  .theme-backdrop-fluent {
-    background: rgba(18, 24, 36, 0.74);
-  }
+.dark .card-surface {
+  background: rgba(27, 34, 49, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.glass-specular {
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.55),
-    0 12px 32px rgba(15, 23, 42, 0.12);
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
-@media (prefers-color-scheme: dark) {
-  .glass-specular {
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.22),
-      0 14px 36px rgba(0, 0, 0, 0.42);
-  }
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
 }

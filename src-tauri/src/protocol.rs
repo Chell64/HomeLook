@@ -178,6 +178,7 @@ pub fn verify_handshake(passcode: &str, ts: u64, sig_hex: &str, now_unix: u64) -
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
+#[allow(dead_code)]
 pub fn render_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
     Ok(code

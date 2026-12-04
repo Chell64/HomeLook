@@ -3,10 +3,11 @@ mod protocol;
 mod proxy;
 mod tray;
 
-use crate::host::{spawn_monitor_loop, start_or_restart_host, HostManager, UiState, MOONLIGHT_HTTPS_PORT};
-use crate::protocol::{derive_mesh_credentials, render_qr_svg};
+use crate::host::{
+    spawn_monitor_loop, start_or_restart_host, sync_moonlightweb_local_core, HostManager,
+    StreamSettings, UiState, MOONLIGHT_HTTPS_PORT,
+};
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
-use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::Mutex;
@@ -14,16 +15,6 @@ use tokio::sync::Mutex;
 struct AppShared {
     host: Arc<Mutex<HostManager>>,
     sessions: Arc<Mutex<SessionManager>>,
-}
-
-#[derive(Serialize)]
-struct MobileGuide {
-    web_url: String,
-    network_name: String,
-    network_secret: String,
-    url: String,
-    access_pin: String,
-    qr_svg: String,
 }
 
 #[tauri::command]
@@ -56,6 +47,33 @@ async fn rotate_passcode(app: AppHandle, shared: State<'_, AppShared>) -> Result
 }
 
 #[tauri::command]
+async fn set_custom_passcode(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    passcode: String,
+) -> Result<UiState, String> {
+    {
+        let mut mgr = shared.host.lock().await;
+        mgr.set_custom_passcode(&passcode)?;
+    }
+    start_or_restart_host(&app, &shared.host).await;
+    Ok(shared.host.lock().await.ui_state())
+}
+
+#[tauri::command]
+async fn save_stream_settings(
+    shared: State<'_, AppShared>,
+    settings: StreamSettings,
+) -> Result<UiState, String> {
+    {
+        let mut mgr = shared.host.lock().await;
+        mgr.set_stream_settings(settings.clone());
+    }
+    let _ = sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&settings)).await;
+    Ok(shared.host.lock().await.ui_state())
+}
+
+#[tauri::command]
 async fn save_bootstrap_peers(
     app: AppHandle,
     shared: State<'_, AppShared>,
@@ -70,6 +88,16 @@ async fn save_bootstrap_peers(
 }
 
 #[tauri::command]
+async fn remove_recent_peer(
+    shared: State<'_, AppShared>,
+    device_id: String,
+) -> Result<UiState, String> {
+    let mut mgr = shared.host.lock().await;
+    mgr.remove_recent_peer(&device_id);
+    Ok(mgr.ui_state())
+}
+
+#[tauri::command]
 async fn connect_remote(
     app: AppHandle,
     shared: State<'_, AppShared>,
@@ -77,27 +105,6 @@ async fn connect_remote(
     passcode: String,
 ) -> Result<ConnectResult, String> {
     connect_to_remote(&app, &shared.host, &shared.sessions, &device_id, &passcode).await
-}
-
-#[tauri::command]
-async fn get_mobile_guide(shared: State<'_, AppShared>) -> Result<MobileGuide, String> {
-    let ui = shared.host.lock().await.ui_state();
-    let creds = derive_mesh_credentials(&ui.device_id, &ui.passcode)?;
-    let url = format!("https://{}:{}", creds.host_ip, MOONLIGHT_HTTPS_PORT);
-    let qr_target = if !ui.web_url.is_empty() {
-        ui.web_url.clone()
-    } else {
-        url.clone()
-    };
-    let qr_svg = render_qr_svg(&qr_target)?;
-    Ok(MobileGuide {
-        web_url: ui.web_url,
-        network_name: creds.network_name,
-        network_secret: creds.network_secret,
-        url,
-        access_pin: ui.access_pin,
-        qr_svg,
-    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -142,9 +149,11 @@ pub fn run() {
             get_state,
             set_host_enabled,
             rotate_passcode,
+            set_custom_passcode,
+            save_stream_settings,
             save_bootstrap_peers,
-            connect_remote,
-            get_mobile_guide
+            remove_recent_peer,
+            connect_remote
         ])
         .build(tauri::generate_context!())
         .expect("error while building HomeLook");

@@ -9,20 +9,20 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
-use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectResult {
@@ -216,6 +216,8 @@ async fn try_spawn_client(
         "--network-secret",
         network_secret,
         "--latency-first",
+        "--multi-thread",
+        "--enable-kcp-proxy",
         "--bind-device",
         "true",
         "-l",
@@ -343,6 +345,8 @@ pub async fn connect_to_remote(
     };
 
     let (local_port, proxy_task) = start_tls_loopback_proxy(
+        app.clone(),
+        label.clone(),
         &creds.device_id,
         upstream_host,
         upstream_port,
@@ -354,58 +358,19 @@ pub async fn connect_to_remote(
     let raw_pin = hs.access_pin.trim();
     let valid_pin = raw_pin.len() == 6 && raw_pin.chars().all(|c| c.is_ascii_digit());
     let safe_pin = if valid_pin { raw_pin } else { "" };
-
-    let title = if safe_pin.is_empty() {
-        format!("HomeLook — {}", hs.hostname)
-    } else {
-        format!("HomeLook — {} (PIN: {})", hs.hostname, safe_pin)
-    };
+    let title = format!("HomeLook 远控 — {}", hs.hostname);
+    let stream_settings_json =
+        serde_json::to_string(&Value::Object(cfg.stream_settings.to_moonlight_json()))
+            .unwrap_or_else(|_| "{}".to_string());
+    let host_display_json =
+        serde_json::to_string(&hs.hostname).unwrap_or_else(|_| "\"远程桌面\"".to_string());
 
     let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
-    let init_js = format!(
-        r#"(function() {{
-  window.__HOMELOOK_PROXY__ = true;
-  try {{ localStorage.setItem("mw_self_stream_warn", "off"); }} catch (_) {{}}
-  const pin = "{safe_pin}";
-  if (pin) {{
-    let done = false;
-    const timer = setInterval(() => {{
-      if (done) {{ clearInterval(timer); return; }}
-      const input = document.getElementById("login-pin-input");
-      const btn = document.getElementById("btn-login-unlock");
-      if (input && btn && !input.disabled) {{
-        done = true;
-        clearInterval(timer);
-        input.value = pin;
-        input.dispatchEvent(new Event("input", {{ bubbles: true }}));
-        input.dispatchEvent(new Event("change", {{ bubbles: true }}));
-        setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 120);
-      }}
-    }}, 250);
-    setTimeout(() => clearInterval(timer), 25000);
-  }}
-  const mediaPort = {fwd_media_udp};
-  if (mediaPort > 0 && typeof RTCPeerConnection === "function") {{
-    const proto = RTCPeerConnection.prototype;
-    const origAdd = proto.addIceCandidate;
-    const injected = new WeakSet();
-    proto.addIceCandidate = function(cand) {{
-      const res = origAdd.apply(this, arguments);
-      if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {{
-        injected.add(this);
-        const extra = {{
-          candidate: "candidate:999 1 UDP 2130706430 127.0.0.1 " + mediaPort + " typ host",
-          sdpMid: cand.sdpMid || "0",
-          sdpMLineIndex: cand.sdpMLineIndex != null ? cand.sdpMLineIndex : 0
-        }};
-        try {{
-          Promise.resolve(origAdd.call(this, extra)).catch(function() {{}});
-        }} catch (_) {{}}
-      }}
-      return res;
-    }};
-  }}
-}})();"#
+    let init_js = build_direct_stream_init_js(
+        safe_pin,
+        fwd_media_udp,
+        &stream_settings_json,
+        &host_display_json,
     );
     let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
         .title(&title)
@@ -438,7 +403,7 @@ pub async fn connect_to_remote(
     host_state
         .lock()
         .await
-        .record_recent_peer(&creds.device_id, passcode, &hs.hostname);
+        .record_recent_peer(&creds.device_id, passcode, &hs.hostname, &hs.os);
 
     Ok(ConnectResult {
         label,
@@ -448,7 +413,289 @@ pub async fn connect_to_remote(
     })
 }
 
+fn build_direct_stream_init_js(
+    safe_pin: &str,
+    fwd_media_udp: u16,
+    stream_settings_json: &str,
+    host_display_json: &str,
+) -> String {
+    format!(
+        r#"(function() {{
+  window.__HOMELOOK_PROXY__ = true;
+  try {{
+    localStorage.setItem("mw_self_stream_warn", "off");
+    const desired = {stream_settings_json};
+    localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
+  }} catch (_) {{}}
+
+  const mediaPort = {fwd_media_udp};
+  if (mediaPort > 0 && typeof RTCPeerConnection === "function") {{
+    const proto = RTCPeerConnection.prototype;
+    const origAdd = proto.addIceCandidate;
+    const injected = new WeakSet();
+    proto.addIceCandidate = function(cand) {{
+      const res = origAdd.apply(this, arguments);
+      if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {{
+        injected.add(this);
+        const extra = {{
+          candidate: "candidate:999 1 UDP 2130706430 127.0.0.1 " + mediaPort + " typ host",
+          sdpMid: cand.sdpMid || "0",
+          sdpMLineIndex: cand.sdpMLineIndex != null ? cand.sdpMLineIndex : 0
+        }};
+        try {{
+          Promise.resolve(origAdd.call(this, extra)).catch(function() {{}});
+        }} catch (_) {{}}
+      }}
+      return res;
+    }};
+  }}
+
+  const safePin = "{safe_pin}";
+  const hostName = {host_display_json};
+
+  function postWindowAction(action) {{
+    return fetch("/__homelook__/window", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ action }})
+    }}).then(r => r.json()).catch(() => null);
+  }}
+
+  function initShell() {{
+    if (document.getElementById("homelook-veil")) return;
+
+    const veil = document.createElement("div");
+    veil.id = "homelook-veil";
+    veil.innerHTML = `
+      <div class="hl-veil-card">
+        <div class="hl-spinner" id="hl-veil-spinner"></div>
+        <div class="hl-veil-title" id="hl-veil-title">正在连接远程桌面</div>
+        <div class="hl-veil-sub" id="hl-veil-sub"></div>
+        <div class="hl-veil-actions" id="hl-veil-actions" style="display:none">
+          <button type="button" class="hl-vbtn hl-vbtn-primary" id="hl-btn-retry">重试</button>
+          <button type="button" class="hl-vbtn" id="hl-btn-close">关闭</button>
+        </div>
+      </div>`;
+    document.body.appendChild(veil);
+    document.getElementById("hl-veil-sub").textContent = hostName + " · 正在建立媒体通道";
+    document.getElementById("hl-btn-retry").onclick = () => location.reload();
+    document.getElementById("hl-btn-close").onclick = () => void postWindowAction("close");
+
+    const zone = document.createElement("div");
+    zone.id = "homelook-capsule-zone";
+    zone.innerHTML = `
+      <div class="hl-capsule-handle"></div>
+      <div id="homelook-capsule">
+        <span class="hl-cap-host" id="hl-cap-host"></span>
+        <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-sound">声音</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-stats">统计</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-mini">小窗</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
+        <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
+      </div>`;
+    document.body.appendChild(zone);
+    document.getElementById("hl-cap-host").textContent = hostName;
+
+    let pinSubmitted = false;
+    let launchedInitial = false;
+    let launchAttemptAt = 0;
+    let everStreamed = false;
+    let switchingScreen = false;
+    let closingSent = false;
+    let currentDisplayIdx = 0;
+    let cachedDisplays = [];
+    let hostListTicks = 0;
+
+    function showVeil(title, sub, showErrorActions) {{
+      const t = document.getElementById("hl-veil-title");
+      const s = document.getElementById("hl-veil-sub");
+      const sp = document.getElementById("hl-veil-spinner");
+      const act = document.getElementById("hl-veil-actions");
+      if (t) t.textContent = title;
+      if (s) s.textContent = sub || "";
+      if (sp) sp.style.display = showErrorActions ? "none" : "block";
+      if (act) act.style.display = showErrorActions ? "flex" : "none";
+      veil.classList.remove("is-hidden");
+    }}
+
+    function hideVeil() {{
+      veil.classList.add("is-hidden");
+    }}
+
+    function queryDisplayCards() {{
+      let cards = Array.from(document.querySelectorAll('.host-card[data-uuid="moonlightweb-native-host"] .app-card:not(.app-card--off)'));
+      if (!cards.length) {{
+        cards = Array.from(document.querySelectorAll('.host-card .app-card:not(.app-card--off)'));
+      }}
+      return cards.map((el, idx) => {{
+        const nameEl = el.querySelector('.app-card-name');
+        const label = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : '') || ('屏幕 ' + (idx + 1));
+        return {{ id: el.getAttribute('data-app-id') || String(idx), label, el }};
+      }});
+    }}
+
+    function refreshScreenButton() {{
+      const btn = document.getElementById("hl-cap-screen");
+      if (!btn) return;
+      if (cachedDisplays.length > 1) {{
+        btn.style.display = "inline-flex";
+        btn.textContent = "切屏 (" + (currentDisplayIdx + 1) + "/" + cachedDisplays.length + ")";
+      }} else {{
+        btn.style.display = "none";
+      }}
+    }}
+
+    document.getElementById("hl-cap-screen").onclick = async () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (!app || cachedDisplays.length < 2) return;
+      const nextIdx = (currentDisplayIdx + 1) % cachedDisplays.length;
+      switchingScreen = true;
+      showVeil("正在切换屏幕", cachedDisplays[nextIdx].label, false);
+      try {{
+        if (app.streamView && typeof app.streamView.quit === "function") {{
+          await app.streamView.quit({{ silent: true }});
+        }}
+      }} catch (_) {{}}
+      setTimeout(() => {{
+        const fresh = queryDisplayCards();
+        if (fresh.length) {{
+          cachedDisplays = fresh;
+          currentDisplayIdx = nextIdx % fresh.length;
+          refreshScreenButton();
+          fresh[currentDisplayIdx].el.click();
+        }}
+      }}, 250);
+    }};
+
+    document.getElementById("hl-cap-sound").onclick = () => {{
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (!sv || typeof sv.toggleMute !== "function") return;
+      const muted = sv.toggleMute();
+      const btn = document.getElementById("hl-cap-sound");
+      if (btn) {{
+        btn.textContent = muted ? "已静音" : "声音";
+        btn.classList.toggle("is-muted", Boolean(muted));
+      }}
+      if (typeof sv._refocusCapture === "function") sv._refocusCapture();
+    }};
+
+    document.getElementById("hl-cap-cad").onclick = () => {{
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (sv && sv.webrtc && typeof sv.webrtc.send === "function") {{
+        sv.webrtc.send({{ type: "secureattention" }});
+      }}
+      if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
+    }};
+
+    document.getElementById("hl-cap-stats").onclick = () => {{
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (sv && typeof sv._toggleStatsFromMenu === "function") {{
+        sv._toggleStatsFromMenu();
+      }}
+      if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
+    }};
+
+    document.getElementById("hl-cap-mini").onclick = async () => {{
+      const res = await postWindowAction("toggle_mini");
+      if (res) {{
+        document.getElementById("hl-cap-mini").classList.toggle("is-active", Boolean(res.mini));
+        document.getElementById("hl-cap-fs").classList.toggle("is-active", Boolean(res.fullscreen));
+      }}
+    }};
+
+    document.getElementById("hl-cap-fs").onclick = async () => {{
+      const res = await postWindowAction("toggle_fullscreen");
+      if (res) {{
+        document.getElementById("hl-cap-fs").classList.toggle("is-active", Boolean(res.fullscreen));
+        document.getElementById("hl-cap-mini").classList.toggle("is-active", Boolean(res.mini));
+      }}
+    }};
+
+    document.getElementById("hl-cap-quit").onclick = async () => {{
+      switchingScreen = false;
+      everStreamed = true;
+      closingSent = true;
+      showVeil("正在断开连接", "", false);
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      try {{
+        if (sv && typeof sv.quit === "function") {{
+          await Promise.race([sv.quit({{ silent: true }}), new Promise(r => setTimeout(r, 900))]);
+        }}
+      }} catch (_) {{}}
+      await postWindowAction("close");
+    }};
+
+    const loop = setInterval(() => {{
+      if (safePin && !pinSubmitted) {{
+        const input = document.getElementById("login-pin-input");
+        const btn = document.getElementById("btn-login-unlock");
+        if (input && btn && !input.disabled) {{
+          pinSubmitted = true;
+          input.value = safePin;
+          input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+          input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+          setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 100);
+        }}
+      }}
+
+      const app = window.__HOMELOOK_APP__;
+      if (!app) return;
+
+      if (app.state === "streaming") {{
+        everStreamed = true;
+        switchingScreen = false;
+        hideVeil();
+        return;
+      }}
+
+      if (everStreamed && app.state === "host_list" && !switchingScreen) {{
+        if (!closingSent) {{
+          closingSent = true;
+          clearInterval(loop);
+          showVeil("远控已结束", "", false);
+          void postWindowAction("close");
+        }}
+        return;
+      }}
+
+      if (app.state === "host_list" && !launchedInitial) {{
+        const cards = queryDisplayCards();
+        if (cards.length > 0) {{
+          cachedDisplays = cards;
+          currentDisplayIdx = 0;
+          refreshScreenButton();
+          launchedInitial = true;
+          launchAttemptAt = Date.now();
+          showVeil("正在开启桌面画面", cards[0].label, false);
+          cards[0].el.click();
+        }} else {{
+          hostListTicks += 1;
+          if (hostListTicks > 100) {{
+            clearInterval(loop);
+            showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
+          }}
+        }}
+      }} else if (launchedInitial && !everStreamed && app.state === "host_list" && Date.now() - launchAttemptAt > 6000) {{
+        clearInterval(loop);
+        showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+      }}
+    }}, 180);
+  }}
+
+  if (document.readyState === "loading") {{
+    document.addEventListener("DOMContentLoaded", initShell, {{ once: true }});
+  }} else {{
+    initShell();
+  }}
+}})();"#,
+    )
+}
+
 async fn start_tls_loopback_proxy(
+    app: AppHandle,
+    win_label: String,
     device_id: &str,
     upstream_host: String,
     upstream_port: u16,
@@ -488,8 +735,19 @@ async fn start_tls_loopback_proxy(
             let hc = http_client.clone();
             let conn = connector.clone();
             let host = upstream_host.clone();
+            let app_c = app.clone();
+            let lbl_c = win_label.clone();
             tokio::spawn(async move {
-                let _ = handle_proxy_client(client_sock, hc, conn, &host, upstream_port).await;
+                let _ = handle_proxy_client(
+                    client_sock,
+                    hc,
+                    conn,
+                    &host,
+                    upstream_port,
+                    app_c,
+                    lbl_c,
+                )
+                .await;
             });
         }
     });
@@ -503,6 +761,8 @@ async fn handle_proxy_client(
     connector: TlsConnector,
     upstream_host: &str,
     upstream_port: u16,
+    app: AppHandle,
+    win_label: String,
 ) -> Result<(), String> {
     let mut carry: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -627,7 +887,29 @@ async fn handle_proxy_client(
         let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
             .unwrap_or(reqwest::Method::GET);
         let path_only = target_path.split('?').next().unwrap_or(target_path);
-        let is_rewritten_js = matches!(path_only, "/js/app.js" | "/js/util/pairingCrypto.js");
+
+        if path_only == "/__homelook__/window" && method_str.eq_ignore_ascii_case("POST") {
+            let resp_json = handle_window_control_action(&app, &win_label, &req_body);
+            let body_str = resp_json.to_string();
+            let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
+            let out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
+                body_str.len(),
+                conn_hdr,
+                body_str
+            );
+            client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;
+            client.flush().await.map_err(|e| e.to_string())?;
+            if client_wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let is_rewritten_asset = matches!(
+            path_only,
+            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js"
+        );
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
         let skip_req: HashSet<&'static str> = [
@@ -645,7 +927,7 @@ async fn handle_proxy_client(
             if skip_req.contains(lower.as_str()) {
                 continue;
             }
-            if is_rewritten_js
+            if is_rewritten_asset
                 && matches!(
                     lower.as_str(),
                     "if-none-match" | "if-modified-since" | "accept-encoding"
@@ -669,8 +951,9 @@ async fn handle_proxy_client(
                 let status = resp.status();
                 let resp_headers = resp.headers().clone();
                 let raw_body = resp.bytes().await.unwrap_or_default();
-                let body_bytes = if is_rewritten_js && status.is_success() {
-                    rewrite_moonlight_js(path_only, &raw_body).unwrap_or_else(|| raw_body.to_vec())
+                let body_bytes = if is_rewritten_asset && status.is_success() {
+                    rewrite_moonlight_asset(path_only, &raw_body)
+                        .unwrap_or_else(|| raw_body.to_vec())
                 } else {
                     raw_body.to_vec()
                 };
@@ -689,7 +972,7 @@ async fn handle_proxy_client(
                     ) {
                         continue;
                     }
-                    if is_rewritten_js
+                    if is_rewritten_asset
                         && matches!(lower.as_str(), "etag" | "last-modified" | "cache-control")
                     {
                         continue;
@@ -710,7 +993,7 @@ async fn handle_proxy_client(
                         out.push_str(&format!("{}: {}\r\n", name.as_str(), val_str));
                     }
                 }
-                if is_rewritten_js {
+                if is_rewritten_asset {
                     out.push_str("Cache-Control: no-store\r\n");
                 }
                 let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
@@ -743,9 +1026,222 @@ async fn handle_proxy_client(
     }
 }
 
-fn rewrite_moonlight_js(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
+fn handle_window_control_action(app: &AppHandle, win_label: &str, raw_body: &[u8]) -> Value {
+    let action = serde_json::from_slice::<Value>(raw_body)
+        .ok()
+        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    let Some(win) = app.get_webview_window(win_label) else {
+        return serde_json::json!({ "ok": false });
+    };
+    match action.as_str() {
+        "close" => {
+            let _ = win.close();
+            serde_json::json!({ "ok": true })
+        }
+        "toggle_fullscreen" => {
+            let next_fs = !win.is_fullscreen().unwrap_or(false);
+            if next_fs {
+                let _ = win.set_always_on_top(false);
+            }
+            let _ = win.set_fullscreen(next_fs);
+            serde_json::json!({ "ok": true, "fullscreen": next_fs, "mini": false })
+        }
+        "toggle_mini" => {
+            let next_mini = !win.is_always_on_top().unwrap_or(false);
+            if next_mini {
+                let _ = win.set_fullscreen(false);
+                let _ = win.set_size(LogicalSize::new(480.0_f64, 270.0_f64));
+                let _ = win.set_always_on_top(true);
+            } else {
+                let _ = win.set_always_on_top(false);
+                let _ = win.set_size(LogicalSize::new(1280.0_f64, 800.0_f64));
+                let _ = win.center();
+            }
+            serde_json::json!({ "ok": true, "mini": next_mini, "fullscreen": false })
+        }
+        _ => serde_json::json!({ "ok": false }),
+    }
+}
+
+const HOMELOOK_DIRECT_CSS: &str = r#"<style id="homelook-direct-css">
+.app-header, .app-footer, .remote-access-banner, #view-hosts, .login-view, .setup-view, .admin-view, .settings-view, .stream-header, .btn-stream-fs, #btn-bmc, .discord-fab {
+  display: none !important;
+}
+html, body, #app, #main-content {
+  background: #090d16 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  overflow: hidden !important;
+}
+.stream-overlay {
+  inset: 0 !important;
+  background: #090d16 !important;
+}
+.stream-canvas-area {
+  width: 100vw !important;
+  height: 100vh !important;
+}
+#homelook-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483640;
+  background: radial-gradient(circle at 50% 38%, rgba(30, 41, 59, 0.96), #090d16 78%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.25s ease;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+#homelook-veil.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+.hl-veil-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: #f8fafc;
+  text-align: center;
+}
+.hl-spinner {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(148, 163, 184, 0.25);
+  border-top-color: #38bdf8;
+  animation: hl-spin 0.8s linear infinite;
+}
+@keyframes hl-spin { to { transform: rotate(360deg); } }
+.hl-veil-title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.hl-veil-sub {
+  font-size: 12px;
+  color: #94a3b8;
+}
+.hl-veil-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+}
+.hl-vbtn {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 6px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.hl-vbtn-primary {
+  background: #0ea5e9;
+  border-color: #0ea5e9;
+  color: #ffffff;
+}
+#homelook-capsule-zone {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  padding: 0 28px 18px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.hl-capsule-handle {
+  width: 68px;
+  height: 5px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.34);
+  backdrop-filter: blur(8px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+#homelook-capsule {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(18px);
+  opacity: 0;
+  transform: translateY(-10px);
+  pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+#homelook-capsule-zone:hover #homelook-capsule {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+#homelook-capsule-zone:hover .hl-capsule-handle {
+  opacity: 0.15;
+}
+.hl-cap-host {
+  font-size: 11px;
+  font-weight: 600;
+  color: #cbd5e1;
+  padding: 0 8px 0 6px;
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  max-width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hl-cap-btn {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.hl-cap-btn:hover {
+  background: rgba(255, 255, 255, 0.13);
+}
+.hl-cap-btn.is-active {
+  background: rgba(14, 165, 233, 0.28);
+  color: #7dd3fc;
+}
+.hl-cap-btn.is-muted {
+  color: #fca5a5;
+}
+.hl-cap-danger {
+  color: #fda4af;
+}
+.hl-cap-danger:hover {
+  background: rgba(244, 63, 94, 0.26);
+  color: #ffffff;
+}
+</style></head>"#;
+
+fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
     match path_only {
+        "/" | "/index.html" => {
+            if text.contains("homelook-direct-css") {
+                return None;
+            }
+            Some(text.replace("</head>", HOMELOOK_DIRECT_CSS).into_bytes())
+        }
         "/js/util/pairingCrypto.js" => Some(
             text.replace(
                 "export function onPlainLoopback(loc = globalThis.location) {",
@@ -762,6 +1258,10 @@ fn rewrite_moonlight_js(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 "if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;",
                 "if (window.location.protocol === 'http:' && !window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())) return;",
             )
+            .replace(
+                "MoonlightApp.init();",
+                "window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();",
+            )
             .into_bytes(),
         ),
         _ => None,
@@ -777,18 +1277,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_rewrite_moonlight_js_bypasses_plain_http_gate() {
+    fn test_rewrite_moonlight_asset_bypasses_gate_and_injects_direct_shell() {
+        let html = b"<html><head><title>MoonlightWeb</title></head><body></body></html>";
+        let out_html =
+            String::from_utf8(rewrite_moonlight_asset("/", html).unwrap()).unwrap();
+        assert!(out_html.contains("homelook-direct-css"));
+        assert!(out_html.contains("#homelook-capsule"));
+
         let pc = b"export function onPlainLoopback(loc = globalThis.location) { return loc.protocol === 'http:'; }";
         let out_pc = String::from_utf8(
-            rewrite_moonlight_js("/js/util/pairingCrypto.js", pc).unwrap(),
+            rewrite_moonlight_asset("/js/util/pairingCrypto.js", pc).unwrap(),
         )
         .unwrap();
         assert!(out_pc.contains("if (globalThis.__HOMELOOK_PROXY__) return false;"));
 
-        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }";
+        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }\nMoonlightApp.init();";
         let out_app =
-            String::from_utf8(rewrite_moonlight_js("/js/app.js", app_js).unwrap()).unwrap();
+            String::from_utf8(rewrite_moonlight_asset("/js/app.js", app_js).unwrap()).unwrap();
         assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
         assert!(out_app.contains("!this._plainHttpTv && !window.__HOMELOOK_PROXY__"));
+        assert!(out_app.contains("window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();"));
     }
 }

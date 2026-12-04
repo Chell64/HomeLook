@@ -1,14 +1,30 @@
-export type DesignPreference = "auto" | "glass" | "md3" | "fluent";
-export type ResolvedDesign = "glass" | "md3" | "fluent";
+export type ThemeMode = "system" | "light" | "dark";
+
+export interface StreamSettings {
+  quality_preset: "auto" | "smooth" | "hd" | "original" | "custom" | string;
+  bitrate_mbps: number;
+  fps: number;
+  resolution: "device" | "source" | "1080p" | "1440p" | "2160p" | string;
+  video_codec: "auto" | "hevc" | "av1" | "h264" | string;
+  chroma_444: boolean;
+  hdr: boolean;
+  gaming_mode: boolean;
+  mute_host_audio: boolean;
+  audio_source: "system" | "focused" | string;
+  video_enhancement: boolean;
+}
 
 export interface RecentPeer {
   device_id: string;
   passcode: string;
   hostname: string;
+  os?: string;
   last_used: number;
 }
 
 export interface UiState {
+  hostname: string;
+  os: string;
   device_id: string;
   passcode: string;
   host_enabled: boolean;
@@ -18,19 +34,11 @@ export interface UiState {
   p2p_active: boolean;
   relay_online?: boolean;
   access_pin: string;
-  web_url?: string;
+  web_url: string;
   bootstrap_peers: string[];
   recent_peers: RecentPeer[];
+  stream_settings: StreamSettings;
   last_error: string | null;
-}
-
-export interface MobileGuide {
-  web_url: string;
-  network_name: string;
-  network_secret: string;
-  url: string;
-  access_pin: string;
-  qr_svg: string;
 }
 
 export interface ConnectResult {

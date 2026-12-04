@@ -362,13 +362,10 @@ pub async fn connect_to_remote(
     };
 
     let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
-        .title(&title)
-        .inner_size(1280.0, 800.0)
-        .resizable(true);
-    if !safe_pin.is_empty() || fwd_media_udp > 0 {
-        let init_js = format!(
-            r#"(function() {{
+    let init_js = format!(
+        r#"(function() {{
+  window.__HOMELOOK_PROXY__ = true;
+  try {{ localStorage.setItem("mw_self_stream_warn", "off"); }} catch (_) {{}}
   const pin = "{safe_pin}";
   if (pin) {{
     let done = false;
@@ -409,10 +406,12 @@ pub async fn connect_to_remote(
     }};
   }}
 }})();"#
-        );
-        builder = builder.initialization_script(&init_js);
-    }
-    let win = builder
+    );
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+        .title(&title)
+        .inner_size(1280.0, 800.0)
+        .resizable(true)
+        .initialization_script(&init_js)
         .build()
         .map_err(|e| format!("打开控屏窗口失败: {e}"))?;
 
@@ -627,6 +626,8 @@ async fn handle_proxy_client(
 
         let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
             .unwrap_or(reqwest::Method::GET);
+        let path_only = target_path.split('?').next().unwrap_or(target_path);
+        let is_rewritten_js = matches!(path_only, "/js/app.js" | "/js/util/pairingCrypto.js");
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
         let skip_req: HashSet<&'static str> = [
@@ -644,6 +645,14 @@ async fn handle_proxy_client(
             if skip_req.contains(lower.as_str()) {
                 continue;
             }
+            if is_rewritten_js
+                && matches!(
+                    lower.as_str(),
+                    "if-none-match" | "if-modified-since" | "accept-encoding"
+                )
+            {
+                continue;
+            }
             let out_val = if lower == "origin" {
                 upstream_origin.as_str()
             } else {
@@ -659,7 +668,12 @@ async fn handle_proxy_client(
             Ok(resp) => {
                 let status = resp.status();
                 let resp_headers = resp.headers().clone();
-                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let raw_body = resp.bytes().await.unwrap_or_default();
+                let body_bytes = if is_rewritten_js && status.is_success() {
+                    rewrite_moonlight_js(path_only, &raw_body).unwrap_or_else(|| raw_body.to_vec())
+                } else {
+                    raw_body.to_vec()
+                };
                 let reason = status.canonical_reason().unwrap_or("OK");
                 let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
                 for (name, val) in resp_headers.iter() {
@@ -673,6 +687,11 @@ async fn handle_proxy_client(
                             | "strict-transport-security"
                             | "content-security-policy"
                     ) {
+                        continue;
+                    }
+                    if is_rewritten_js
+                        && matches!(lower.as_str(), "etag" | "last-modified" | "cache-control")
+                    {
                         continue;
                     }
                     let Ok(val_str) = val.to_str() else {
@@ -690,6 +709,9 @@ async fn handle_proxy_client(
                     } else {
                         out.push_str(&format!("{}: {}\r\n", name.as_str(), val_str));
                     }
+                }
+                if is_rewritten_js {
+                    out.push_str("Cache-Control: no-store\r\n");
                 }
                 let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
                 out.push_str(&format!(
@@ -721,6 +743,52 @@ async fn handle_proxy_client(
     }
 }
 
+fn rewrite_moonlight_js(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    match path_only {
+        "/js/util/pairingCrypto.js" => Some(
+            text.replace(
+                "export function onPlainLoopback(loc = globalThis.location) {",
+                "export function onPlainLoopback(loc = globalThis.location) { if (globalThis.__HOMELOOK_PROXY__) return false;",
+            )
+            .into_bytes(),
+        ),
+        "/js/app.js" => Some(
+            text.replace(
+                "if (window.location.protocol === 'http:' && !this._plainHttpTv) {",
+                "if (window.location.protocol === 'http:' && !this._plainHttpTv && !window.__HOMELOOK_PROXY__) {",
+            )
+            .replace(
+                "if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;",
+                "if (window.location.protocol === 'http:' && !window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())) return;",
+            )
+            .into_bytes(),
+        ),
+        _ => None,
+    }
+}
+
 fn find_double_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rewrite_moonlight_js_bypasses_plain_http_gate() {
+        let pc = b"export function onPlainLoopback(loc = globalThis.location) { return loc.protocol === 'http:'; }";
+        let out_pc = String::from_utf8(
+            rewrite_moonlight_js("/js/util/pairingCrypto.js", pc).unwrap(),
+        )
+        .unwrap();
+        assert!(out_pc.contains("if (globalThis.__HOMELOOK_PROXY__) return false;"));
+
+        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }";
+        let out_app =
+            String::from_utf8(rewrite_moonlight_js("/js/app.js", app_js).unwrap()).unwrap();
+        assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
+        assert!(out_app.contains("!this._plainHttpTv && !window.__HOMELOOK_PROXY__"));
+    }
 }

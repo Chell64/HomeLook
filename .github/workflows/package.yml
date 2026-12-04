@@ -1,0 +1,155 @@
+name: Package (Windows & macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: Create a Draft GitHub Release with installers
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  EASYTIER_VERSION: v2.6.4
+  MOONLIGHTWEB_VERSION: 0.5.0
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Cache upstream Windows binaries
+        id: cache-up-win
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/bin
+          key: upstream-win-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v1
+
+      - name: Fetch EasyTier and MoonlightWeb (Windows x64)
+        if: steps.cache-up-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/bin/easytier", "src-tauri/resources/bin/moonlightweb" | Out-Null
+
+          $etZip = "$env:RUNNER_TEMP/easytier-win.zip"
+          $etTmp = "$env:RUNNER_TEMP/easytier-extract"
+          curl.exe -fsSL --retry 4 "https://github.com/EasyTier/EasyTier/releases/download/${{ env.EASYTIER_VERSION }}/easytier-windows-x86_64-${{ env.EASYTIER_VERSION }}.zip" -o $etZip
+          Expand-Archive -Path $etZip -DestinationPath $etTmp -Force
+          Get-ChildItem -Path $etTmp -Recurse -File | Where-Object { $_.Name -in @('easytier-core.exe', 'easytier-cli.exe', 'wintun.dll', 'Packet.dll') } | ForEach-Object {
+            Copy-Item $_.FullName -Destination "src-tauri/resources/bin/easytier/$($_.Name)" -Force
+          }
+
+          $mwDest = "src-tauri/resources/bin/moonlightweb/MoonlightWeb-installer.exe"
+          curl.exe -fsSL --retry 4 "https://github.com/linckosz/moonlight-web/releases/download/v${{ env.MOONLIGHTWEB_VERSION }}/MoonlightWeb-installer-${{ env.MOONLIGHTWEB_VERSION }}-win-x64.exe" -o $mwDest
+
+          Get-ChildItem -Recurse "src-tauri/resources/bin" | Select-Object FullName, Length
+
+      - name: Build Windows NSIS installer
+        working-directory: src-tauri
+        run: cargo tauri build --bundles nsis
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeLook-windows-x64
+          path: src-tauri/target/release/bundle/nsis/*.exe
+
+  package-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Cache upstream macOS binaries
+        id: cache-up-mac
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/bin
+          key: upstream-mac-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v1
+
+      - name: Fetch EasyTier and MoonlightWeb (macOS arm64)
+        if: steps.cache-up-mac.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
+
+          curl -fsSL --retry 4 "https://github.com/EasyTier/EasyTier/releases/download/${{ env.EASYTIER_VERSION }}/easytier-macos-aarch64-${{ env.EASYTIER_VERSION }}.zip" -o "$RUNNER_TEMP/easytier-mac.zip"
+          mkdir -p "$RUNNER_TEMP/et-mac"
+          unzip -q -o "$RUNNER_TEMP/easytier-mac.zip" -d "$RUNNER_TEMP/et-mac"
+          find "$RUNNER_TEMP/et-mac" -type f \( -name "easytier-core" -o -name "easytier-cli" \) -exec cp {} src-tauri/resources/bin/easytier/ \;
+          chmod +x src-tauri/resources/bin/easytier/*
+
+          curl -fsSL --retry 4 "https://github.com/linckosz/moonlight-web/releases/download/v${{ env.MOONLIGHTWEB_VERSION }}/moonlightweb-${{ env.MOONLIGHTWEB_VERSION }}-macos-arm64.pkg" -o "$RUNNER_TEMP/moonlightweb.pkg"
+          rm -rf "$RUNNER_TEMP/mw-pkg"
+          pkgutil --expand-full "$RUNNER_TEMP/moonlightweb.pkg" "$RUNNER_TEMP/mw-pkg"
+          MW_APP=$(find "$RUNNER_TEMP/mw-pkg" -maxdepth 5 -name "MoonlightWeb.app" -type d | head -n 1)
+          if [ -z "$MW_APP" ]; then
+            echo "MoonlightWeb.app not found in expanded pkg"
+            exit 1
+          fi
+          ditto "$MW_APP" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app"
+          chmod -R +x "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/MacOS"
+
+          ls -la src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
+
+      - name: Build macOS DMG and App bundle
+        working-directory: src-tauri
+        run: cargo tauri build --bundles dmg,app
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeLook-macos-arm64
+          path: src-tauri/target/release/bundle/dmg/*.dmg
+
+  release:
+    needs: [package-windows, package-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Draft Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.0-ci-{0}', github.run_number) }}
+          name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.0-ci-{0}', github.run_number) }}
+          draft: true
+          files: |
+            artifacts/HomeLook-windows-x64/*.exe
+            artifacts/HomeLook-macos-arm64/*.dmg

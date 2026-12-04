@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HomeLook</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="status-dot"></span>
+        <span class="brand-name">HomeLook</span>
+        <span class="pill" id="status-pill">启动中</span>
+        <span class="pill pill-accent hidden" id="p2p-pill">P2P</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btn-mobile" title="手机连接" aria-label="手机连接">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1" />
+            <rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" />
+            <path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2" />
+          </svg>
+        </button>
+        <button class="icon-btn" id="btn-settings" title="设置" aria-label="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+        <label class="switch" title="允许被控制">
+          <input type="checkbox" id="host-toggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </header>
+
+    <main class="stack">
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">本机</span>
+          <span class="meta-chip mono" id="host-ip">--</span>
+        </div>
+
+        <div class="code-row">
+          <span class="device-code mono" id="device-id">--- --- ---</span>
+          <button class="ghost-btn" id="btn-copy-id">复制</button>
+        </div>
+
+        <div class="pass-row">
+          <span class="pass-label">验证码</span>
+          <span class="pass-value mono" id="passcode">••••••</span>
+          <div class="pass-actions">
+            <button class="ghost-btn" id="btn-toggle-pass">显示</button>
+            <button class="ghost-btn" id="btn-rotate-pass">刷新</button>
+          </div>
+        </div>
+
+        <button class="secondary-btn full" id="btn-copy-bundle">复制连接信息</button>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="card-title">远程连接</span>
+        </div>
+
+        <form id="connect-form" class="connect-form">
+          <div class="field-grid">
+            <input
+              id="input-target-id"
+              class="text-input mono"
+              type="text"
+              inputmode="numeric"
+              placeholder="目标设备码"
+              maxlength="11"
+              autocomplete="off"
+              required
+            />
+            <input
+              id="input-target-pass"
+              class="text-input mono"
+              type="text"
+              placeholder="验证码"
+              maxlength="6"
+              autocomplete="off"
+              required
+            />
+          </div>
+          <button class="primary-btn full" id="btn-connect" type="submit">连接</button>
+        </form>
+
+        <div class="recent-wrap hidden" id="recent-wrap">
+          <div class="recent-list" id="recent-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Mobile QR Modal -->
+  <div class="modal-backdrop hidden" id="modal-mobile">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="card-title">手机连接</span>
+        <button class="icon-btn" data-close="modal-mobile" aria-label="关闭">✕</button>
+      </div>
+      <div class="qr-box" id="mobile-qr"></div>
+      <div class="kv-list" id="mobile-kv"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="modal-settings">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="card-title">设置</span>
+        <button class="icon-btn" data-close="modal-settings" aria-label="关闭">✕</button>
+      </div>
+      <div class="settings-body">
+        <label class="field-label" for="input-peers">EasyTier 节点</label>
+        <textarea id="input-peers" class="text-area mono" rows="4"></textarea>
+        <div class="settings-foot">
+          <button class="ghost-btn" id="btn-reset-peers" type="button">恢复默认</button>
+          <button class="primary-btn" id="btn-save-peers" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -97,7 +97,7 @@ impl ServerCertVerifier for PinnedSha256Verifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::protocol::crypto_provider().signature_verification_algorithms,
         )
     }
 
@@ -111,12 +111,12 @@ impl ServerCertVerifier for PinnedSha256Verifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &crate::protocol::crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::protocol::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

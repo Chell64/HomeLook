@@ -120,6 +120,15 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
         .build())
 }
 
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+pub fn install_crypto_provider() {
+    let _ = crypto_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

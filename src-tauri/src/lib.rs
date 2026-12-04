@@ -95,7 +95,7 @@ async fn get_mobile_guide(shared: State<'_, AppShared>) -> Result<MobileGuide, S
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::protocol::install_crypto_provider();
 
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -145,14 +145,12 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(shared) = app_handle.try_state::<AppShared>() {
-                let hs = Arc::clone(&shared.host);
-                let ss = Arc::clone(&shared.sessions);
-                if let Ok(mut mgr) = hs.try_lock() {
+                if let Ok(mut mgr) = shared.host.try_lock() {
                     mgr.stop_children_sync();
-                }
-                if let Ok(mut sm) = ss.try_lock() {
+                };
+                if let Ok(mut sm) = shared.sessions.try_lock() {
                     sm.close_all_sync();
-                }
+                };
             }
         }
     });

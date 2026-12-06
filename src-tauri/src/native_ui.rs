@@ -141,15 +141,14 @@ pub async fn set_privacy_curtain_checked(app: &AppHandle, enabled: bool) -> Resu
             set_curtain_active(false);
             let (sent, received) = oneshot::channel();
             let handle = app.clone();
-            if app
-                .run_on_main_thread(move || {
-                    close_macos_crt_windows(&handle);
-                    let _ = sent.send(());
-                })
-                .is_ok()
-            {
-                let _ = received.await;
-            }
+            app.run_on_main_thread(move || {
+                close_macos_crt_windows(&handle);
+                let _ = sent.send(());
+            })
+            .map_err(|_| "could not schedule macOS privacy curtain close")?;
+            received
+                .await
+                .map_err(|_| "could not close macOS privacy curtain windows")?;
             return Ok(false);
         }
 
@@ -245,7 +244,18 @@ pub async fn set_privacy_curtain_checked(app: &AppHandle, enabled: bool) -> Resu
 #[cfg(any(windows, target_os = "macos"))]
 fn is_virtual_display_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("moonlightweb") || name.contains("virtual")
+    [
+        "moonlightweb",
+        "virtual",
+        "mtt1337",
+        "vdd by mtt",
+        "iddsample",
+        "iddcx",
+        "parsecvda",
+        "amyuni",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
 }
 
 #[cfg(target_os = "macos")]
@@ -313,6 +323,7 @@ mod platform {
     const LWA_ALPHA: u32 = 0x0000_0002;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
     const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const BLACK_BRUSH: i32 = 4;
 
@@ -322,6 +333,7 @@ mod platform {
     const WM_TIMER: u32 = 0x0113;
     const WM_APP_APPLY: u32 = 0x8001;
     const CRT_TIMER_ID: usize = 1;
+    const RESYNC_TIMER_ID: usize = 2;
     const CRT_DURATION_MS: u64 = 420;
 
     static DESIRED_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -550,18 +562,39 @@ mod platform {
                 break;
             }
             if device_string(&device.name).eq_ignore_ascii_case(name) {
-                if is_virtual_display_name(&device_string(&device.description)) {
+                if is_virtual_display_name(&device_string(&device.description))
+                    || is_virtual_display_name(&device_string(&device.id))
+                {
                     return true;
                 }
                 let adapter = device.name;
                 for monitor_index in 0.. {
+                    device.size = std::mem::size_of::<DisplayDevice>() as u32;
                     if unsafe { EnumDisplayDevicesW(adapter.as_ptr(), monitor_index, &mut device, 0) }
                         == 0
                     {
                         break;
                     }
-                    if device.state & DISPLAY_DEVICE_ACTIVE != 0
-                        && is_virtual_display_name(&device_string(&device.description))
+                    if device.state & DISPLAY_DEVICE_ACTIVE == 0 {
+                        continue;
+                    }
+                    if is_virtual_display_name(&device_string(&device.description))
+                        || is_virtual_display_name(&device_string(&device.id))
+                    {
+                        return true;
+                    }
+                    let mut iface: DisplayDevice = unsafe { std::mem::zeroed() };
+                    iface.size = std::mem::size_of::<DisplayDevice>() as u32;
+                    if unsafe {
+                        EnumDisplayDevicesW(
+                            adapter.as_ptr(),
+                            monitor_index,
+                            &mut iface,
+                            EDD_GET_DEVICE_INTERFACE_NAME,
+                        )
+                    } != 0
+                        && (is_virtual_display_name(&device_string(&iface.description))
+                            || is_virtual_display_name(&device_string(&iface.id)))
                     {
                         return true;
                     }
@@ -743,20 +776,23 @@ mod platform {
 
         let monitors = collect_monitors();
         if monitors.physical.is_empty() {
-            if monitors.virtual_count > 0 {
-                // Physical displays were detached by the OS (e.g. others_off), stay armed for WM_DISPLAYCHANGE.
-                set_curtain_active(true);
-                return Ok(true);
-            }
-            DESIRED_ENABLED.store(false, Ordering::Release);
-            set_curtain_active(false);
-            return Err("no physical monitors for the privacy curtain");
+            // Keep armed whenever 0 active physical monitors exist (e.g. others_off, mode switch,
+            // closed laptop lid, or headless host) so WM_DISPLAYCHANGE immediately covers any
+            // physical monitor that turns back on without disarming privacy state.
+            let _ = monitors.virtual_count;
+            set_curtain_active(true);
+            return Ok(true);
         }
 
         let class_name = wide("HomeLookPrivacyCurtain");
         let title = wide("HomeLookPrivacy");
         let hinstance = unsafe { GetModuleHandleW(null()) };
-        let start_ms = unsafe { GetTickCount64().max(1) };
+        let animate = gen.is_some();
+        let start_ms = if animate {
+            unsafe { GetTickCount64().max(1) }
+        } else {
+            0
+        };
         let mut created = Vec::with_capacity(monitors.physical.len());
 
         for rect in monitors.physical {
@@ -802,7 +838,9 @@ mod platform {
                     && affinity == WDA_EXCLUDEFROMCAPTURE;
                 if layered_ok && capture_ok {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    SetTimer(hwnd, CRT_TIMER_ID, 16, null());
+                    if animate {
+                        SetTimer(hwnd, CRT_TIMER_ID, 16, null());
+                    }
                     InvalidateRect(hwnd, null(), 0);
                     true
                 } else {
@@ -848,6 +886,9 @@ mod platform {
             WM_APP_APPLY => {
                 if lparam != 0 {
                     let cmd = Box::from_raw(lparam as *mut ApplyCommand);
+                    if !cmd.enable {
+                        let _ = KillTimer(hwnd, RESYNC_TIMER_ID);
+                    }
                     let res = apply_curtain_on_worker_thread(cmd.enable, Some(cmd.gen));
                     if let Some(reply) = cmd.reply {
                         let _ = reply.send(res);
@@ -858,10 +899,19 @@ mod platform {
             WM_DISPLAYCHANGE => {
                 if DESIRED_ENABLED.load(Ordering::Acquire) {
                     let _ = apply_curtain_on_worker_thread(true, None);
+                    SetTimer(hwnd, RESYNC_TIMER_ID, 400, null());
+                }
+                0
+            }
+            WM_TIMER if wparam == RESYNC_TIMER_ID => {
+                let _ = KillTimer(hwnd, RESYNC_TIMER_ID);
+                if DESIRED_ENABLED.load(Ordering::Acquire) {
+                    let _ = apply_curtain_on_worker_thread(true, None);
                 }
                 0
             }
             WM_DESTROY => {
+                let _ = KillTimer(hwnd, RESYNC_TIMER_ID);
                 destroy_all_curtain_windows();
                 0
             }
@@ -1207,6 +1257,19 @@ mod platform {
             .collect()
     }
 
+    fn has_active_virtual_display() -> bool {
+        unsafe {
+            let class = objc_getClass(c"NSScreen".as_ptr());
+            let screens = send!(class, c"screens"; Id);
+            let total = send!(screens, c"count"; usize);
+            (0..total).any(|index| {
+                let screen = send!(screens, c"objectAtIndex:", index => usize; Id);
+                screen_localized_name(screen)
+                    .is_some_and(|name| is_virtual_display_name(&name))
+            })
+        }
+    }
+
     unsafe fn native_screen(monitor: &Monitor) -> Option<Id> {
         let class = objc_getClass(c"NSScreen".as_ptr());
         let screens = send!(class, c"screens"; Id);
@@ -1372,7 +1435,10 @@ mod platform {
             return;
         }
         let ids = active_physical_display_ids();
-        if ids.is_empty() || ids.iter().any(|&id| !(ds.can_change)(id)) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.iter().any(|&id| !(ds.can_change)(id)) {
             guard.armed = false;
             guard.active_gen = guard.active_gen.saturating_add(1);
             restore_locked(&mut guard);
@@ -1416,6 +1482,10 @@ mod platform {
         ensure_reconfig_registered();
         let display_ids = active_physical_display_ids();
         if display_ids.is_empty() {
+            if has_active_virtual_display() {
+                close_macos_crt_windows(app);
+                return Ok(Vec::new());
+            }
             return Err("no physical monitors for the privacy curtain");
         }
         {
@@ -1501,6 +1571,9 @@ mod platform {
         };
         let current = active_physical_display_ids();
         if current.is_empty() {
+            if has_active_virtual_display() {
+                return Ok(());
+            }
             return Err("no physical monitors for the privacy curtain");
         }
         let mut guard = brightness_lock().lock().unwrap_or_else(|p| p.into_inner());

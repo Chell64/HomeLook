@@ -660,7 +660,7 @@ pub async fn connect_to_remote(
                 "initialFullscreen": false,
                 "rawStreamSettings": cfg.stream_settings,
                 "certSha256": hex::encode(expected_sha256),
-                "defaultPrivacyMode": cfg.default_privacy_mode,
+                "defaultPrivacyMode": cfg.default_privacy_mode || hs.default_privacy_mode,
                 "inputPermissionOk": hs.input_permission_ok,
                 "virtualDisplayReady": hs.virtual_display_ready,
                 "origin": format!("http://localhost:{local_port}"),
@@ -752,13 +752,24 @@ async fn controller_monitor_count(app: &AppHandle) -> usize {
                 is_virtual_display_name(name) || windows_virtual_display(name)
             })
         }).count();
-        if physical > 0 { physical } else { monitors.len().max(1) }
+        physical.max(1)
     }).unwrap_or(1)
 }
 
 fn is_virtual_display_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("virtual") || name.contains("moonlightweb")
+    [
+        "moonlightweb",
+        "virtual",
+        "mtt1337",
+        "vdd by mtt",
+        "iddsample",
+        "iddcx",
+        "parsecvda",
+        "amyuni",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
 }
 
 #[cfg(target_os = "macos")]
@@ -798,7 +809,7 @@ fn macos_monitor_count() -> Option<usize> {
             let name = utf8(send(screen, localized_name), utf8_string);
             name.is_null() || !is_virtual_display_name(&CStr::from_ptr(name).to_string_lossy())
         }).count();
-        Some(if physical > 0 { physical } else { total })
+        Some(physical.max(1))
     }
 }
 
@@ -827,7 +838,8 @@ fn windows_virtual_display(name: &str) -> bool {
         String::from_utf16_lossy(&text[..len])
     }
 
-    // Tao reports GDI names on Windows, so inspect the adapter and monitor descriptions.
+    // Tao reports GDI names on Windows, so inspect the adapter and monitor descriptions/IDs.
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 0x0000_0001;
     let mut device: DisplayDevice = unsafe { std::mem::zeroed() };
     device.size = std::mem::size_of::<DisplayDevice>() as u32;
     for index in 0.. {
@@ -837,16 +849,39 @@ fn windows_virtual_display(name: &str) -> bool {
         if !device_string(&device.name).eq_ignore_ascii_case(name) {
             continue;
         }
-        if is_virtual_display_name(&device_string(&device.description)) {
+        if is_virtual_display_name(&device_string(&device.description))
+            || is_virtual_display_name(&device_string(&device.id))
+        {
             return true;
         }
         let adapter = device.name;
         for index in 0.. {
+            device.size = std::mem::size_of::<DisplayDevice>() as u32;
             if unsafe { EnumDisplayDevicesW(adapter.as_ptr(), index, &mut device, 0) } == 0 {
                 break;
             }
             const DISPLAY_DEVICE_ACTIVE: u32 = 1;
-            if device.state & DISPLAY_DEVICE_ACTIVE != 0 && is_virtual_display_name(&device_string(&device.description)) {
+            if device.state & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            if is_virtual_display_name(&device_string(&device.description))
+                || is_virtual_display_name(&device_string(&device.id))
+            {
+                return true;
+            }
+            let mut iface: DisplayDevice = unsafe { std::mem::zeroed() };
+            iface.size = std::mem::size_of::<DisplayDevice>() as u32;
+            if unsafe {
+                EnumDisplayDevicesW(
+                    adapter.as_ptr(),
+                    index,
+                    &mut iface,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            } != 0
+                && (is_virtual_display_name(&device_string(&iface.description))
+                    || is_virtual_display_name(&device_string(&iface.id)))
+            {
                 return true;
             }
         }
@@ -866,10 +901,13 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   const targetDisplayId = params.get("hl_display");
   const targetSlot = Number(params.get("hl_slot"));
   const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
+  const nativeHostUuid = "moonlightweb-native-host";
   let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
   let hasVirtualCard = Boolean(ctx.virtualDisplayReady);
+  let cachedDisplays = [];
   let privacyChanging = false;
   let curtainActive = false;
+  let pendingPhysicalReturn = false;
   const wantsOthersOff = () => privacyModeActive && hasVirtualCard;
   let splitOpen = false;
   let openingSplit = false;
@@ -950,7 +988,23 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           client_uniqueid: backend.clientUniqueIdForSlot(0), others_off: false
         }};
       }} else {{
-        settings = {{ ...settings, others_off: wantsOthersOff() }};
+        const isVirtualTarget = Boolean(
+          cachedDisplays.some(card => String(card.id) === String(id) && card.virtual)
+          || String(id) === "1000"
+          || (() => {{
+            const currentApp = window.__HOMELOOK_APP__;
+            const models = currentApp?.hostListView?.appsByHost?.[nativeHostUuid]?.apps
+              || (currentApp?._selectedHost?.uuid === nativeHostUuid ? currentApp._selectedHost.apps : null)
+              || (currentApp?._lastStreamHost?.uuid === nativeHostUuid ? currentApp._lastStreamHost.apps : null);
+            const model = Array.isArray(models) ? models.find(a => String(a.id) === String(id)) : null;
+            return model?.isMadeForStream === true
+              || model?.device?.key === "moonlightweb-virtual-display"
+              || model?.device?.display === "virtual"
+              || (currentApp?._lastStreamApp && String(currentApp._lastStreamApp.id) === String(id)
+                && currentApp._lastStreamApp.isMadeForStream === true);
+          }})()
+        );
+        settings = {{ ...settings, others_off: privacyModeActive && (hasVirtualCard || isVirtualTarget) }};
       }}
       return launch.call(this, host, id, settings);
     }};
@@ -1141,7 +1195,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let lastPhysicalDisplayId = null;
     let splitDisplayId = null;
     let nextSplitPoll = 0;
-    const nativeHostUuid = "moonlightweb-native-host";
     const launchTimeout = 30000;
     const connectTimeout = 25000;
     const firstFrameWait = 30000;
@@ -1156,7 +1209,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let stoppingStream = false;
     let closingSent = false;
     let currentDisplayIdx = 0;
-    let cachedDisplays = [];
     let queuedDisplayId = null;
     let ignoredView = null;
     let activeViewRef = null;
@@ -1322,7 +1374,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const roots = app.state === "app_list"
         ? ["#view-apps", "#main-content .apps-grid", nativeSelector]
         : [nativeSelector];
-      const models = app.hostListView?.appsByHost?.[nativeHostUuid]?.apps;
+      const models = app.hostListView?.appsByHost?.[nativeHostUuid]?.apps
+        || (app._selectedHost?.uuid === nativeHostUuid ? app._selectedHost.apps : null)
+        || (app._lastStreamHost?.uuid === nativeHostUuid ? app._lastStreamHost.apps : null);
 
       for (const root of roots) {{
         const displays = [];
@@ -1335,7 +1389,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           if (model && ((!model.device && !model.isMadeForStream) || model.isHostApp)) continue;
           const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
           const virtual = Boolean(model?.isMadeForStream || model?.device?.key === "moonlightweb-virtual-display"
-            || model?.device?.virtual === true || /virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name));
+            || model?.device?.display === "virtual"
+            || model?.device?.virtual === true
+            || /moonlightweb\s+virtual|vdd\s+by\s+mtt|virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name));
           if (el.querySelector(".app-card-image img")) continue;
           if (!el.querySelector(".app-card-image--host") && !virtual) continue;
           displays.push({{ id, label: name || "屏幕", virtual, el }});
@@ -1345,14 +1401,22 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       return [];
     }}
 
+    function physicalDisplaysOf(list = cachedDisplays) {{
+      return list.filter(card => !card.virtual);
+    }}
+
     function refreshScreenButton() {{
       const btn = document.getElementById("hl-cap-screen");
       if (!btn) return;
-      splitButton.style.display = !isSplitWindow && ctx.controllerMonitors >= 2 && cachedDisplays.length >= 2
+      const physicals = physicalDisplaysOf();
+      const activeCard = cachedDisplays[currentDisplayIdx];
+      const rawIdx = physicals.findIndex(card => card.id === activeCard?.id);
+      const physIdx = rawIdx >= 0 ? rawIdx : 0;
+      splitButton.style.display = !isSplitWindow && !privacyModeActive && ctx.controllerMonitors >= 2 && physicals.length >= 2
         ? "inline-flex" : "none";
-      if (cachedDisplays.length > 1) {{
+      if (!privacyModeActive && physicals.length > 1) {{
         btn.style.display = "inline-flex";
-        btn.textContent = "切屏 (" + (currentDisplayIdx + 1) + "/" + cachedDisplays.length + ")";
+        btn.textContent = "切屏 (" + (physIdx + 1) + "/" + physicals.length + ")";
       }} else {{
         btn.style.display = "none";
       }}
@@ -1549,23 +1613,35 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     document.getElementById("hl-cap-screen").onclick = async () => {{
       const app = window.__HOMELOOK_APP__;
-      if (!canSwitch(app) || cachedDisplays.length < 2 || openingSplit) return;
+      const physicals = physicalDisplaysOf();
+      if (!canSwitch(app) || physicals.length < 2 || openingSplit) return;
       if (privacyModeActive) return showToast("关闭隐私屏后即可切屏");
       if (splitOpen) await refreshSplitStatus();
-      if (!canSwitch(app) || openingSplit || privacyModeActive) return;
-      fastSwitchDisplay(app, cachedDisplays[(currentDisplayIdx + 1) % cachedDisplays.length]);
+      const nextPhysicals = physicalDisplaysOf();
+      if (!canSwitch(app) || openingSplit || privacyModeActive || nextPhysicals.length < 2) return;
+      const activeCard = cachedDisplays[currentDisplayIdx];
+      const rawIdx = nextPhysicals.findIndex(card => card.id === activeCard?.id);
+      const physIdx = rawIdx >= 0 ? rawIdx : 0;
+      fastSwitchDisplay(app, nextPhysicals[(physIdx + 1) % nextPhysicals.length]);
     }};
 
     splitButton.onclick = async () => {{
       const app = window.__HOMELOOK_APP__;
       if (ctx.controllerMonitors < 2) return showToast("控制端仅有一台显示器，无法开启分屏");
-      if (isSplitWindow || openingSplit || !canSwitch(app) || cachedDisplays.length < 2) return;
+      const physicals = physicalDisplaysOf();
+      if (isSplitWindow || openingSplit || !canSwitch(app) || physicals.length < 2) return;
       if (privacyModeActive) return showToast("关闭隐私屏后即可分屏");
       openingSplit = true;
       try {{
         await refreshSplitStatus();
-        const display = (splitOpen && cachedDisplays.find(card => card.id === splitDisplayId))
-          || cachedDisplays.find((_, index) => index !== currentDisplayIdx);
+        const activeCard = cachedDisplays[currentDisplayIdx];
+        const nextPhysicals = physicalDisplaysOf();
+        const display = (splitOpen && nextPhysicals.find(card => card.id === splitDisplayId))
+          || nextPhysicals.find(card => card.id !== activeCard?.id);
+        if (!display) {{
+          showToast("被控端仅有一台物理显示器，无法开启分屏");
+          return;
+        }}
         if (!splitOpen && app._activeSlot === 1) {{
           // The upstream seamless switch can leave the primary on slot 1.
           // Move it back before reserving slot 1 for the second window.
@@ -1609,6 +1685,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       let cards = updated.length ? updated : cachedDisplays;
       let target = null;
       if (enabled) {{
+        pendingPhysicalReturn = false;
         target = cards.find(card => card.virtual);
         hasVirtualCard = Boolean(target);
         if (current && !current.virtual) lastPhysicalDisplayId = current.id;
@@ -1627,13 +1704,43 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
     }};
 
+    function isAppModelVirtual(model) {{
+      return Boolean(model?.isMadeForStream || model?.device?.key === "moonlightweb-virtual-display"
+        || model?.device?.display === "virtual" || model?.device?.virtual === true);
+    }}
+
+    function exitPrivacyToPhysical(app, toastText) {{
+      curtainActive = false;
+      privacyModeActive = false;
+      const current = cachedDisplays[currentDisplayIdx];
+      syncOthersOff(app);
+      refreshScreenButton();
+      const onVirtual = Boolean(current?.virtual || isAppModelVirtual(app?._lastStreamApp)
+        || String(app?._lastStreamApp?.id ?? "") === "1000");
+      if (onVirtual && !closingSent) {{
+        if (!canSwitch(app)) {{
+          pendingPhysicalReturn = true;
+          if (toastText) showToast(toastText);
+          return;
+        }}
+        pendingPhysicalReturn = false;
+        const updated = queryDisplayCards(app);
+        const baseCards = updated.length ? updated : cachedDisplays;
+        const cards = [...baseCards, ...cachedDisplays.filter(card => !baseCards.some(next => next.id === card.id))];
+        const target = cards.find(card => card.id === lastPhysicalDisplayId && !card.virtual)
+          || cards.find(card => !card.virtual);
+        if (target) {{
+          cachedDisplays = cards;
+          fastSwitchDisplay(app, target, true);
+        }}
+      }}
+      if (toastText) showToast(toastText);
+    }}
+
     document.getElementById("hl-cap-lock").onclick = async () => {{
       const result = await postWindowAction("lock_remote");
       if (result?.ok && !isSplitWindow && result.curtainActive === false && privacyModeActive) {{
-        curtainActive = false;
-        privacyModeActive = false;
-        syncOthersOff(window.__HOMELOOK_APP__);
-        refreshPrivacyButton();
+        exitPrivacyToPhysical(window.__HOMELOOK_APP__, null);
       }}
       showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
     }};
@@ -1701,11 +1808,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         applyDisplayScale(draftStreamSettings.scale_mode);
       }}
       if (state.curtainActive === false && !privacyChanging && !isSplitWindow && privacyModeActive) {{
-        curtainActive = false;
-        privacyModeActive = false;
-        syncOthersOff(window.__HOMELOOK_APP__);
-        refreshPrivacyButton();
-        showToast("宿主已关闭隐私屏保护");
+        exitPrivacyToPhysical(window.__HOMELOOK_APP__, "宿主已关闭隐私屏保护");
       }}
       if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {{
         globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
@@ -1739,10 +1842,16 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       closingSent = true;
       stopWatchdog();
       showVeil("正在断开连接", "", false);
-      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      const app = window.__HOMELOOK_APP__;
+      const sv = app && app.streamView;
       try {{
         if (sv && typeof sv.quit === "function") {{
           await Promise.race([sv.quit({{ silent: true }}), new Promise(r => setTimeout(r, 900))]);
+        }} else {{
+          app?._abortStreamStartup?.();
+          if (typeof window.__HOMELOOK_QUIT_HOST__ === "function") {{
+            await Promise.race([window.__HOMELOOK_QUIT_HOST__(nativeHostUuid), new Promise(r => setTimeout(r, 900))]);
+          }}
         }}
       }} catch (_) {{}}
       await postWindowAction("close");
@@ -1759,7 +1868,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       clearTimeout(tickTimer);
       if (watchdogStopped) return;
       const app = window.__HOMELOOK_APP__;
-      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch
+      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch && !pendingPhysicalReturn
         && !app?._relaunching && !app?._standbyView && !app?._standbyLaunching;
       tickTimer = setTimeout(() => {{
         try {{
@@ -1781,6 +1890,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (privacyModeActive && !privacyChanging && !isSplitWindow && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
         void postWindowAction("window_state", {{ includeCurtain: true }}).then(applyWindowState);
+      }}
+      if (pendingPhysicalReturn && !privacyModeActive && !isSplitWindow && !closingSent && canSwitch(app)) {{
+        exitPrivacyToPhysical(app, null);
       }}
       if (splitOpen && !openingSplit && now >= nextSplitPoll) {{
         nextSplitPoll = now + 1000;
@@ -3180,6 +3292,7 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
   return streamingSettings;
 };
 window.__HOMELOOK_CONFIGURE_BACKEND__?.(typeof BackendClient !== 'undefined' ? BackendClient : undefined);
+window.__HOMELOOK_QUIT_HOST__ = hostId => typeof BackendClient !== 'undefined' && typeof BackendClient.quitApp === 'function' ? BackendClient.quitApp(hostId) : Promise.resolve();
 window.__HOMELOOK_APP__?.init();"#,
             )
             .into_bytes(),
@@ -3366,7 +3479,7 @@ function setup({
   vm.runInContext(initScript, sandbox);
 
   return {
-    app, body, launches, actions, requests, delays, elements, element, stopped, storage,
+    app, window, body, launches, actions, requests, delays, elements, element, stopped, storage,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
     resize: () => listeners.get("resize")(),
     configure: backend => window.__HOMELOOK_CONFIGURE_BACKEND__(backend),
@@ -3482,22 +3595,30 @@ async function run() {
   assert.deepEqual(physicalOnlyRecovery.launches, ["1"]);
   assert.equal(physicalOnlyRecovery.elements.get("hl-veil-actions").style.display, "flex");
 
-  const switchScreen = setup();
+  const switchScreen = setup({ appCards: [...cards, secondPhysical] });
   await switchScreen.runTo(300);
   const live = switchScreen.view("wss");
   live._firstFrameRendered = true;
   switchScreen.app._startStreamView(live);
   await switchScreen.runTo(600);
+  assert.equal(switchScreen.elements.get("hl-cap-screen").style.display, "inline-flex");
+  assert.equal(switchScreen.elements.get("hl-cap-screen").textContent, "切屏 (1/2)");
   await switchScreen.elements.get("hl-cap-screen").onclick();
   await switchScreen.runTo(1300);
-  assert.deepEqual(switchScreen.launches, ["1", "2"]);
+  assert.deepEqual(switchScreen.launches, ["1", "3"]);
   assert.deepEqual(switchScreen.stopped, ["quit", "abort"]);
   await switchScreen.runTo(25100);
   assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "none");
   await switchScreen.runTo(31500);
-  assert.deepEqual(switchScreen.launches, ["1", "2", "1"]);
+  assert.deepEqual(switchScreen.launches, ["1", "3", "1"]);
   await switchScreen.runTo(62000);
   assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "flex");
+
+  // Single physical display + virtual display must never enable screen switch or split.
+  const singlePhys = setup({ appCards: cards, hostCards: cards });
+  await singlePhys.runTo(300);
+  assert.equal(singlePhys.elements.get("hl-cap-screen").style.display, "none");
+  assert.equal(singlePhys.elements.get("hl-cap-split").style.display, "none");
 
   const pin = setup({ state: "login" });
   const input = pin.element();
@@ -3515,7 +3636,7 @@ async function run() {
   assert.equal(input.value, "123456");
   assert.equal(pin.elements.get("hl-veil-actions").style.display, undefined);
 
-  const fast = setup();
+  const fast = setup({ appCards: [...cards, secondPhysical] });
   await fast.runTo(300);
   const oldView = { _firstFrameRendered: true };
   fast.app._startStreamView(oldView);
@@ -3536,7 +3657,7 @@ async function run() {
   fast.app._lastStreamingSettings = {};
   await fast.runTo(600);
   await fast.elements.get("hl-cap-screen").onclick();
-  assert.deepEqual(switches, [["seamless", 2, 2]]);
+  assert.deepEqual(switches, [["seamless", 2, 3]]);
   assert.equal(fast.app.streamView, oldView);
   assert.equal(fast.hidden(), true);
   fast.app._promoteStandby();
@@ -3609,6 +3730,7 @@ async function run() {
   let splitOpen = false;
   const open = deferred();
   const controller = setup({
+    appCards: [...cards, secondPhysical],
     onAction({ action }) {
       if (action === "split_status") return { ok: true, open: splitOpen };
       if (action === "open_split") return open.promise;
@@ -3653,6 +3775,7 @@ async function checkWindowState() {
   let fullscreen = false;
   let monitors = 1;
   const sim = setup({
+    appCards: [...cards, secondPhysical],
     context: { controllerMonitors: monitors },
     onAction({ action }) {
       if (action === "toggle_fullscreen") {
@@ -3821,6 +3944,44 @@ async function checkPrivacyAcknowledgement() {
   assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, true);
   assert.equal(launchSettings[0].others_off, true);
   assert.equal(launchSettings[0].index, 2);
+
+  // When host clears curtain while streaming Virtual Display mid-relaunch, controller defers and returns once switchable.
+  const virtualRecoverSwitches = [];
+  const virtualRecoverSim = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+    appCards: [physical, virtual],
+    hostCards: [physical, virtual],
+    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : { ok: true, curtainActive: true }
+  });
+  virtualRecoverSim.app._lastStreamingSettings = { others_off: true };
+  virtualRecoverSim.app._relaunchTransport = function() {
+    virtualRecoverSwitches.push([this._lastStreamApp.id, this._lastStreamingSettings.others_off]);
+    this._startStreamView({ _firstFrameRendered: true });
+  };
+  await virtualRecoverSim.runTo(300);
+  virtualRecoverSim.app._startStreamView({ _firstFrameRendered: true });
+  virtualRecoverSim.app._relaunching = true;
+  await virtualRecoverSim.runTo(5500);
+  assert.equal(virtualRecoverSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), false);
+  assert.deepEqual(virtualRecoverSwitches, []);
+  virtualRecoverSim.app._relaunching = false;
+  await virtualRecoverSim.runTo(5800);
+  assert.deepEqual(virtualRecoverSwitches, [[1, false]]);
+
+  // Quitting mid-relaunch (streamView === null) aborts startup and asks host to quit.
+  const midRelaunchSim = setup();
+  const quitHostTargets = [];
+  midRelaunchSim.window.__HOMELOOK_QUIT_HOST__ = id => {
+    quitHostTargets.push(id);
+    return Promise.resolve();
+  };
+  await midRelaunchSim.runTo(300);
+  midRelaunchSim.app.streamView = null;
+  midRelaunchSim.app._relaunching = true;
+  await midRelaunchSim.elements.get("hl-cap-quit").onclick();
+  assert.deepEqual(midRelaunchSim.stopped, ["abort"]);
+  assert.deepEqual(quitHostTargets, ["moonlightweb-native-host"]);
+  assert.ok(midRelaunchSim.actions.includes("close"));
 }
 
 async function checkStreamSettings() {

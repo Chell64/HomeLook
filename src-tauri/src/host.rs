@@ -219,6 +219,8 @@ pub struct HandshakeResponse {
     pub input_permission_ok: bool,
     #[serde(default)]
     pub virtual_display_ready: bool,
+    #[serde(default)]
+    pub default_privacy_mode: bool,
 }
 
 fn default_true() -> bool {
@@ -248,6 +250,7 @@ pub struct HostManager {
     handshake_bound: bool,
     focus_token: String,
     last_issued_pin: Option<(String, Instant)>,
+    last_remote_activity: Option<Instant>,
     lifecycle_lock: Arc<Mutex<()>>,
     lifecycle_generation: u64,
     generation_changed: watch::Sender<u64>,
@@ -316,6 +319,7 @@ impl HostManager {
             handshake_bound,
             focus_token,
             last_issued_pin: None,
+            last_remote_activity: None,
             lifecycle_lock: Arc::new(Mutex::new(())),
             lifecycle_generation: 0,
             generation_changed: watch::channel(0).0,
@@ -2616,7 +2620,7 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 _ = curtain_rx.changed() => {}
             }
 
-            let (generation, mw, et, ports, subnet, prev_p2p, prev_relay) = {
+            let (generation, mw, et, ports, subnet, prev_p2p, prev_relay, recent_activity) = {
                 let mgr = state.lock().await;
                 if !mgr.config.host_enabled || mgr.shutting_down || mgr.host_status == "starting" {
                     unhealthy_ticks = 0;
@@ -2633,6 +2637,7 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     subnet,
                     mgr.p2p_active,
                     mgr.relay_online,
+                    mgr.last_remote_activity,
                 )
             };
             if observed_generation != Some(generation) {
@@ -2683,10 +2688,14 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     match et_status {
                         Some((_, _, true)) => no_peer_curtain_ticks = 0,
                         Some((_, _, false)) => {
-                            no_peer_curtain_ticks = no_peer_curtain_ticks.saturating_add(1);
-                            if no_peer_curtain_ticks >= 2 {
-                                crate::native_ui::clear_privacy_curtain_sync();
-                                no_peer_curtain_ticks = 0;
+                            let recent_remote = recent_activity
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
+                            if !recent_remote {
+                                no_peer_curtain_ticks = no_peer_curtain_ticks.saturating_add(1);
+                                if no_peer_curtain_ticks >= 4 {
+                                    crate::native_ui::clear_privacy_curtain_sync();
+                                    no_peer_curtain_ticks = 0;
+                                }
                             }
                         }
                         None => {}
@@ -2742,6 +2751,29 @@ fn same_child(current: &Option<Arc<ManagedChild>>, observed: &Option<Arc<Managed
 }
 
 fn parse_easytier_status(stdout: &str, subnet: &str) -> (bool, bool, bool) {
+    let trimmed = stdout.trim_start();
+    if trimmed.starts_with('[') {
+        if let Ok(entries) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            let mut p2p = false;
+            let mut relay = false;
+            let mut mesh_peer = false;
+            for entry in entries {
+                let cost = entry["cost"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                if cost.is_empty() || cost == "local" || cost == "-" {
+                    continue;
+                }
+                let direct = cost == "p2p" || cost.starts_with("p2p(");
+                let on_subnet = !subnet.is_empty()
+                    && (entry["ipv4"].as_str().unwrap_or("").starts_with(subnet)
+                        || entry["cidr"].as_str().unwrap_or("").starts_with(subnet));
+                relay = true;
+                p2p |= direct && on_subnet;
+                mesh_peer |= on_subnet;
+            }
+            return (p2p, relay, mesh_peer);
+        }
+    }
+
     let text = stdout.to_ascii_lowercase();
     let mut p2p = false;
     let mut relay = false;
@@ -2753,8 +2785,13 @@ fn parse_easytier_status(stdout: &str, subnet: &str) -> (bool, bool, bool) {
         if tokens.clone().any(|tok| tok == "local") {
             continue;
         }
-        let direct = tokens.clone().any(|tok| tok == "p2p");
-        let relayed = tokens.any(|tok| tok == "relay" || tok.starts_with("relay("));
+        let direct = tokens.clone().any(|tok| tok == "p2p" || tok.starts_with("p2p("));
+        let hop_relayed = line.contains('|')
+            && line.split('|').nth(3).is_some_and(|col| {
+                let cost = col.trim();
+                !cost.is_empty() && cost.chars().all(|c| c.is_ascii_digit())
+            });
+        let relayed = hop_relayed || tokens.any(|tok| tok == "relay" || tok.starts_with("relay("));
         relay |= direct || relayed;
         let on_subnet = !subnet.is_empty() && line.contains(subnet);
         p2p |= direct && on_subnet;
@@ -2767,7 +2804,7 @@ async fn easytier_status(cli: &Path, rpc: u16, subnet: &str) -> Option<(bool, bo
     let mut cmd = Command::new(cli);
     configure_hidden_command(&mut cmd);
     cmd.kill_on_drop(true);
-    cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc}"), "peer"]);
+    cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc}"), "-o", "json", "peer"]);
     let Ok(Ok(result)) = timeout(PROBE_TIMEOUT, cmd.output()).await else {
         return None;
     };
@@ -3091,19 +3128,34 @@ async fn serve_host_action(
         return Err("401 Unauthorized");
     };
     let (should_lock, require_lock, privacy_toggle) = {
-        let mgr = state.lock().await;
+        let mut mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
             || !verify_host_action(&mgr.config.passcode, action, ts, sig, unix_now())
         {
             return Err("401 Unauthorized");
         }
         match action {
-            "lock_screen" => (true, true, None),
-            "session_end" => (mgr.config.auto_lock_on_disconnect, false, None),
+            "lock_screen" => {
+                mgr.last_remote_activity = Some(Instant::now());
+                (true, true, None)
+            }
+            "session_end" => {
+                mgr.last_remote_activity = None;
+                (mgr.config.auto_lock_on_disconnect, false, None)
+            }
             "privacy_on" if mgr.host_status != "ready" => return Err("503 Service Unavailable"),
-            "privacy_on" => (false, false, Some(true)),
-            "privacy_off" => (false, false, Some(false)),
-            "privacy_status" => return Ok((false, crate::native_ui::is_privacy_curtain_active())),
+            "privacy_on" => {
+                mgr.last_remote_activity = Some(Instant::now());
+                (false, false, Some(true))
+            }
+            "privacy_off" => {
+                mgr.last_remote_activity = Some(Instant::now());
+                (false, false, Some(false))
+            }
+            "privacy_status" => {
+                mgr.last_remote_activity = Some(Instant::now());
+                return Ok((false, crate::native_ui::is_privacy_curtain_active()));
+            }
             _ => return Err("400 Bad Request"),
         }
     };
@@ -3179,6 +3231,7 @@ async fn serve_handshake(
             cert_sha256: mgr.cert_sha256.clone(),
             input_permission_ok: mgr.accessibility_ok,
             virtual_display_ready: mgr.virtual_display_installed,
+            default_privacy_mode: mgr.config.default_privacy_mode,
         };
         (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
@@ -3206,6 +3259,7 @@ async fn serve_handshake(
         return Err(UNAVAILABLE);
     }
     mgr.last_issued_pin = Some((response.access_pin.clone(), Instant::now()));
+    mgr.last_remote_activity = Some(Instant::now());
     mgr.access_pin.clone_from(&response.access_pin);
     mgr.cert_sha256.clone_from(&response.cert_sha256);
     Ok(response)
@@ -3314,6 +3368,7 @@ mod tests {
         })).unwrap();
         assert!(response.input_permission_ok);
         assert!(!response.virtual_display_ready);
+        assert!(!response.default_privacy_mode);
     }
 
     #[test]
@@ -3396,6 +3451,43 @@ mod tests {
         assert_eq!(
             parse_easytier_status("10.144.1.2/24 controller.local p2p", "10.144.1."),
             (true, true, true)
+        );
+        assert_eq!(
+            parse_easytier_status(
+                r#"[
+                    {"cidr":"10.65.145.1/24","ipv4":"10.65.145.1","cost":"Local"},
+                    {"cidr":"","ipv4":"","cost":"p2p","hostname":"PublicServer_et2"}
+                ]"#,
+                "10.65.145."
+            ),
+            (false, true, false)
+        );
+        assert_eq!(
+            parse_easytier_status(
+                r#"[
+                    {"cidr":"10.65.145.1/24","ipv4":"10.65.145.1","cost":"Local"},
+                    {"cidr":"10.65.145.88/24","ipv4":"10.65.145.88","cost":"p2p"}
+                ]"#,
+                "10.65.145."
+            ),
+            (true, true, true)
+        );
+        assert_eq!(
+            parse_easytier_status(
+                r#"[
+                    {"cidr":"10.65.145.1/24","ipv4":"10.65.145.1","cost":"Local"},
+                    {"cidr":"","ipv4":"10.65.145.88","cost":"2"}
+                ]"#,
+                "10.65.145."
+            ),
+            (false, true, true)
+        );
+        assert_eq!(
+            parse_easytier_status(
+                "| 10.65.145.88/24 | MacBook | 2 | 20.1 |",
+                "10.65.145."
+            ),
+            (false, true, true)
         );
     }
 }

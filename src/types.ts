@@ -5,6 +5,7 @@ export interface StreamSettings {
   bitrate_mbps: number;
   fps: number;
   resolution: "device" | "source" | "1080p" | "1440p" | "2160p" | string;
+  scale_mode: string;
   video_codec: "auto" | "hevc" | "av1" | "h264" | string;
   chroma_444: boolean;
   hdr: boolean;

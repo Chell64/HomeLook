@@ -1,7 +1,8 @@
 use crate::host::{
     build_direct_http_client, configure_hidden_command, fallback_cached_bootstrap_peers,
-    find_easytier_core, resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager,
-    HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
+    find_easytier_core, patch_stream_settings_with_emit, resolve_bootstrap_peers_direct, unix_now,
+    HandshakeResponse, HostManager, StreamSettings, HANDSHAKE_PORT, HOST_RPC_PORT,
+    MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake, sign_host_action};
 use rand::Rng;
@@ -65,6 +66,7 @@ struct SessionProxyMeta {
     stream_context: Value,
     window_token: String,
     session_state: Arc<Mutex<SessionManager>>,
+    host_state: Arc<Mutex<HostManager>>,
 }
 
 impl SessionProxyMeta {
@@ -283,14 +285,26 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
     }
 }
 
-async fn send_host_action(port: u16, passcode: &str, action: &str, timeout: Duration) -> bool {
-    let Ok(client) = build_direct_http_client(timeout) else {
-        return false;
-    };
+async fn send_host_action_json(
+    port: u16,
+    passcode: &str,
+    action: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    let client = build_direct_http_client(timeout).ok()?;
     let ts = unix_now();
     let sig = sign_host_action(passcode, action, ts);
     let url = format!("http://127.0.0.1:{port}/api/host-action?action={action}&ts={ts}&sig={sig}");
-    client.get(url).send().await.is_ok_and(|response| response.status().is_success())
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<Value>().await.ok()?;
+    (body["ok"].as_bool() == Some(true)).then_some(body)
+}
+
+async fn send_host_action(port: u16, passcode: &str, action: &str, timeout: Duration) -> bool {
+    send_host_action_json(port, passcode, action, timeout).await.is_some()
 }
 
 #[derive(Debug)]
@@ -467,7 +481,7 @@ fn spawn_easytier_client(
         "-i", &format!("{client_ip}/24"),
         "--network-name", network_name,
         "--network-secret", network_secret,
-        "--latency-first", "--multi-thread", "--enable-kcp-proxy",
+        "--latency-first", "--multi-thread",
         "--bind-device", "false", "--no-tun", "--use-smoltcp",
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
@@ -498,6 +512,7 @@ async fn wait_for_remote_handshake(
 ) -> Result<HandshakeResponse, String> {
     let http_client = build_direct_http_client(Duration::from_secs(10))?;
     let handshake = async {
+        let mut failed_attempts = 0;
         loop {
             let ts = unix_now();
             let sig = sign_handshake(passcode, ts);
@@ -511,7 +526,8 @@ async fn wait_for_remote_handshake(
                     return Err("验证码错误".to_string());
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            failed_attempts += 1;
+            tokio::time::sleep(Duration::from_millis(if failed_attempts <= 12 { 250 } else { 800 })).await;
         }
     };
     let check_child = async {
@@ -611,6 +627,7 @@ pub async fn connect_to_remote(
             .try_into()
             .map_err(|_| "远端证书指纹长度无效".to_string())?;
 
+        let controller_monitors = controller_monitor_count(app).await;
         let mut manager = session_state.lock().await;
         let session = manager.session_mut(device_id, generation)
             .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
@@ -638,6 +655,10 @@ pub async fn connect_to_remote(
                 "mediaPort": fwd_media_udp,
                 "hostName": hs.hostname,
                 "remoteOs": hs.os,
+                "controllerOs": std::env::consts::OS,
+                "controllerMonitors": controller_monitors,
+                "initialFullscreen": false,
+                "rawStreamSettings": cfg.stream_settings,
                 "certSha256": hex::encode(expected_sha256),
                 "defaultPrivacyMode": cfg.default_privacy_mode,
                 "inputPermissionOk": hs.input_permission_ok,
@@ -647,6 +668,7 @@ pub async fn connect_to_remote(
             }),
             window_token,
             session_state: Arc::clone(session_state),
+            host_state: Arc::clone(host_state),
         });
         let label = meta.primary_label();
         let local_url = meta.local_url();
@@ -714,17 +736,141 @@ pub async fn connect_to_remote(
     Ok(ConnectResult { label, hostname: hs.hostname, access_pin: hs.access_pin, local_url })
 }
 
+async fn controller_monitor_count(app: &AppHandle) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = oneshot::channel();
+        if app.run_on_main_thread(move || { let _ = tx.send(macos_monitor_count()); }).is_ok() {
+            if let Ok(Ok(Some(count))) = tokio::time::timeout(Duration::from_millis(500), rx).await {
+                return count;
+            }
+        }
+    }
+    app.available_monitors().map(|monitors| {
+        let physical = monitors.iter().filter(|monitor| {
+            !monitor.name().is_some_and(|name| {
+                is_virtual_display_name(name) || windows_virtual_display(name)
+            })
+        }).count();
+        if physical > 0 { physical } else { monitors.len().max(1) }
+    }).unwrap_or(1)
+}
+
+fn is_virtual_display_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("virtual") || name.contains("moonlightweb")
+}
+
+#[cfg(target_os = "macos")]
+fn macos_monitor_count() -> Option<usize> {
+    use std::ffi::{c_char, c_void, CStr};
+    type Objc = *mut c_void;
+    type Sel = *const c_void;
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Objc;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    // Tao uses a model number as the name on macOS. Read NSScreen's localized name.
+    unsafe {
+        let msg = objc_msgSend as *const ();
+        let send: unsafe extern "C" fn(Objc, Sel) -> Objc = std::mem::transmute(msg);
+        let count: unsafe extern "C" fn(Objc, Sel) -> usize = std::mem::transmute(msg);
+        let at: unsafe extern "C" fn(Objc, Sel, usize) -> Objc = std::mem::transmute(msg);
+        let responds: unsafe extern "C" fn(Objc, Sel, Sel) -> bool = std::mem::transmute(msg);
+        let utf8: unsafe extern "C" fn(Objc, Sel) -> *const c_char = std::mem::transmute(msg);
+        let screens = send(objc_getClass(c"NSScreen".as_ptr()), sel_registerName(c"screens".as_ptr()));
+        let total = count(screens, sel_registerName(c"count".as_ptr()));
+        if total == 0 {
+            return None;
+        }
+        let object_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        let responds_to = sel_registerName(c"respondsToSelector:".as_ptr());
+        let localized_name = sel_registerName(c"localizedName".as_ptr());
+        let utf8_string = sel_registerName(c"UTF8String".as_ptr());
+        let physical = (0..total).filter(|&index| {
+            let screen = at(screens, object_at, index);
+            if !responds(screen, responds_to, localized_name) {
+                return true;
+            }
+            let name = utf8(send(screen, localized_name), utf8_string);
+            name.is_null() || !is_virtual_display_name(&CStr::from_ptr(name).to_string_lossy())
+        }).count();
+        Some(if physical > 0 { physical } else { total })
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_virtual_display(_name: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn windows_virtual_display(name: &str) -> bool {
+    #[repr(C)]
+    struct DisplayDevice {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        state: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayDevicesW(parent: *const u16, index: u32, device: *mut DisplayDevice, flags: u32) -> i32;
+    }
+    fn device_string(text: &[u16]) -> String {
+        let len = text.iter().position(|&unit| unit == 0).unwrap_or(text.len());
+        String::from_utf16_lossy(&text[..len])
+    }
+
+    // Tao reports GDI names on Windows, so inspect the adapter and monitor descriptions.
+    let mut device: DisplayDevice = unsafe { std::mem::zeroed() };
+    device.size = std::mem::size_of::<DisplayDevice>() as u32;
+    for index in 0.. {
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) } == 0 {
+            break;
+        }
+        if !device_string(&device.name).eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if is_virtual_display_name(&device_string(&device.description)) {
+            return true;
+        }
+        let adapter = device.name;
+        for index in 0.. {
+            if unsafe { EnumDisplayDevicesW(adapter.as_ptr(), index, &mut device, 0) } == 0 {
+                break;
+            }
+            const DISPLAY_DEVICE_ACTIVE: u32 = 1;
+            if device.state & DISPLAY_DEVICE_ACTIVE != 0 && is_virtual_display_name(&device_string(&device.description)) {
+                return true;
+            }
+        }
+        break;
+    }
+    false
+}
+
 fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) -> String {
     format!(
         r###"(function() {{
   const ctx = {hl_ctx_json};
   if (location.origin !== ctx.origin || window.top !== window) return;
   window.__HOMELOOK_PROXY__ = true;
+  globalThis.__HOMELOOK_FULLSCREEN__ = Boolean(ctx.initialFullscreen);
   const params = new URLSearchParams(location.search);
   const targetDisplayId = params.get("hl_display");
   const targetSlot = Number(params.get("hl_slot"));
   const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
-  let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode && ctx.virtualDisplayReady);
+  let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
+  let hasVirtualCard = Boolean(ctx.virtualDisplayReady);
+  let privacyChanging = false;
+  let curtainActive = false;
+  const wantsOthersOff = () => privacyModeActive && hasVirtualCard;
   let splitOpen = false;
   let openingSplit = false;
   let splitFailed = false;
@@ -733,7 +879,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     localStorage.setItem("mw_self_stream_warn", "off");
     if (!isSplitWindow) {{
       const desired = {stream_settings_json};
-      desired.others_off = privacyModeActive;
+      desired.others_off = wantsOthersOff();
       localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
       if (ctx.certSha256) {{
         const previous = localStorage.getItem("mw-hl-cert");
@@ -782,7 +928,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   }}
 
   window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {{
-    const launch = backend.launchApp;
+    const launch = backend?.launchApp;
+    if (typeof launch !== "function") return;
     backend.launchApp = async function(host, id, settings = {{}}) {{
       if (isSplitWindow) {{
         if (splitFailed) return {{ status: "dual_unavailable" }};
@@ -802,18 +949,22 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           ...settings, standby: true, session_slot: 0,
           client_uniqueid: backend.clientUniqueIdForSlot(0), others_off: false
         }};
+      }} else {{
+        settings = {{ ...settings, others_off: wantsOthersOff() }};
       }}
       return launch.call(this, host, id, settings);
     }};
     if (!isSplitWindow) return;
 
     const quit = backend.quitApp;
-    backend.quitApp = function(host, settings = {{}}) {{
-      if (splitFailed) return Promise.resolve();
-      return quit.call(this, host, {{
-        ...settings, session_slot: 1, client_uniqueid: backend.clientUniqueIdForSlot(1)
-      }});
-    }};
+    if (typeof quit === "function") {{
+      backend.quitApp = function(host, settings = {{}}) {{
+        if (splitFailed) return Promise.resolve();
+        return quit.call(this, host, {{
+          ...settings, session_slot: 1, client_uniqueid: backend.clientUniqueIdForSlot(1)
+        }});
+      }};
+    }}
     const beaconBodies = backend.quitBeaconBodies;
     if (typeof beaconBodies === "function") {{
       backend.quitBeaconBodies = function(...args) {{
@@ -848,7 +999,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     zone.innerHTML = `
       <div class="hl-capsule-handle"></div>
       <div id="homelook-capsule">
-        <span class="hl-cap-host" id="hl-cap-host"></span>
+        <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
         <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
@@ -861,13 +1012,65 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
         <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
       </div>
+      <div id="hl-stream-popover" hidden>
+        <div class="hl-sp-grid">
+          <label>画质<select id="hl-sp-quality">
+            <option value="auto">自动</option><option value="smooth">流畅 10M</option>
+            <option value="hd">高清 25M</option><option value="original">原画 50M</option>
+            <option value="custom">自定义</option>
+          </select></label>
+          <label id="hl-sp-bitrate-field" hidden>码率 (Mbps)<input id="hl-sp-bitrate" type="number" min="5" max="150" step="1" required></label>
+          <label>分辨率<select id="hl-sp-resolution">
+            <option value="device">匹配窗口</option><option value="source">匹配源画面</option>
+            <option value="1080p">1080P</option><option value="1440p">1440P</option><option value="2160p">2160P</option>
+          </select></label>
+          <label>帧率<select id="hl-sp-fps">
+            <option value="0">自动</option><option value="30">30</option><option value="60">60</option>
+            <option value="120">120</option><option value="144">144</option>
+          </select></label>
+          <label>画面缩放<select id="hl-sp-scale">
+            <option value="contain">等比适应</option><option value="fill">铺满全屏</option>
+          </select></label>
+          <label>编码<select id="hl-sp-codec">
+            <option value="auto">自动</option><option value="hevc">HEVC</option>
+            <option value="av1">AV1</option><option value="h264">H.264</option>
+          </select></label>
+          <div class="hl-sp-toggles">
+            <label><input id="hl-sp-chroma" type="checkbox">4:4:4</label>
+            <label><input id="hl-sp-hdr" type="checkbox">HDR</label>
+            <label><input id="hl-sp-mute" type="checkbox">被控端静音</label>
+          </div>
+        </div>
+        <div class="hl-sp-actions">
+          <button type="button" class="hl-cap-btn" id="hl-sp-cancel">取消</button>
+          <button type="button" class="hl-cap-btn is-active" id="hl-sp-apply">应用</button>
+        </div>
+      </div>
       <div id="hl-perm-banner" role="status" hidden>
         对方 Mac 未开启「辅助功能」权限，鼠标键盘暂不可控 — 请在 Mac 端 HomeLook 点击「开启辅助功能」
         <button type="button" id="hl-perm-close" aria-label="关闭权限提示">×</button>
       </div>
       <div id="hl-toast" role="status" hidden></div>`;
     document.body.appendChild(zone);
-    document.getElementById("hl-cap-host").textContent = hostName;
+    const hostButton = document.getElementById("hl-cap-host");
+    hostButton.textContent = hostName;
+    hostButton.title = hostName + " · 串流设置";
+    if (ctx.controllerOs === "macos" || ctx.controllerOs === "windows") {{
+      document.body.classList.add("hl-os-" + ctx.controllerOs);
+    }}
+    const crt = document.createElement("div");
+    crt.id = "hl-crt-fx";
+    crt.innerHTML = '<div class="hl-crt-beam"></div>';
+    crt.setAttribute("aria-hidden", "true");
+    document.body.appendChild(crt);
+    crt.onanimationend = event => {{
+      if (event.target === crt) crt.classList.remove("is-playing");
+    }};
+    function playCrtTransition() {{
+      crt.classList.remove("is-playing");
+      void crt.offsetWidth;
+      crt.classList.add("is-playing");
+    }}
 
     const privacyButton = document.getElementById("hl-cap-privacy");
     const splitButton = document.getElementById("hl-cap-split");
@@ -900,16 +1103,41 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       privacyButton.classList.toggle("is-active", privacyModeActive);
       privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
     }}
-    function setOthersOff(app, enabled) {{
+    function syncOthersOff(app) {{
+      const enabled = wantsOthersOff();
       try {{
         const settings = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
-        settings.others_off = Boolean(enabled);
+        settings.others_off = enabled;
         localStorage.setItem("mw-streaming-settings", JSON.stringify(settings));
       }} catch (_) {{}}
-      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = Boolean(enabled);
+      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = enabled;
       refreshPrivacyButton();
     }}
+    async function setPrivacyCurtain(app, enabled, previous = privacyModeActive) {{
+      privacyChanging = true;
+      if (enabled) {{
+        privacyModeActive = true;
+        refreshPrivacyButton();
+        playCrtTransition();
+      }}
+      const res = await postWindowAction("set_privacy_curtain", {{ enabled }});
+      privacyChanging = false;
+      const confirmed = Boolean(res?.ok && (typeof res.curtainActive !== "boolean" || res.curtainActive === enabled));
+      if (!confirmed) {{
+        privacyModeActive = previous;
+        syncOthersOff(app);
+        showToast(enabled ? "无法开启隐私屏" : "无法关闭隐私屏");
+        return false;
+      }}
+      curtainActive = enabled;
+      privacyModeActive = enabled;
+      if (enabled) nextPrivacyPoll = Date.now() + 4000;
+      syncOthersOff(app);
+      return true;
+    }}
 
+    let privacyBootstrapPending = false;
+    let nextPrivacyPoll = Date.now() + 4000;
     let lastPhysicalDisplayId = null;
     let splitDisplayId = null;
     let nextSplitPoll = 0;
@@ -941,6 +1169,132 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let lastLaunchEpoch = 0;
     let pendingSwitch = null;
     const guardedApps = new WeakSet();
+    const scaledViews = new WeakSet();
+    let draftStreamSettings = ctx.rawStreamSettings || {{}};
+    let displayScale;
+    const popover = document.getElementById("hl-stream-popover");
+    const applyButton = document.getElementById("hl-sp-apply");
+    popover.onkeydown = popover.onkeyup = event => event.stopPropagation();
+    const fields = Object.fromEntries(Object.entries({{
+      quality_preset: "quality", bitrate_mbps: "bitrate", resolution: "resolution",
+      fps: "fps", scale_mode: "scale", video_codec: "codec", chroma_444: "chroma",
+      hdr: "hdr", mute_host_audio: "mute",
+    }}).map(([key, id]) => [key, document.getElementById("hl-sp-" + id)]));
+    const toggleFields = ["chroma_444", "hdr", "mute_host_audio"];
+    function applyDisplayScale(mode) {{
+      displayScale = mode === "fill" ? "fill" : "contain";
+      try {{ localStorage.setItem("mw-hl-display-scale", displayScale); }} catch (_) {{}}
+      document.body.classList.toggle("hl-scale-fill", displayScale === "fill");
+      window.__HOMELOOK_APP__?.streamView?._invalidateMediaRect?.();
+    }}
+    applyDisplayScale(draftStreamSettings.scale_mode);
+
+    function refreshBitrateField() {{
+      document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
+    }}
+    fields.quality_preset.onchange = refreshBitrateField;
+    function closePopover() {{
+      popover.hidden = true;
+      zone.classList.remove("is-pinned");
+      hostButton.setAttribute("aria-expanded", "false");
+      window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
+    }}
+    hostButton.onclick = () => {{
+      if (applyButton.disabled) return;
+      if (!popover.hidden) return closePopover();
+      for (const [key, field] of Object.entries(fields)) {{
+        if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
+        else field.value = String(draftStreamSettings[key] ?? "");
+      }}
+      fields.scale_mode.value = displayScale;
+      refreshBitrateField();
+      popover.hidden = false;
+      zone.classList.add("is-pinned");
+      hostButton.setAttribute("aria-expanded", "true");
+      fields.quality_preset.focus();
+    }};
+    document.getElementById("hl-sp-cancel").onclick = () => {{
+      if (!applyButton.disabled) closePopover();
+    }};
+    applyButton.onclick = async () => {{
+      if (applyButton.disabled) return;
+      const nextSettings = {{ ...draftStreamSettings }};
+      for (const [key, field] of Object.entries(fields)) {{
+        nextSettings[key] = toggleFields.includes(key) ? field.checked : field.value;
+      }}
+      nextSettings.fps = Number(nextSettings.fps);
+      nextSettings.bitrate_mbps = Number(nextSettings.bitrate_mbps);
+      if (nextSettings.quality_preset === "custom" && !fields.bitrate_mbps.reportValidity()) return;
+      const coreChanged = Object.keys(fields).some(key =>
+        key !== "scale_mode" && nextSettings[key] !== draftStreamSettings[key]);
+      if (!coreChanged && nextSettings.scale_mode === displayScale) return closePopover();
+      const app = window.__HOMELOOK_APP__;
+      if (coreChanged && (!canSwitch(app) || openingSplit)) return showToast("请在画面稳定后重试");
+
+      const previousScale = displayScale;
+      applyButton.disabled = true;
+      applyDisplayScale(nextSettings.scale_mode);
+      const patch = !coreChanged
+        ? {{ scale_mode: nextSettings.scale_mode }}
+        : Object.fromEntries(Object.keys(fields).map(key => [key, nextSettings[key]]));
+      const res = await postWindowAction("save_stream_settings", {{ settings: patch }});
+      applyButton.disabled = false;
+      if (!res?.ok) {{
+        applyDisplayScale(previousScale);
+        return showToast(coreChanged ? "保存串流设置失败" : "保存缩放模式失败");
+      }}
+      draftStreamSettings = res.streamSettings || {{ ...draftStreamSettings, ...patch }};
+      closePopover();
+      if (!coreChanged) {{
+        showToast("已应用");
+        return;
+      }}
+
+      const settings = {{ ...app._lastStreamingSettings, ...res.moonlight, others_off: wantsOthersOff() }};
+      if (typeof window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ === "function") {{
+        try {{
+          await window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(settings, app._lastStreamHost, app);
+        }} catch (_) {{}}
+      }}
+      try {{ localStorage.setItem("mw-streaming-settings", JSON.stringify(settings)); }} catch (_) {{}}
+      // Recompute the native launch fields that are normally resolved by launchApp.
+      app._fpsAuto = draftStreamSettings.fps === 0;
+      delete settings.stream_fps_max;
+      app._applyResolvedFps?.(settings);
+      const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({{
+        mode: settings.stream_resolution,
+        height: settings.stream_height,
+      }}, {{
+        nativeHost: true,
+        virtualDisplay: app._lastStreamApp?.isMadeForStream === true,
+      }});
+      if (size) {{
+        const bounded = app._applyPixelBudget?.(settings, size, settings.stream_resolution, app._fpsAuto) || size;
+        app._applyResolvedSize?.(settings, bounded);
+        app._sizeFollowsScreen = size.followsScreen && app._lastStreamApp?.isGamescope !== true;
+      }}
+      if (app._lastStreamingSettings) Object.assign(app._lastStreamingSettings, settings);
+      else app._lastStreamingSettings = settings;
+      if (!settings.stream_fps_max) delete app._lastStreamingSettings.stream_fps_max;
+      app._degradeOverrides = null;
+      if (closingSent || app.state !== "streaming") {{
+        showToast("已保存串流设置");
+        return;
+      }}
+      const index = app._transportIndex || 0;
+      const seamless = !isSplitWindow && !splitOpen && !privacyModeActive && app._dualSupported !== false
+        && !app._relaunching && !app._standbyView && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
+      showToast("正在应用串流参数并重连");
+      try {{
+        const relaunch = seamless ? app._seamlessRelaunch(index) : app._relaunchTransport?.(index);
+        scheduleTick();
+        await relaunch;
+        showToast(app.state === "streaming" ? "已应用" : "串流设置已保存，重连未完成");
+      }} catch (_) {{
+        showToast("串流设置已保存，重新连接失败");
+      }}
+    }};
+
     refreshPrivacyButton();
     refreshPermissionBanner(window.__HOMELOOK_APP__);
 
@@ -994,7 +1348,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     function refreshScreenButton() {{
       const btn = document.getElementById("hl-cap-screen");
       if (!btn) return;
-      splitButton.style.display = !isSplitWindow && cachedDisplays.length >= 2 ? "inline-flex" : "none";
+      splitButton.style.display = !isSplitWindow && ctx.controllerMonitors >= 2 && cachedDisplays.length >= 2
+        ? "inline-flex" : "none";
       if (cachedDisplays.length > 1) {{
         btn.style.display = "inline-flex";
         btn.textContent = "切屏 (" + (currentDisplayIdx + 1) + "/" + cachedDisplays.length + ")";
@@ -1055,10 +1410,20 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const seamless = app._seamlessRelaunch;
       if (typeof seamless === "function") {{
         app._seamlessRelaunch = function(index) {{
-          if ((isSplitWindow || splitOpen || openingSplit) && typeof app._relaunchTransport === "function") {{
-            return app._relaunchTransport(index);
+          if (isSplitWindow || splitOpen || openingSplit || privacyModeActive) {{
+            return app._relaunchTransport?.(index);
           }}
           return seamless.call(this, index);
+        }};
+      }}
+      const restore = app._restoreLiveQuality;
+      if (typeof restore === "function") {{
+        app._restoreLiveQuality = function(...args) {{
+          const result = restore.apply(this, args);
+          if (!isSplitWindow && this._lastStreamingSettings) {{
+            this._lastStreamingSettings.others_off = wantsOthersOff();
+          }}
+          return result;
         }};
       }}
     }}
@@ -1103,20 +1468,27 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     function recoverDisplay(app, now) {{
       if (isSplitWindow) {{
-        clearInterval(loop);
+        stopWatchdog();
         showVeil("无法建立分屏画面", "请检查网络后重试", true);
         stopForRecovery(app);
         return;
       }}
-      const cards = queryDisplayCards(app);
-      const next = (cards.length ? cards : cachedDisplays)
-        .find(card => card.virtual && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
+      const latest = queryDisplayCards(app);
+      const physicalStillPresent = latest.length === 0 || latest.some(card => !card.virtual);
+      const cards = physicalStillPresent
+        ? [...latest, ...cachedDisplays.filter(card => !latest.some(other => other.id === card.id))]
+        : latest;
+      const untried = cards.filter(card => !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
+      const allowVirtual = privacyModeActive || !cards.some(card => !card.virtual);
+      const allowPhysical = !privacyModeActive || (curtainActive && !hasVirtualCard);
+      const next = (allowVirtual && untried.find(card => card.virtual))
+        || (allowPhysical && untried.find(card => !card.virtual));
       if (next) {{
         fallbackAttemptAt = now;
         queuedDisplayId = next.id;
-        showVeil("正在开启虚拟桌面", next.label, false);
+        showVeil("正在开启桌面画面", next.label, false);
       }} else {{
-        clearInterval(loop);
+        stopWatchdog();
         showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
       }}
       stopForRecovery(app);
@@ -1129,18 +1501,19 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       function applyLaunchOverrides() {{
         lastLaunchEpoch = ++launchEpoch;
         app._lastStreamApp = nextModel;
-        if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = privacyModeActive;
+        if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = wantsOthersOff();
         currentDisplayIdx = cachedDisplays.findIndex(card => card.id === nextCard.id);
         refreshScreenButton();
       }}
 
       const index = app._transportIndex || 0;
-      if (!forceInPlace && !isSplitWindow && !splitOpen && !openingSplit
+      if (!forceInPlace && !isSplitWindow && !splitOpen && !openingSplit && !privacyModeActive
           && app.state === "streaming" && app._dualSupported !== false
           && typeof app._seamlessRelaunch === "function"
           && !app._standbyView && !app._standbyLaunching && nextModel) {{
         pendingSwitch = {{ view: app.streamView, app: app._lastStreamApp, index: currentDisplayIdx }};
         applyLaunchOverrides();
+        scheduleTick();
         showToast("正在切换至 " + nextCard.label);
         void Promise.resolve(app._seamlessRelaunch(index)).catch(() => {{
           if (pendingSwitch && app.state === "streaming") fastSwitchDisplay(app, nextCard, true);
@@ -1151,7 +1524,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         pendingSwitch = null;
         switchingScreen = true;
         launchAttemptAt = relaunchStartedAt = Date.now();
+        triedDisplayIds.clear();
+        triedDisplayIds.add(nextCard.id);
         applyLaunchOverrides();
+        scheduleTick();
         showToast("正在切换至 " + nextCard.label);
         void app._relaunchTransport(index);
         return;
@@ -1161,13 +1537,14 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       fallbackAttemptAt = 0;
       triedDisplayIds.clear();
       queuedDisplayId = nextCard.id;
+      scheduleTick();
       showVeil("正在切换屏幕", nextCard.label, false);
       stopForRecovery(app);
     }}
 
     function canSwitch(app) {{
-      return app?.state === "streaming" && !switchingScreen && !pendingSwitch
-        && !app._relaunching && !app._standbyView && !app._standbyLaunching;
+      return app?.state === "streaming" && !closingSent && !switchingScreen && !pendingSwitch
+        && !privacyChanging && !applyButton.disabled && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }}
 
     document.getElementById("hl-cap-screen").onclick = async () => {{
@@ -1181,6 +1558,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     splitButton.onclick = async () => {{
       const app = window.__HOMELOOK_APP__;
+      if (ctx.controllerMonitors < 2) return showToast("控制端仅有一台显示器，无法开启分屏");
       if (isSplitWindow || openingSplit || !canSwitch(app) || cachedDisplays.length < 2) return;
       if (privacyModeActive) return showToast("关闭隐私屏后即可分屏");
       openingSplit = true;
@@ -1202,7 +1580,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           splitOpen = true;
           splitDisplayId = display.id;
         }} else {{
-          showToast(result?.split_busy ? "请先关闭当前分屏窗口" : "无法打开分屏窗口");
+          if (result?.single_monitor) {{
+            void syncWindowState();
+            showToast("控制端仅有一台显示器，无法开启分屏");
+          }} else {{
+            showToast(result?.split_busy ? "请先关闭当前分屏窗口" : "无法打开分屏窗口");
+          }}
         }}
       }} catch (_) {{
         showToast("无法打开分屏窗口");
@@ -1221,28 +1604,37 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
       if (!canSwitch(app)) return;
       const updated = queryDisplayCards(app);
+      const enabled = !privacyModeActive;
+      const current = cachedDisplays[currentDisplayIdx];
       let cards = updated.length ? updated : cachedDisplays;
-      let target;
-      if (!privacyModeActive) {{
+      let target = null;
+      if (enabled) {{
         target = cards.find(card => card.virtual);
-        if (!target) return showToast("当前被控端未检测到虚拟显示器，无法开启隐私屏");
-        const current = cachedDisplays[currentDisplayIdx];
+        hasVirtualCard = Boolean(target);
         if (current && !current.virtual) lastPhysicalDisplayId = current.id;
-      }} else {{
+      }} else if (current?.virtual) {{
         // A powered-off physical display may be absent from the latest list.
         cards = [...cards, ...cachedDisplays.filter(card => !cards.some(next => next.id === card.id))];
         target = cards.find(card => card.id === lastPhysicalDisplayId && !card.virtual)
-          || cards.find(card => !card.virtual) || cards[0];
-        if (!target) return;
+          || cards.find(card => !card.virtual) || current;
       }}
-      cachedDisplays = cards;
-      privacyModeActive = !privacyModeActive;
-      setOthersOff(app, privacyModeActive);
-      fastSwitchDisplay(app, target, true);
+      if (!await setPrivacyCurtain(app, enabled) || closingSent) return;
+      if (target) {{
+        cachedDisplays = cards;
+        fastSwitchDisplay(app, target, true);
+      }} else {{
+        showToast(enabled ? "已开启隐私屏保护" : "已关闭隐私屏");
+      }}
     }};
 
     document.getElementById("hl-cap-lock").onclick = async () => {{
       const result = await postWindowAction("lock_remote");
+      if (result?.ok && !isSplitWindow && result.curtainActive === false && privacyModeActive) {{
+        curtainActive = false;
+        privacyModeActive = false;
+        syncOthersOff(window.__HOMELOOK_APP__);
+        refreshPrivacyButton();
+      }}
       showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
     }};
 
@@ -1287,27 +1679,65 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
     }};
 
-    document.getElementById("hl-cap-mini").onclick = async () => {{
-      const res = await postWindowAction("toggle_mini");
-      if (res) {{
-        document.getElementById("hl-cap-mini").classList.toggle("is-active", Boolean(res.mini));
-        document.getElementById("hl-cap-fs").classList.toggle("is-active", Boolean(res.fullscreen));
+    const fullscreenButton = document.getElementById("hl-cap-fs");
+    const miniButton = document.getElementById("hl-cap-mini");
+    let windowStateRequest = 0;
+    let resizeTimer;
+    let viewportTimers = [];
+    function refreshViewport() {{
+      const app = window.__HOMELOOK_APP__;
+      app?.streamView?._invalidateMediaRect?.();
+      app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
+    }}
+    function applyWindowState(state) {{
+      if (!state?.ok) return;
+      if (typeof state.controllerMonitors === "number") {{
+        ctx.controllerMonitors = state.controllerMonitors;
+        refreshScreenButton();
       }}
-    }};
-
-    document.getElementById("hl-cap-fs").onclick = async () => {{
-      const res = await postWindowAction("toggle_fullscreen");
-      if (res) {{
-        document.getElementById("hl-cap-fs").classList.toggle("is-active", Boolean(res.fullscreen));
-        document.getElementById("hl-cap-mini").classList.toggle("is-active", Boolean(res.mini));
+      if (typeof state.mini === "boolean") miniButton.classList.toggle("is-active", state.mini);
+      if (state.streamSettings) {{
+        draftStreamSettings = state.streamSettings;
+        applyDisplayScale(draftStreamSettings.scale_mode);
       }}
-    }};
+      if (state.curtainActive === false && !privacyChanging && !isSplitWindow && privacyModeActive) {{
+        curtainActive = false;
+        privacyModeActive = false;
+        syncOthersOff(window.__HOMELOOK_APP__);
+        refreshPrivacyButton();
+        showToast("宿主已关闭隐私屏保护");
+      }}
+      if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {{
+        globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
+        fullscreenButton.classList.toggle("is-active", state.fullscreen);
+        for (const timer of viewportTimers) clearTimeout(timer);
+        viewportTimers = [setTimeout(refreshViewport, 250), setTimeout(refreshViewport, 800)];
+      }}
+    }}
+    async function syncWindowState() {{
+      const request = ++windowStateRequest;
+      const res = await postWindowAction("window_state");
+      if (request === windowStateRequest) applyWindowState(res);
+    }}
+    window.addEventListener("resize", () => {{
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(syncWindowState, 100);
+    }});
+    async function toggleWindowMode(action) {{
+      const res = await postWindowAction(action);
+      if (res?.ok) {{
+        ++windowStateRequest;
+        applyWindowState(res);
+      }}
+    }}
+    miniButton.onclick = () => toggleWindowMode("toggle_mini");
+    fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
 
     document.getElementById("hl-cap-quit").onclick = async () => {{
       switchingScreen = false;
       everStreamed = true;
       closingSent = true;
-      clearInterval(loop);
+      stopWatchdog();
       showVeil("正在断开连接", "", false);
       const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
       try {{
@@ -1318,7 +1748,29 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       await postWindowAction("close");
     }};
 
-    const loop = setInterval(() => {{
+    let tickTimer;
+    let watchdogStopped = false;
+    let hasLiveFrame = false;
+    function stopWatchdog() {{
+      watchdogStopped = true;
+      clearTimeout(tickTimer);
+    }}
+    function scheduleTick() {{
+      clearTimeout(tickTimer);
+      if (watchdogStopped) return;
+      const app = window.__HOMELOOK_APP__;
+      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch
+        && !app?._relaunching && !app?._standbyView && !app?._standbyLaunching;
+      tickTimer = setTimeout(() => {{
+        try {{
+          tick();
+        }} catch (_) {{
+        }} finally {{
+          scheduleTick();
+        }}
+      }}, steady ? 1000 : 150);
+    }}
+    function tick() {{
       const now = Date.now();
       const app = window.__HOMELOOK_APP__;
       const isStreaming = app?.state === "streaming";
@@ -1326,6 +1778,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const view = app?.streamView;
       refreshPermissionBanner(app);
       if (app) installLaunchGuards(app);
+      if (privacyModeActive && !privacyChanging && !isSplitWindow && now >= nextPrivacyPoll) {{
+        nextPrivacyPoll = now + 4000;
+        void postWindowAction("window_state", {{ includeCurtain: true }}).then(applyWindowState);
+      }}
       if (splitOpen && !openingSplit && now >= nextSplitPoll) {{
         nextSplitPoll = now + 1000;
         void refreshSplitStatus();
@@ -1338,6 +1794,18 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           return apply(text);
         }};
       }}
+      if (view && !scaledViews.has(view) && typeof view._computeMediaRect === "function") {{
+        scaledViews.add(view);
+        const computeRect = view._computeMediaRect;
+        view._computeMediaRect = function(el, ...args) {{
+          if (displayScale === "fill") {{
+            const rect = (el || this.videoEl || this.canvas)?.getBoundingClientRect?.();
+            if (rect) return {{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }};
+          }}
+          return computeRect.call(this, el, ...args);
+        }};
+        view._invalidateMediaRect?.();
+      }}
       if (pendingSwitch && !app?._standbyLaunching && !app?._standbyView && !app?._relaunching) {{
         if (view === pendingSwitch.view) {{
           app._lastStreamApp = pendingSwitch.app;
@@ -1348,7 +1816,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         pendingSwitch = null;
       }}
       const video = view?.videoEl;
-      const hasLiveFrame = isStreaming && queuedDisplayId === null && view && view !== ignoredView
+      hasLiveFrame = isStreaming && queuedDisplayId === null && view && view !== ignoredView
         && (view._firstFrameRendered === true
           || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0));
       if (hasLiveFrame) {{
@@ -1416,7 +1884,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         if (everStreamed && !switchingScreen && !fallbackAttemptAt) {{
           if (!closingSent) {{
             closingSent = true;
-            clearInterval(loop);
+            stopWatchdog();
             showVeil("远控已结束", "", false);
             void postWindowAction("close");
           }}
@@ -1430,20 +1898,33 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         if (!displayListEnteredAt) displayListEnteredAt = now;
         const cards = queryDisplayCards(app);
         let display = isSplitWindow ? cards.find(card => String(card.id) === targetDisplayId) : cards[0];
-        if (display && privacyModeActive) {{
+        if (display && privacyModeActive && !curtainActive) {{
+          if (privacyBootstrapPending) return;
           const virtual = cards.find(card => card.virtual);
+          hasVirtualCard = Boolean(virtual);
           if (virtual) {{
             lastPhysicalDisplayId = cards.find(card => !card.virtual)?.id ?? null;
             display = virtual;
-          }} else {{
-            privacyModeActive = false;
-            setOthersOff(app, false);
           }}
+          syncOthersOff(app);
+          privacyBootstrapPending = true;
+          void setPrivacyCurtain(app, true, false).then(ok => {{
+            privacyBootstrapPending = false;
+            if (closingSent) return;
+            if (ok) {{
+              launchDisplay(cards, display, Date.now());
+            }} else {{
+              stopWatchdog();
+              document.getElementById("hl-btn-retry").hidden = true;
+              showVeil("无法开启隐私屏", "物理屏幕隐私保护未确认，已停止自动发起串流", true);
+            }}
+          }});
+          return;
         }}
         if (display) {{
           launchDisplay(cards, display, now);
         }} else if (now - displayListEnteredAt >= 15000) {{
-          clearInterval(loop);
+          stopWatchdog();
           showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
         }}
         return;
@@ -1453,17 +1934,21 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (app?.state === "launching" && attemptExpired) {{
         recoverDisplay(app, now);
       }} else if (!launchAttemptAt && now >= bootstrapDeadline && !input?.disabled) {{
-        clearInterval(loop);
+        stopWatchdog();
         showVeil("连接远程桌面超时", "请检查被控端的连接状态后重试", true);
       }}
-    }}, 180);
+    }}
 
     onSplitFailure = () => {{
-      clearInterval(loop);
+      stopWatchdog();
       document.getElementById("hl-btn-retry").hidden = true;
       showVeil("无法开启分屏", "被控端当前仅允许单路画面，无法开启分屏", true);
     }};
     if (splitFailed) onSplitFailure();
+    else {{
+      void syncWindowState();
+      scheduleTick();
+    }}
   }}
 
   if (document.readyState === "loading") {{
@@ -1711,7 +2196,8 @@ async fn handle_proxy_client(
 
         let is_rewritten_asset = matches!(
             path_only,
-            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js" | "/js/ui/StreamView.js"
+            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js"
+                | "/js/util/StreamResolution.js" | "/js/ui/StreamView.js"
         );
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
@@ -1899,6 +2385,11 @@ async fn handle_window_control_action(
     body: &Value,
 ) -> Value {
     let action = body["action"].as_str().unwrap_or_default();
+    let controller_monitors = if matches!(action, "window_state" | "toggle_fullscreen" | "open_split") {
+        controller_monitor_count(app).await
+    } else {
+        1
+    };
     let (win, is_split) = {
         let mut manager = meta.session_state.lock().await;
         let Some(SessionHandle {
@@ -1911,6 +2402,9 @@ async fn handle_window_control_action(
             match action {
                 "split_status" => return json!({ "ok": true, "open": !split_windows.is_empty() }),
                 "open_split" => {
+                    if controller_monitors < 2 {
+                        return json!({ "ok": false, "single_monitor": true });
+                    }
                     let Some(display_id) = body["display_id"].as_str()
                         .filter(|id| !id.is_empty() && id.len() <= 256) else {
                         return json!({ "ok": false });
@@ -1951,6 +2445,21 @@ async fn handle_window_control_action(
         }
     };
     match action {
+        "window_state" => {
+            let curtain_active = if !is_split && body["includeCurtain"].as_bool() == Some(true) {
+                send_host_action_json(meta.fwd_hs, &meta.passcode, "privacy_status", Duration::from_millis(800))
+                    .await
+                    .and_then(|v| v["curtain_active"].as_bool())
+            } else {
+                None
+            };
+            json!({
+                "ok": true,
+                "fullscreen": win.is_fullscreen().unwrap_or(false),
+                "controllerMonitors": controller_monitors,
+                "curtainActive": curtain_active,
+            })
+        }
         "close" => {
             let _ = win.close();
             serde_json::json!({ "ok": true })
@@ -1960,8 +2469,13 @@ async fn handle_window_control_action(
             if next_fs {
                 let _ = win.set_always_on_top(false);
             }
-            let _ = win.set_fullscreen(next_fs);
-            serde_json::json!({ "ok": true, "fullscreen": next_fs, "mini": false })
+            if win.set_fullscreen(next_fs).is_err() {
+                return json!({ "ok": false });
+            }
+            json!({
+                "ok": true, "fullscreen": next_fs, "mini": false,
+                "controllerMonitors": controller_monitors,
+            })
         }
         "toggle_mini" => {
             let next_mini = !win.is_always_on_top().unwrap_or(false);
@@ -1978,8 +2492,31 @@ async fn handle_window_control_action(
             serde_json::json!({ "ok": true, "mini": next_mini, "fullscreen": false })
         }
         "lock_remote" => {
-            let ok = send_host_action(meta.fwd_hs, &meta.passcode, "lock_screen", Duration::from_secs(3)).await;
-            json!({ "ok": ok })
+            let data = send_host_action_json(meta.fwd_hs, &meta.passcode, "lock_screen", Duration::from_secs(3)).await;
+            let ok = data.as_ref().and_then(|v| v["ok"].as_bool()) == Some(true);
+            let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
+            json!({ "ok": ok, "curtainActive": curtain_active })
+        }
+        "set_privacy_curtain" if !is_split => {
+            let enabled = body["enabled"].as_bool().unwrap_or(false);
+            let action = if enabled { "privacy_on" } else { "privacy_off" };
+            let data = send_host_action_json(meta.fwd_hs, &meta.passcode, action, Duration::from_secs(4)).await;
+            let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
+            let ok = data.is_some() && curtain_active == Some(enabled);
+            json!({ "ok": ok, "enabled": enabled, "curtainActive": curtain_active.unwrap_or(false) })
+        }
+        "save_stream_settings" => {
+            let Some(patch) = body["settings"].as_object() else {
+                return json!({ "ok": false, "error": "invalid stream settings object" });
+            };
+            match patch_stream_settings_with_emit(app, &meta.host_state, patch).await {
+                Ok(state) => json!({
+                    "ok": true,
+                    "moonlight": state.stream_settings.to_moonlight_json(),
+                    "streamSettings": state.stream_settings,
+                }),
+                Err(error) => json!({ "ok": false, "error": error }),
+            }
         }
         "write_clipboard" => {
             let Some(text) = body["text"].as_str().filter(|text| text.len() <= MAX_CLIPBOARD_BYTES) else {
@@ -2166,8 +2703,10 @@ html, body, #app, #main-content {
   background: #090d16 !important;
   margin: 0 !important;
   padding: 0 !important;
-  width: 100vw !important;
-  height: 100vh !important;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
   overflow: hidden !important;
 }
 .stream-overlay {
@@ -2175,8 +2714,47 @@ html, body, #app, #main-content {
   background: #090d16 !important;
 }
 .stream-canvas-area {
-  width: 100vw !important;
-  height: 100vh !important;
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+.hl-scale-fill .stream-canvas, .hl-scale-fill .stream-video {
+  object-fit: fill !important;
+}
+#hl-crt-fx {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483645;
+  pointer-events: none;
+  background: #000;
+  opacity: 0;
+  display: grid;
+  place-items: center;
+}
+#hl-crt-fx.is-playing {
+  animation: hl-crt-blackout 420ms ease both;
+}
+.hl-crt-beam {
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(ellipse, #f8fdff, #bbd7f4 60%, #64788e);
+  opacity: 0;
+}
+.is-playing .hl-crt-beam {
+  animation: hl-crt-collapse 420ms ease-in both;
+}
+@keyframes hl-crt-blackout {
+  0% { opacity: 0; }
+  14%, 82% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes hl-crt-collapse {
+  0% { opacity: 0; transform: scale(1); }
+  14% { opacity: .65; transform: scale(1, .68); }
+  48% { opacity: 1; transform: scale(1, .008); }
+  72% { opacity: 1; transform: scale(.008, .005); }
+  85%, 100% { opacity: 0; transform: scale(0); }
 }
 #homelook-veil {
   position: fixed;
@@ -2276,7 +2854,9 @@ html, body, #app, #main-content {
   pointer-events: none;
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
-#homelook-capsule-zone:hover #homelook-capsule {
+#homelook-capsule-zone:hover #homelook-capsule,
+#homelook-capsule-zone.is-pinned #homelook-capsule,
+#homelook-capsule-zone:focus-within #homelook-capsule {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
@@ -2286,6 +2866,79 @@ html, body, #app, #main-content {
 }
 #homelook-capsule-zone [hidden], #homelook-veil [hidden] {
   display: none !important;
+}
+#hl-stream-popover {
+  box-sizing: border-box;
+  width: min(340px, calc(100vw - 24px));
+  margin-top: 6px;
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, .18);
+  border-radius: 14px;
+  background: rgba(23, 30, 43, .92);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .4);
+  color: #f1f5f9;
+  color-scheme: dark;
+  font-size: 12px;
+}
+.hl-os-macos #hl-stream-popover {
+  border-radius: 18px;
+  background: rgba(37, 42, 54, .74);
+  -webkit-backdrop-filter: saturate(140%) blur(20px);
+  backdrop-filter: saturate(140%) blur(20px);
+  box-shadow: inset 0 1px rgba(255, 255, 255, .16), 0 12px 32px rgba(0, 0, 0, .35);
+}
+.hl-os-windows #hl-stream-popover {
+  border-radius: 8px;
+  background: rgba(32, 32, 32, .84);
+  backdrop-filter: blur(20px);
+}
+.hl-sp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.hl-sp-grid > label {
+  display: grid;
+  gap: 4px;
+}
+.hl-sp-grid select, #hl-sp-bitrate {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 6px;
+  background: #242c3b;
+  color: inherit;
+  padding: 4px 6px;
+  font: inherit;
+}
+.hl-sp-toggles, .hl-sp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.hl-sp-toggles {
+  grid-column: 1 / -1;
+}
+.hl-sp-toggles label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 999px;
+}
+.hl-sp-toggles label:has(:checked) {
+  background: rgba(14, 165, 233, .28);
+  color: #bae6fd;
+}
+.hl-sp-toggles input {
+  margin: 0;
+  accent-color: #38bdf8;
+}
+.hl-sp-actions {
+  justify-content: flex-end;
+  margin-top: 8px;
 }
 #hl-perm-banner, #hl-toast {
   margin-top: 6px;
@@ -2311,16 +2964,19 @@ html, body, #app, #main-content {
 #hl-toast {
   pointer-events: none;
 }
-.hl-cap-host {
+.hl-cap-btn.hl-cap-host {
+  display: block;
   font-size: 11px;
   font-weight: 600;
   color: #cbd5e1;
-  padding: 0 8px 0 6px;
-  border-right: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 4px 8px;
   max-width: 150px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.hl-cap-host[aria-expanded="true"] {
+  background: rgba(255, 255, 255, .13);
 }
 .hl-cap-btn {
   display: inline-flex;
@@ -2425,6 +3081,23 @@ fn rewrite_pairing_crypto(script: &str) -> String {
         )
 }
 
+fn rewrite_stream_resolution(text: &str) -> String {
+    text.replacen(
+        "export function devicePixelSize(win) {",
+        r#"export function devicePixelSize(win) {
+    if (globalThis.__HOMELOOK_PROXY__ && globalThis.__HOMELOOK_FULLSCREEN__) {
+        const w = win || globalThis.window;
+        const iw = w?.innerWidth, ih = w?.innerHeight;
+        if (iw > 0 && ih > 0) {
+            const dpr = w.devicePixelRatio > 0 ? w.devicePixelRatio : 1;
+            const a = Math.round(iw * dpr) & ~1, b = Math.round(ih * dpr) & ~1;
+            if (a > 0 && b > 0) return { width: Math.max(a, b), height: Math.min(a, b) };
+        }
+    }"#,
+        1,
+    )
+}
+
 fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
     match path_only {
@@ -2435,6 +3108,7 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             Some(text.replace("</head>", HOMELOOK_DIRECT_CSS).into_bytes())
         }
         "/js/util/pairingCrypto.js" => Some(rewrite_pairing_crypto(text).into_bytes()),
+        "/js/util/StreamResolution.js" => Some(rewrite_stream_resolution(text).into_bytes()),
         "/js/app.js" => Some(
             text.replace(
                 "if (window.location.protocol === 'http:' && !this._plainHttpTv) {",
@@ -2450,7 +3124,63 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             )
             .replace(
                 "MoonlightApp.init();",
-                "window.__HOMELOOK_APP__ = MoonlightApp; window.__HOMELOOK_CONFIGURE_BACKEND__?.(BackendClient); MoonlightApp.init();",
+                r#"window.__HOMELOOK_APP__ = typeof MoonlightApp !== 'undefined' ? MoonlightApp : undefined;
+window.__HOMELOOK_DEVICE_PIXEL_SIZE__ = typeof devicePixelSize !== 'undefined' ? devicePixelSize : undefined;
+window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = typeof resolveStreamSize !== 'undefined' ? resolveStreamSize : undefined;
+window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, host, appInstance) {
+  if (!streamingSettings || typeof streamingSettings !== 'object') return streamingSettings;
+  const targetApp = appInstance || window.__HOMELOOK_APP__;
+  const nativeHost = !(host && host.backendType && host.backendType !== 'native');
+  let codecAuto = typeof CODEC_AUTO !== 'undefined' && streamingSettings.video_codec === CODEC_AUTO;
+  if (targetApp?._plainHttpTv && typeof plainHttpLaunchCodec === 'function') {
+    const tvCodec = plainHttpLaunchCodec(streamingSettings.video_codec);
+    if (tvCodec !== streamingSettings.video_codec) {
+      codecAuto = true;
+      streamingSettings.video_codec = tvCodec;
+    }
+  } else if (codecAuto && typeof autoLaunchCodec === 'function') {
+    const failed = typeof hevcFailedHere === 'function' && hevcFailedHere();
+    const av1 = failed && typeof av1HardwareHere === 'function'
+      ? { hardware: await av1HardwareHere({ gecko: typeof IS_GECKO !== 'undefined' && IS_GECKO }), gecko: typeof IS_GECKO !== 'undefined' && IS_GECKO }
+      : {};
+    streamingSettings.video_codec = autoLaunchCodec(host?.serverCodecModeSupport || 0, undefined, undefined, undefined, av1);
+  }
+  if (targetApp) targetApp._codecAuto = codecAuto;
+  streamingSettings.codec_auto = codecAuto === true;
+  if (typeof applyPyrowaveChoice === 'function' && host) {
+    applyPyrowaveChoice(streamingSettings, host, {});
+  }
+  if (streamingSettings.hdr_enabled && !nativeHost && typeof hdrClientCapability === 'function') {
+    const cap = await hdrClientCapability();
+    if (!cap?.ok) streamingSettings.hdr_enabled = false;
+  }
+  if (codecAuto && (streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1')) {
+    if (streamingSettings.video_codec === 'av1' && streamingSettings.chroma_444_enabled) {
+      streamingSettings.video_codec = 'h264';
+    }
+    streamingSettings.hdr_enabled = false;
+  }
+  if (typeof hdrLaunchCodec === 'function') {
+    const hdrOn = streamingSettings.hdr_enabled === true;
+    const enhanced = streamingSettings.video_enhancement === 'on';
+    const autoAv1 = codecAuto && hdrOn && enhanced;
+    streamingSettings.video_codec = hdrLaunchCodec(streamingSettings.video_codec, hdrOn, {
+      auto: autoAv1,
+      enhanced,
+      hostAv1Hdr: typeof SCM_AV1_MAIN10 !== 'undefined' ? (((host?.serverCodecModeSupport || 0) & SCM_AV1_MAIN10) !== 0) : false,
+      av1Software: autoAv1 && typeof av1HdrSoftwareDecode === 'function' ? await av1HdrSoftwareDecode() : false,
+    });
+  }
+  if (streamingSettings.chroma_444_enabled && typeof chroma444ClientCapability === 'function' && typeof chroma444Codec === 'function') {
+    const cap = await chroma444ClientCapability();
+    const compat = chroma444Codec(streamingSettings.video_codec, cap);
+    if (!compat) streamingSettings.chroma_444_enabled = false;
+    else streamingSettings.video_codec = compat;
+  }
+  return streamingSettings;
+};
+window.__HOMELOOK_CONFIGURE_BACKEND__?.(typeof BackendClient !== 'undefined' ? BackendClient : undefined);
+window.__HOMELOOK_APP__?.init();"#,
             )
             .into_bytes(),
         ),
@@ -2485,12 +3215,14 @@ const ordinaryApps = [
   { id: "13", name: "Virtual Desktop Utility", art: "host" }
 ];
 const physical = { id: "1", name: "Primary Monitor", art: "host" };
+const secondPhysical = { id: "3", name: "Secondary Monitor", art: "host" };
 const virtual = { id: "2", name: "VirtualDisplay", art: "host" };
 const cards = [...ordinaryApps, virtual, physical];
 const models = [
   { id: 13, device: true, isHostApp: true },
   { id: 1, device: true },
-  { id: 2, device: true }
+  { id: 2, device: true },
+  { id: 3, device: true }
 ];
 
 function deferred() {
@@ -2506,14 +3238,19 @@ function setup({
   const nativeHost = "moonlightweb-native-host";
   const launches = [], actions = [], stopped = [];
   let now = 1;
-  let nextTick = now + 180;
-  let interval;
+  let nextTimer = 0;
+  const timers = new Map();
+  const listeners = new Map();
+  const requests = [];
+  const delays = [];
   const elements = new Map();
   function element() {
     return {
-      style: {}, disabled: false, value: "",
+      style: {}, disabled: false, value: "", innerHTML: "",
       dispatchEvent() {},
       setAttribute() {},
+      focus() {},
+      reportValidity() { return true; },
       classList: {
         names: new Set(),
         add(name) { this.names.add(name); },
@@ -2572,11 +3309,22 @@ function setup({
       this.state = "app_list";
     }
   };
-  const window = { __HOMELOOK_APP__: app };
+  const window = {
+    __HOMELOOK_APP__: app,
+    __HOMELOOK_DEVICE_PIXEL_SIZE__: () => ({ width: 1920, height: 1200 }),
+    addEventListener: (name, fn) => listeners.set(name, fn)
+  };
   window.top = window;
   const initScript = initTemplate.replace(defaultContext, () =>
     JSON.stringify({ ...JSON.parse(defaultContext), ...context }));
-  vm.runInNewContext(initScript, {
+  const body = element();
+  body.appendChild = node => {
+    elements.set(node.id, node);
+    for (const match of node.innerHTML.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
+      elements.set(match[1], { ...element(), hidden: /\shidden[\s>]/.test(match[0]) });
+    }
+  };
+  const sandbox = vm.createContext({
     window, URLSearchParams,
     location: { origin: "http://localhost:49200", search },
     localStorage: {
@@ -2588,14 +3336,7 @@ function setup({
       getElementById: id => elements.get(id) || null,
       readyState: "complete",
       createElement: element,
-      body: {
-        appendChild(node) {
-          elements.set(node.id, node);
-          for (const match of node.innerHTML.matchAll(/id="([^"]+)"/g)) {
-            elements.set(match[1], element());
-          }
-        }
-      },
+      body,
       querySelectorAll(selector) {
         assert.ok(selector.endsWith(" .app-card:not(.app-card--off)"));
         if (selector.startsWith("#view-apps ")) return select(appCards);
@@ -2608,32 +3349,40 @@ function setup({
     },
     Date: { now: () => now },
     Event: class {},
-    setInterval(fn, ms) { assert.equal(ms, 180); interval = fn; return 1; },
-    clearInterval() { interval = undefined; },
-    setTimeout() {},
-    clearTimeout() {},
+    setTimeout(fn, ms) {
+      delays.push(ms);
+      timers.set(++nextTimer, { at: now + ms, fn });
+      return nextTimer;
+    },
+    clearTimeout(id) { timers.delete(id); },
     fetch(url, { body }) {
       assert.equal(url, "/__homelook__/window");
       const data = JSON.parse(body);
       actions.push(data.action);
+      requests.push(data);
       return Promise.resolve({ json: async () => onAction ? onAction(data) : { ok: true } });
     }
   });
+  vm.runInContext(initScript, sandbox);
 
   return {
-    app, launches, actions, elements, element, stopped, storage,
+    app, body, launches, actions, requests, delays, elements, element, stopped, storage,
+    fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
+    resize: () => listeners.get("resize")(),
     configure: backend => window.__HOMELOOK_CONFIGURE_BACKEND__(backend),
     view(transport, connected = false) {
       return { transport, connected, async quit() { stopped.push("quit"); } };
     },
     hidden() { return elements.get("homelook-veil").classList.names.has("is-hidden"); },
     runTo: async time => {
-      while (nextTick <= time) {
-        now = nextTick;
-        nextTick += 180;
-        interval?.();
+      for (;;) {
+        const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0] ?? [];
+        if (!timer || timer.at > time) break;
+        timers.delete(id);
+        now = timer.at;
+        timer.fn();
         // Flush asynchronous quit/abort and relaunch callbacks between polls.
-        for (let flush = 0; flush < 6; flush++) await Promise.resolve();
+        for (let flush = 0; flush < 12; flush++) await Promise.resolve();
       }
       now = time;
     }
@@ -2683,8 +3432,8 @@ async function run() {
   assert.deepEqual(sim.stopped, []);
   assert.deepEqual(sim.launches, ["1"]);
   sim.app.state = "app_list";
-  await sim.runTo(76600);
-  assert.deepEqual(sim.actions, ["close"]);
+  await sim.runTo(77400);
+  assert.deepEqual(sim.actions, ["window_state", "close"]);
 
   const noModels = setup({ state: "host_list", apps: [], hostCards: [...ordinaryApps.slice(0, 3), virtual, physical] });
   await noModels.runTo(300);
@@ -2695,14 +3444,15 @@ async function run() {
 
   // A stale catch cannot clear the new view after a timed-out /start.
   const late = deferred();
-  const fallback = setup({ launch: (app, id) => id === "1"
-    ? late.promise
-    : app._startStreamView({ connected: true }) });
+  const fallback = setup({
+    appCards: [...cards, secondPhysical],
+    launch: (app, id) => id === "1" ? late.promise : app._startStreamView({ connected: true })
+  });
   await fallback.runTo(25000);
   assert.deepEqual(fallback.launches, ["1"]);
   assert.equal(fallback.app.pendingDisplayId, undefined);
   await fallback.runTo(31000);
-  assert.deepEqual(fallback.launches, ["1", "2"]);
+  assert.deepEqual(fallback.launches, ["1", "3"]);
   late.reject(new Error("late /start rejection"));
   await fallback.runTo(33000);
   assert.equal(fallback.app.state, "streaming");
@@ -2712,7 +3462,7 @@ async function run() {
   assert.equal(fallback.hidden(), true);
 
   // An active transport gap may stall after a frame was already rendered.
-  const afterLive = setup();
+  const afterLive = setup({ appCards: [...cards, secondPhysical] });
   await afterLive.runTo(300);
   afterLive.app._startStreamView({ _firstFrameRendered: true });
   await afterLive.runTo(700);
@@ -2720,12 +3470,17 @@ async function run() {
   const stalled = afterLive.app._doRelaunchTransport(lateTransport.promise);
   await afterLive.runTo(25000);
   assert.deepEqual(afterLive.launches, ["1"]);
-  await afterLive.runTo(26300);
-  assert.deepEqual(afterLive.launches, ["1", "2"]);
+  await afterLive.runTo(27000);
+  assert.deepEqual(afterLive.launches, ["1", "3"]);
   assert.deepEqual(afterLive.stopped, ["abort"]);
   lateTransport.resolve(afterLive.view("wss", true));
   await stalled;
   assert.equal(afterLive.app.streamView, null);
+
+  const physicalOnlyRecovery = setup();
+  await physicalOnlyRecovery.runTo(31000);
+  assert.deepEqual(physicalOnlyRecovery.launches, ["1"]);
+  assert.equal(physicalOnlyRecovery.elements.get("hl-veil-actions").style.display, "flex");
 
   const switchScreen = setup();
   await switchScreen.runTo(300);
@@ -2740,6 +3495,8 @@ async function run() {
   await switchScreen.runTo(25100);
   assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "none");
   await switchScreen.runTo(31500);
+  assert.deepEqual(switchScreen.launches, ["1", "2", "1"]);
+  await switchScreen.runTo(62000);
   assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "flex");
 
   const pin = setup({ state: "login" });
@@ -2811,6 +3568,10 @@ async function run() {
   await defaultPrivacy.runTo(300);
   assert.deepEqual(defaultPrivacy.launches, ["2"]);
   assert.equal(JSON.parse(defaultPrivacy.storage.get("mw-streaming-settings")).others_off, true);
+  const privacyReq = defaultPrivacy.requests.find(r => r.action === "set_privacy_curtain");
+  assert.ok(privacyReq);
+  assert.equal(privacyReq.enabled, true);
+  assert.equal(defaultPrivacy.elements.get("hl-crt-fx").classList.names.has("is-playing"), true);
 
   const splitStorage = new Map([["mw-streaming-settings", '{"others_off":true}']]);
   const split = setup({ search: "?hl_display=2&hl_slot=1", storage: splitStorage });
@@ -2841,7 +3602,7 @@ async function run() {
   assert.equal(splitLaunch[0][1].standby, true);
   assert.equal(splitLaunch[0][1].others_off, false);
   await backend.launchApp("native", "1");
-  assert.deepEqual(split.actions, ["split_failed"]);
+  assert.deepEqual(split.actions, ["window_state", "split_failed"]);
   assert.equal(split.elements.get("hl-veil-sub").textContent, "被控端当前仅允许单路画面，无法开启分屏");
   assert.deepEqual(Array.from(backend.quitBeaconBodies("native")), []);
 
@@ -2888,7 +3649,245 @@ async function run() {
   assert.equal(mac.elements.get("hl-perm-banner").hidden, true);
 }
 
-run().catch(error => { console.error(error); process.exitCode = 1; });
+async function checkWindowState() {
+  let fullscreen = false;
+  let monitors = 1;
+  const sim = setup({
+    context: { controllerMonitors: monitors },
+    onAction({ action }) {
+      if (action === "toggle_fullscreen") {
+        fullscreen = !fullscreen;
+        monitors = 1;
+      }
+      return { ok: true, fullscreen, controllerMonitors: monitors };
+    }
+  });
+  const updated = [];
+  let invalidated = 0;
+  sim.app._onClientScreenChanged = device => updated.push(device);
+  await sim.runTo(300);
+  sim.app._startStreamView({ _firstFrameRendered: true, _invalidateMediaRect: () => invalidated++ });
+  await sim.runTo(600);
+  assert.equal(sim.delays[0], 150);
+  assert.equal(sim.delays.at(-1), 1000);
+  const split = sim.elements.get("hl-cap-split");
+  assert.equal(split.style.display, "none");
+  await split.onclick();
+  assert.deepEqual(sim.actions, ["window_state"]);
+  assert.match(sim.elements.get("hl-toast").textContent, /无法开启分屏/);
+
+  monitors = 2;
+  sim.resize();
+  await sim.runTo(650);
+  sim.resize();
+  await sim.runTo(749);
+  assert.deepEqual(sim.actions, ["window_state"]);
+  await sim.runTo(750);
+  assert.deepEqual(sim.actions, ["window_state", "window_state"]);
+  assert.equal(split.style.display, "inline-flex");
+
+  await sim.elements.get("hl-cap-fs").onclick();
+  assert.equal(sim.fullscreen(), true);
+  assert.equal(split.style.display, "none");
+  await sim.runTo(999);
+  assert.equal(invalidated, 0);
+  await sim.runTo(1000);
+  assert.deepEqual(updated, [{ width: 1920, height: 1200 }]);
+  await sim.runTo(1550);
+  assert.equal(invalidated, 2);
+  assert.equal(updated.length, 2);
+
+  fullscreen = false;
+  sim.resize();
+  await sim.runTo(1650);
+  assert.equal(sim.fullscreen(), false);
+  await sim.runTo(2450);
+  assert.equal(invalidated, 4);
+  assert.equal(updated.length, 4);
+
+  // A transient throw inside one tick must not kill future watchdog ticks.
+  const tickCountBefore = sim.delays.length;
+  sim.app._onClientScreenChanged = () => {};
+  const brokenHost = sim.app.hostListView;
+  Object.defineProperty(sim.app, "hostListView", {
+    configurable: true,
+    get() {
+      Object.defineProperty(sim.app, "hostListView", { value: brokenHost, configurable: true, writable: true });
+      throw new Error("transient hostListView read error");
+    }
+  });
+  await sim.runTo(4500);
+  assert.ok(sim.delays.length > tickCountBefore + 1);
+}
+
+async function checkPrivacyAcknowledgement() {
+  let allow = false;
+  const pendingOff = deferred();
+  const sim = setup({
+    appCards: [physical], hostCards: [physical],
+    onAction({ action, enabled }) {
+      if (action === "window_state") return { ok: true, fullscreen: true };
+      if (action === "lock_screen" || action === "lock_remote") return { ok: true, curtainActive: false };
+      assert.equal(action, "set_privacy_curtain");
+      return enabled ? { ok: allow, curtainActive: allow } : pendingOff.promise;
+    }
+  });
+  await sim.runTo(300);
+  assert.equal(sim.fullscreen(), true);
+  sim.app._startStreamView({ _firstFrameRendered: true });
+  await sim.runTo(600);
+  const button = sim.elements.get("hl-cap-privacy");
+  await button.onclick();
+  assert.equal(button.classList.names.has("is-active"), false);
+  assert.equal(sim.elements.get("hl-toast").textContent, "无法开启隐私屏");
+  allow = true;
+  await button.onclick();
+  assert.equal(button.classList.names.has("is-active"), true);
+  await sim.elements.get("hl-cap-lock").onclick();
+  assert.equal(button.classList.names.has("is-active"), false);
+  await button.onclick();
+  assert.equal(button.classList.names.has("is-active"), true);
+  assert.deepEqual(sim.launches, ["1"]);
+  const disabling = button.onclick();
+  assert.equal(button.classList.names.has("is-active"), true);
+  pendingOff.resolve({ ok: false });
+  await disabling;
+  assert.equal(button.classList.names.has("is-active"), true);
+  assert.equal(sim.elements.get("hl-toast").textContent, "无法关闭隐私屏");
+
+  const failedPhysical = setup({
+    context: { defaultPrivacyMode: true },
+    appCards: [physical],
+    onAction: ({ action }) => action === "set_privacy_curtain" ? { ok: true, curtainActive: false } : { ok: true }
+  });
+  await failedPhysical.runTo(300);
+  assert.deepEqual(failedPhysical.launches, []);
+  assert.equal(failedPhysical.elements.get("hl-veil-title").textContent, "无法开启隐私屏");
+
+  // H2/H4: Host-side curtain teardown syncs via window_state; unplugged physical fallback uses virtual display.
+  let virtualHostOnly = false;
+  const hostClearSim = setup({
+    context: { defaultPrivacyMode: true, remoteOs: "macos" },
+    appCards: [physical, secondPhysical],
+    hostCards: [physical, secondPhysical],
+    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : { ok: true, curtainActive: true }
+  });
+  await hostClearSim.runTo(300);
+  hostClearSim.app._startStreamView({ _firstFrameRendered: true });
+  await hostClearSim.runTo(500);
+  assert.equal(hostClearSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
+  await hostClearSim.runTo(5500);
+  assert.equal(hostClearSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), false);
+
+  const recoveryCards = [physical, secondPhysical, virtual];
+  const virtualOnlyRecovery = setup({
+    appCards: recoveryCards,
+    hostCards: recoveryCards,
+    launch: (app, id) => {
+      if (id === "1") virtualHostOnly = true;
+      else app._startStreamView({ connected: true, _firstFrameRendered: true });
+    }
+  });
+  virtualOnlyRecovery.app.hostListView.hosts = [{ uuid: "moonlightweb-native-host", nativeDisplay: { input_permission: true } }];
+  virtualOnlyRecovery.elements.get("view-apps");
+  await virtualOnlyRecovery.runTo(300);
+  recoveryCards.splice(0, 2);
+  await virtualOnlyRecovery.runTo(32000);
+  if (virtualHostOnly) assert.ok(virtualOnlyRecovery.launches.includes("2"));
+
+  const defaultMac = setup({
+    context: { defaultPrivacyMode: true, remoteOs: "macos" },
+    appCards: [physical],
+    onAction: () => ({ ok: true })
+  });
+  await defaultMac.runTo(300);
+  assert.deepEqual(defaultMac.launches, ["1"]);
+  assert.deepEqual(defaultMac.actions.filter(a => a !== "window_state"), ["set_privacy_curtain"]);
+  assert.equal(defaultMac.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
+  assert.equal(JSON.parse(defaultMac.storage.get("mw-streaming-settings")).others_off, false);
+
+  const virtualPrivacy = setup({ context: { defaultPrivacyMode: true } });
+  const launchSettings = [];
+  const backend = { launchApp: (_, __, settings) => launchSettings.push(settings) };
+  virtualPrivacy.configure(undefined);
+  virtualPrivacy.configure(backend);
+  virtualPrivacy.app._lastStreamingSettings = { others_off: false };
+  virtualPrivacy.app._restoreLiveQuality = function() { this._lastStreamingSettings.others_off = false; };
+  virtualPrivacy.app._seamlessRelaunch = () => assert.fail("privacy must use an in-place relaunch");
+  virtualPrivacy.app._relaunchTransport = index => backend.launchApp("native", "2", { index, others_off: false });
+  await virtualPrivacy.runTo(300);
+  virtualPrivacy.app._restoreLiveQuality();
+  await virtualPrivacy.app._seamlessRelaunch(2);
+  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, true);
+  assert.equal(launchSettings[0].others_off, true);
+  assert.equal(launchSettings[0].index, 2);
+}
+
+async function checkStreamSettings() {
+  const requested = [];
+  const sim = setup({
+    onAction({ action, settings, scaleMode }) {
+      if (action === "window_state") return { ok: true };
+      if (action === "save_scale_mode") {
+        requested.push({ action, scaleMode });
+        return { ok: true, scaleMode };
+      }
+      assert.equal(action, "save_stream_settings");
+      requested.push(settings);
+      return { ok: true, streamSettings: settings, moonlight: { stream_fps: settings.fps } };
+    }
+  });
+  const media = { getBoundingClientRect: () => ({ left: 5, top: 6, width: 1400, height: 900 }) };
+  const containRect = { left: 5, top: 56, width: 1400, height: 800 };
+  let invalidated = 0, refocused = 0, relaunches = 0;
+  sim.app._seamlessRelaunch = () => { relaunches++; };
+  sim.app._lastStreamingSettings = { stream_fps: 60 };
+  sim.app._degradeOverrides = { stream_height: 720 };
+  await sim.runTo(300);
+  const view = {
+    _firstFrameRendered: true, videoEl: media,
+    _computeMediaRect: () => containRect,
+    _invalidateMediaRect: () => invalidated++,
+    _refocusCapture: () => refocused++
+  };
+  sim.app._startStreamView(view);
+  await sim.runTo(600);
+  assert.equal(view._computeMediaRect(media), containRect);
+  const host = sim.elements.get("hl-cap-host");
+  const popover = sim.elements.get("hl-stream-popover");
+  const scale = sim.elements.get("hl-sp-scale");
+  const fps = sim.elements.get("hl-sp-fps");
+  const apply = sim.elements.get("hl-sp-apply");
+  host.onclick();
+  assert.equal(popover.hidden, false);
+  fps.value = "30";
+  sim.elements.get("hl-sp-cancel").onclick();
+  assert.equal(popover.hidden, true);
+  assert.equal(refocused, 1);
+  host.onclick();
+  assert.equal(fps.value, "60");
+  scale.value = "fill";
+  await apply.onclick();
+  assert.deepEqual(requested[0], { scale_mode: "fill" });
+  assert.equal(relaunches, 0);
+  assert.equal(sim.storage.get("mw-hl-display-scale"), "fill");
+  assert.equal(sim.body.classList.names.has("hl-scale-fill"), true);
+  assert.ok(invalidated > 1);
+  assert.deepEqual({ ...view._computeMediaRect() }, media.getBoundingClientRect());
+  assert.deepEqual(sim.app._degradeOverrides, { stream_height: 720 });
+  host.onclick();
+  fps.value = "0";
+  await apply.onclick();
+  assert.equal(requested[1].fps, 0);
+  assert.equal(sim.app._lastStreamingSettings.stream_fps, 0);
+  assert.equal(sim.app._degradeOverrides, null);
+  assert.equal(relaunches, 1);
+  host.onclick();
+  assert.equal(fps.value, "0");
+}
+
+run().then(checkWindowState).then(checkPrivacyAcknowledgement).then(checkStreamSettings)
+  .catch(error => { console.error(error); process.exitCode = 1; });
 "###;
 
     fn run_node(script: &str) {
@@ -2917,6 +3916,7 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
     fn display_launch_and_transport_recovery() {
         let context = json!({
             "origin": "http://localhost:49200", "hostName": "Test host", "safePin": "123456",
+            "controllerMonitors": 2, "rawStreamSettings": StreamSettings::default(),
         });
         let init = serde_json::to_string(&build_direct_stream_init_js("{}", &context.to_string())).unwrap();
         // Inject context overrides into separate copies of the initialization script.
@@ -3044,10 +4044,53 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
             String::from_utf8(rewrite_moonlight_asset("/js/app.js", app_js).unwrap()).unwrap();
         assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
         assert!(out_app.contains("!this._plainHttpTv && !window.__HOMELOOK_PROXY__"));
-        assert!(out_app.contains("window.__HOMELOOK_APP__ = MoonlightApp;"));
-        assert!(out_app.contains("window.__HOMELOOK_CONFIGURE_BACKEND__?.(BackendClient); MoonlightApp.init();"));
+        assert!(out_app.contains("typeof MoonlightApp !== 'undefined' ? MoonlightApp : undefined"));
+        assert!(out_app.contains("typeof BackendClient !== 'undefined' ? BackendClient : undefined"));
+        assert!(out_app.contains("typeof devicePixelSize !== 'undefined' ? devicePixelSize : undefined"));
+        assert!(out_app.contains("typeof resolveStreamSize !== 'undefined' ? resolveStreamSize : undefined"));
         assert!(out_app.contains("if (this?._homeLookMayQuitAbortedLaunch !== false)"));
         assert!(out_app.contains("typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0"));
+    }
+
+    #[test]
+    fn mismatched_moonlight_app_can_start_without_optional_bindings() {
+        let script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
+        let script = serde_json::to_string(std::str::from_utf8(&script).unwrap()).unwrap();
+        let test = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+let initialized = false;
+const window = { __HOMELOOK_CONFIGURE_BACKEND__(backend) { assert.equal(backend, undefined); } };
+vm.runInNewContext(script, { window });
+vm.runInNewContext(script, { window, MoonlightApp: { init() { initialized = true; } } });
+assert.equal(initialized, true);
+assert.equal(window.__HOMELOOK_DEVICE_PIXEL_SIZE__, undefined);
+assert.equal(window.__HOMELOOK_RESOLVE_STREAM_SIZE__, undefined);
+"#;
+        run_node(&format!("const script = {script};\n{test}"));
+    }
+
+    #[test]
+    fn fullscreen_resolution_uses_even_viewport_pixels() {
+        let source = b"export function devicePixelSize(win) { return (win || globalThis.window).screen; }";
+        let script = rewrite_moonlight_asset("/js/util/StreamResolution.js", source).unwrap();
+        let script = std::str::from_utf8(&script).unwrap().replace("export function", "function");
+        let test = r#"
+const assert = require('node:assert/strict');
+globalThis.window = {
+    screen: { width: 1512, height: 982 },
+    innerWidth: 1441, innerHeight: 901, devicePixelRatio: 1.5,
+};
+globalThis.__HOMELOOK_FULLSCREEN__ = true;
+assert.deepEqual(devicePixelSize(), window.screen);
+globalThis.__HOMELOOK_PROXY__ = true;
+assert.deepEqual(devicePixelSize(), { width: 2162, height: 1352 });
+assert.deepEqual(devicePixelSize({ innerWidth: 701, innerHeight: 901 }), { width: 900, height: 700 });
+assert.deepEqual(devicePixelSize({ innerWidth: 0, screen: window.screen }), window.screen);
+globalThis.__HOMELOOK_FULLSCREEN__ = false;
+assert.deepEqual(devicePixelSize(), window.screen);
+"#;
+        run_node(&format!("{script}\n{test}"));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 mod host;
+mod native_ui;
 mod protocol;
 mod proxy;
 mod tray;
 
 use crate::host::{
-    apply_security_settings, apply_stream_settings, open_host_permission, prepare_focus_server,
-    spawn_monitor_loop, start_focus_server, start_handshake_server, start_or_restart_host,
-    try_acquire_primary_or_focus_existing, update_host, HostManager, SingleInstanceResult,
-    StreamSettings, UiState,
+    apply_security_settings, apply_stream_settings_with_emit, open_host_permission,
+    prepare_focus_server, spawn_monitor_loop, start_focus_server, start_handshake_server,
+    start_or_restart_host, try_acquire_primary_or_focus_existing, update_host, HostManager,
+    SingleInstanceResult, StreamSettings, UiState,
 };
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -105,10 +106,16 @@ async fn set_custom_passcode(
 
 #[tauri::command]
 async fn save_stream_settings(
+    app: AppHandle,
     shared: State<'_, AppShared>,
     settings: StreamSettings,
 ) -> Result<UiState, String> {
-    apply_stream_settings(&shared.host, settings).await
+    apply_stream_settings_with_emit(&app, &shared.host, settings).await
+}
+
+#[tauri::command]
+async fn set_window_theme(app: AppHandle, dark: bool) -> Result<(), String> {
+    native_ui::apply_main_window_effects(&app, dark).await
 }
 
 #[tauri::command]
@@ -191,6 +198,7 @@ pub fn run() {
             app.manage(shared);
 
             tray::setup_tray(&handle)?;
+            native_ui::init_main_window_effects(&handle, true);
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
@@ -217,6 +225,7 @@ pub fn run() {
             rotate_passcode,
             set_custom_passcode,
             save_stream_settings,
+            set_window_theme,
             save_security_settings,
             open_permission_settings,
             save_bootstrap_peers,
@@ -229,8 +238,12 @@ pub fn run() {
     let handle = app.handle().clone();
     let mut exit_code = app.run_return(|handle, event| match event {
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => tray::reveal_main_window(handle),
+        RunEvent::Reopen { .. } => {
+            native_ui::clear_privacy_curtain_sync();
+            tray::reveal_main_window(handle);
+        }
         RunEvent::ExitRequested { api, .. } => {
+            native_ui::clear_privacy_curtain_sync();
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
                     api.prevent_exit();
@@ -239,6 +252,7 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
+            native_ui::clear_privacy_curtain_sync();
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
                     shared.exit.phase.store(CLEANING_UP, Ordering::SeqCst);

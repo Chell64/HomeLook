@@ -63,8 +63,9 @@ const DEFAULT_STREAM_SETTINGS: StreamSettings = {
   bitrate_mbps: 25,
   fps: 60,
   resolution: "device",
+  scale_mode: "contain",
   video_codec: "auto",
-  chroma_444: true,
+  chroma_444: false,
   hdr: false,
   gaming_mode: false,
   mute_host_audio: true,
@@ -199,6 +200,7 @@ export default function App() {
       const dark =
         themeMode === "dark" || (themeMode === "system" && mq.matches);
       document.documentElement.classList.toggle("dark", dark);
+      void invoke("set_window_theme", { dark }).catch(() => {});
     };
     apply();
     mq.addEventListener("change", apply);
@@ -227,7 +229,7 @@ export default function App() {
     });
     const timer = setInterval(() => {
       void refreshState();
-    }, 5000);
+    }, 10000);
     return () => {
       if (unlisten) unlisten();
       clearInterval(timer);
@@ -428,6 +430,10 @@ export default function App() {
     };
   }, [pendingHostAction, state]);
 
+  const isMac = state
+    ? state.os === "macos"
+    : typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
+
   const missingPermissions =
     state?.os === "macos" &&
     state.host_enabled &&
@@ -446,17 +452,30 @@ export default function App() {
   ];
 
   return (
-    <div className="desktop-shell h-screen w-screen flex text-slate-900 dark:text-slate-100">
+    <div
+      className={`desktop-shell h-screen w-screen text-slate-900 dark:text-slate-100 ${
+        isMac
+          ? "platform-macos grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]"
+          : "platform-windows flex"
+      }`}
+    >
       {/* Left Sidebar */}
-      <aside className="sidebar-surface w-44 shrink-0 border-r border-black/[0.06] dark:border-white/[0.08] flex flex-col justify-between p-3">
+      <aside
+        className={`sidebar-surface w-44 shrink-0 border-r border-black/[0.06] dark:border-white/[0.08] flex flex-col justify-between p-3 ${
+          isMac ? "row-span-2 pt-0" : ""
+        }`}
+      >
         <div className="flex flex-col gap-5">
-          <div className="flex items-center gap-2.5 px-2 pt-1">
+          <div
+            className={`flex items-center gap-2.5 px-2 ${isMac ? "pt-8" : "pt-1"}`}
+            data-tauri-drag-region={isMac ? true : undefined}
+          >
             <span className={`w-2.5 h-2.5 rounded-full ${hostStatus.dot}`} />
             <span className="text-[15px] font-bold tracking-tight">
               HomeLook
             </span>
             <span className="mono ml-auto text-[10px] text-slate-500 dark:text-slate-400">
-              v0.2.2
+              v0.2.3
             </span>
           </div>
 
@@ -497,7 +516,8 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6">
+      {isMac && <div className="h-5" data-tauri-drag-region />}
+      <main className={`flex-1 overflow-y-auto p-6 ${isMac ? "pt-1" : ""}`}>
         {tab === "remote" && (
           <div className="h-full flex flex-col justify-between gap-4">
             <div className="grid grid-cols-2 gap-5 flex-1">
@@ -947,6 +967,7 @@ export default function App() {
                 <SegmentedGroup
                   value={streamSettings.fps}
                   options={[
+                    { value: 0, label: "自动" },
                     { value: 30, label: "30" },
                     { value: 60, label: "60" },
                     { value: 120, label: "120" },

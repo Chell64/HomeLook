@@ -4,6 +4,7 @@
   "description": "Default capability for HomeLook main and remote session windows",
   "windows": ["main", "session-*"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }

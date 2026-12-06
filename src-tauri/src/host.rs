@@ -51,6 +51,7 @@ pub struct StreamSettings {
     pub bitrate_mbps: u32,
     pub fps: u32,
     pub resolution: String,
+    pub scale_mode: String,
     pub video_codec: String,
     pub chroma_444: bool,
     pub hdr: bool,
@@ -67,8 +68,9 @@ impl Default for StreamSettings {
             bitrate_mbps: 25,
             fps: 60,
             resolution: "device".to_string(),
+            scale_mode: "contain".to_string(),
             video_codec: "auto".to_string(),
-            chroma_444: true,
+            chroma_444: false,
             hdr: false,
             gaming_mode: false,
             mute_host_audio: true,
@@ -150,6 +152,7 @@ pub struct PersistedConfig {
     pub stream_settings: StreamSettings,
     pub auto_lock_on_disconnect: bool,
     pub default_privacy_mode: bool,
+    pub migrated_v023_defaults: bool,
 }
 
 impl Default for PersistedConfig {
@@ -161,9 +164,21 @@ impl Default for PersistedConfig {
             bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| s.to_string()).collect(),
             recent_peers: Vec::new(),
             stream_settings: StreamSettings::default(),
-            auto_lock_on_disconnect: false,
+            auto_lock_on_disconnect: true,
             default_privacy_mode: false,
+            migrated_v023_defaults: false,
         }
+    }
+}
+
+fn apply_v023_config_migration(config: &mut PersistedConfig) {
+    if !config.migrated_v023_defaults {
+        config.auto_lock_on_disconnect = true;
+        config.stream_settings.chroma_444 = false;
+        config.migrated_v023_defaults = true;
+    }
+    if config.stream_settings.scale_mode != "fill" {
+        config.stream_settings.scale_mode = "contain".to_string();
     }
 }
 
@@ -256,7 +271,11 @@ impl HostManager {
         let mut config: PersistedConfig = std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| PersistedConfig {
+                migrated_v023_defaults: true,
+                ..PersistedConfig::default()
+            });
+        apply_v023_config_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -434,6 +453,7 @@ impl HostManager {
 
     pub fn stop_children_sync(&mut self) {
         self.request_shutdown();
+        crate::native_ui::clear_privacy_curtain_sync();
         let mut stopped = true;
         for slot in [&mut self.moonlight_child, &mut self.easytier_child] {
             if let Some(managed) = slot {
@@ -782,44 +802,106 @@ impl HostCapabilities {
     }
 }
 
+static MW_LOCAL_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CACHED_ADMIN_KEY: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+
+fn mw_local_client() -> Option<&'static reqwest::Client> {
+    if let Some(client) = MW_LOCAL_CLIENT.get() {
+        return Some(client);
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(PROBE_TIMEOUT)
+        .build()
+        .ok()?;
+    let _ = MW_LOCAL_CLIENT.set(client);
+    MW_LOCAL_CLIENT.get()
+}
+
+fn admin_key_cache() -> &'static std::sync::Mutex<Option<String>> {
+    CACHED_ADMIN_KEY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn invalidate_admin_key_cache() {
+    if let Ok(mut guard) = admin_key_cache().lock() {
+        *guard = None;
+    }
+}
+
 struct MoonlightApi {
     client: reqwest::Client,
     base: String,
-    admin_key: Option<String>,
+    admin_key: tokio::sync::Mutex<Option<String>>,
 }
 
 impl MoonlightApi {
     async fn local(port: u16) -> Option<Self> {
-        let mut api = Self {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .danger_accept_invalid_certs(true)
-                .timeout(PROBE_TIMEOUT)
-                .build()
-                .ok()?,
-            base: format!("https://127.0.0.1:{port}"),
-            admin_key: None,
+        let client = mw_local_client()?.clone();
+        let base = format!("https://127.0.0.1:{port}");
+        let cached = admin_key_cache().lock().ok().and_then(|g| g.clone());
+        let api = Self {
+            client,
+            base,
+            admin_key: tokio::sync::Mutex::new(cached),
         };
-        api.admin_key = api.get("/api/admin/token").await
-            .and_then(|value| value["token"].as_str().filter(|key| !key.is_empty()).map(str::to_owned));
+        if api.admin_key.lock().await.is_none() {
+            let _ = api.refresh_admin_key().await;
+        }
         Some(api)
     }
 
-    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.admin_key {
+    async fn refresh_admin_key(&self) -> Option<String> {
+        let resp = self
+            .client
+            .get(format!("{}/api/admin/token", self.base))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<Value>()
+            .await
+            .ok()?;
+        let token = resp["token"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)?;
+        *self.admin_key.lock().await = Some(token.clone());
+        if let Ok(mut guard) = admin_key_cache().lock() {
+            *guard = Some(token.clone());
+        }
+        Some(token)
+    }
+
+    async fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let key = self.admin_key.lock().await.clone();
+        match key {
             Some(key) => request.header("X-MW-Admin-Key", key),
             None => request,
         }
     }
 
     async fn get(&self, path: &str) -> Option<Value> {
-        self.authenticate(self.client.get(format!("{}{path}", self.base)))
-            .send().await.ok()?.error_for_status().ok()?.json().await.ok()
+        let url = format!("{}{path}", self.base);
+        let resp = self.authenticate(self.client.get(&url)).await.send().await.ok()?;
+        let resp = if matches!(resp.status().as_u16(), 401 | 403) && self.refresh_admin_key().await.is_some() {
+            self.authenticate(self.client.get(&url)).await.send().await.ok()?
+        } else {
+            resp
+        };
+        resp.error_for_status().ok()?.json().await.ok()
     }
 
     async fn post(&self, path: &str, value: Value) -> Option<reqwest::Response> {
-        self.authenticate(self.client.post(format!("{}{path}", self.base)))
-            .json(&value).send().await.ok()?.error_for_status().ok()
+        let url = format!("{}{path}", self.base);
+        let resp = self.authenticate(self.client.post(&url)).await.json(&value).send().await.ok()?;
+        let resp = if matches!(resp.status().as_u16(), 401 | 403) && self.refresh_admin_key().await.is_some() {
+            self.authenticate(self.client.post(&url)).await.json(&value).send().await.ok()?
+        } else {
+            resp
+        };
+        resp.error_for_status().ok()
     }
 
     async fn probe_capabilities(&self) -> HostCapabilities {
@@ -1033,6 +1115,43 @@ mod windows_process {
     const QUERY: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const TERMINATE: u32 = 1;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
 
     #[repr(C)]
     struct FileTime {
@@ -1078,6 +1197,10 @@ mod windows_process {
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
         fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
         fn TerminateProcess(handle: RawHandle, code: u32) -> i32;
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(job: RawHandle, class: u32, info: *const c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
@@ -1120,6 +1243,37 @@ mod windows_process {
         root: PinnedProcess,
         record: Record,
         descendants: HashMap<u32, PinnedProcess>,
+        job: Option<OwnedHandle>,
+    }
+
+    fn assign_kill_job(pid: u32) -> Option<OwnedHandle> {
+        unsafe {
+            let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if raw_job.is_null() {
+                return None;
+            }
+            let job = OwnedHandle::from_raw_handle(raw_job);
+            let mut info: JobObjectExtendedLimitInformation = zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                return None;
+            }
+            let raw_proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if raw_proc.is_null() {
+                return None;
+            }
+            let proc_handle = OwnedHandle::from_raw_handle(raw_proc);
+            if AssignProcessToJobObject(job.as_raw_handle(), proc_handle.as_raw_handle()) == 0 {
+                return None;
+            }
+            Some(job)
+        }
     }
 
     fn normalize(path: &str) -> String {
@@ -1258,7 +1412,8 @@ mod windows_process {
         let root = open(pid, QUERY | SYNCHRONIZE)?;
         let marker = (flag.to_string(), if flag == "--config" { normalize(value) } else { value.to_string() });
         let record = Record { root: root.identity, exe: path_name(exe), marker, fixed_ports };
-        Ok(TrackedProcess { root, record, descendants: HashMap::new() })
+        let job = assign_kill_job(pid);
+        Ok(TrackedProcess { root, record, descendants: HashMap::new(), job })
     }
 
     impl TrackedProcess {
@@ -1371,6 +1526,11 @@ mod windows_process {
     pub(super) fn kill_verified(process: &mut TrackedProcess, duration: Duration) -> io::Result<()> {
         let deadline = Instant::now() + duration;
         process.refresh()?;
+        if let Some(job) = process.job.take() {
+            unsafe {
+                let _ = TerminateJobObject(job.as_raw_handle(), 1);
+            }
+        }
         let root_result = if exited(&process.root, 0)? {
             Ok(())
         } else {
@@ -1478,7 +1638,7 @@ mod windows_process {
             marker: marker.clone(),
             fixed_ports: Vec::new(),
         };
-        kill_verified(&mut TrackedProcess { root, record, descendants: HashMap::new() }, STOP_TIMEOUT)
+        kill_verified(&mut TrackedProcess { root, record, descendants: HashMap::new(), job: None }, STOP_TIMEOUT)
     }
 
     #[derive(Clone)]
@@ -1802,12 +1962,24 @@ async fn child_running(child: &Option<Arc<ManagedChild>>) -> bool {
             if let Ok(mut tree) = tree.lock() {
                 let _ = tree.refresh();
             }
-        }).await;
+        })
+        .await;
     }
     running
 }
 
+async fn child_running_fast(child: &Option<Arc<ManagedChild>>) -> bool {
+    let Some(child) = child else {
+        return false;
+    };
+    child.child.lock().await.running().unwrap_or(false)
+}
+
 async fn stop_children(state: &Arc<Mutex<HostManager>>, moonlight_only: bool) -> Result<(), String> {
+    if !moonlight_only {
+        crate::native_ui::clear_privacy_curtain_sync();
+    }
+    invalidate_admin_key_cache();
     let (mw, et) = {
         let mgr = state.lock().await;
         (mgr.moonlight_child.clone(), mgr.easytier_child.clone().filter(|_| !moonlight_only))
@@ -1854,7 +2026,7 @@ fn spawn_easytier_host(
         "-i", &format!("{}/24", creds.host_ip),
         "--network-name", &creds.network_name,
         "--network-secret", &creds.network_secret,
-        "--latency-first", "--multi-thread", "--enable-kcp-proxy",
+        "--latency-first", "--multi-thread",
         "--bind-device", "false",
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
         "--no-tun", "--use-smoltcp",
@@ -1974,6 +2146,9 @@ pub async fn update_host(
         update(&mut mgr)?;
         mgr.invalidate_startup();
         let enabled = mgr.config.host_enabled;
+        if !enabled {
+            crate::native_ui::clear_privacy_curtain_sync();
+        }
         #[cfg(windows)]
         if sweep_disabled && !enabled {
             mgr.sweep_when_disabled = true;
@@ -2001,6 +2176,9 @@ async fn restart_generation(
             return;
         }
         let enabled = mgr.config.host_enabled;
+        if !enabled {
+            crate::native_ui::clear_privacy_curtain_sync();
+        }
         mgr.reset_status(if enabled { "starting" } else { "stopped" });
         let _ = app.emit("homelook://state", mgr.ui_state());
     }
@@ -2227,6 +2405,59 @@ pub async fn apply_stream_settings(
     Ok(state.lock().await.ui_state())
 }
 
+pub async fn apply_stream_settings_with_emit(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    settings: StreamSettings,
+) -> Result<UiState, String> {
+    let ui = apply_stream_settings(state, settings).await?;
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
+pub async fn patch_stream_settings_with_emit(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    patch: &Map<String, Value>,
+) -> Result<UiState, String> {
+    let (merged, core_changed, lifecycle) = {
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down {
+            return Err("HomeLook 正在退出".into());
+        }
+        let current = mgr.config.stream_settings.clone();
+        let mut current_val = serde_json::to_value(&current).map_err(|e| e.to_string())?;
+        if let Some(obj) = current_val.as_object_mut() {
+            for (key, value) in patch {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        let mut next: StreamSettings = serde_json::from_value(current_val).map_err(|e| e.to_string())?;
+        if next.scale_mode != "fill" {
+            next.scale_mode = "contain".to_string();
+        }
+        let core_changed = patch.keys().any(|key| key != "scale_mode");
+        mgr.config.stream_settings = next.clone();
+        if core_changed {
+            mgr.pending_settings = true;
+        }
+        mgr.save_sync();
+        let ui = mgr.ui_state();
+        let _ = app.emit("homelook://state", &ui);
+        (ui, core_changed, mgr.lifecycle_lock.clone())
+    };
+    if !core_changed {
+        return Ok(merged);
+    }
+    {
+        let _operation = lifecycle.lock().await;
+        apply_pending_settings(state).await;
+    }
+    let ui = state.lock().await.ui_state();
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
 pub async fn apply_security_settings(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
@@ -2326,6 +2557,7 @@ async fn apply_pending_settings(state: &Arc<Mutex<HostManager>>) {
 }
 
 pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String> {
+    crate::native_ui::clear_privacy_curtain_sync();
     let lifecycle = {
         let mut mgr = state.lock().await;
         mgr.request_shutdown();
@@ -2366,32 +2598,51 @@ pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, 
 
 pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
-        let period = Duration::from_secs(5);
-        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut unhealthy_ticks = 0u8;
+        let mut no_peer_curtain_ticks = 0u8;
         let mut observed_generation = None;
         let cli = find_easytier_cli(&app);
+        let mut curtain_rx = crate::native_ui::subscribe_privacy_curtain();
 
         loop {
-            interval.tick().await;
-            let (generation, mw, et, ports, subnet) = {
+            let curtain_active = crate::native_ui::is_privacy_curtain_active();
+            let waiting_ready = {
+                let mgr = state.lock().await;
+                !mgr.config.host_enabled || mgr.host_status != "ready"
+            };
+            let wait_for = Duration::from_secs(if curtain_active || waiting_ready { 3 } else { 12 });
+            tokio::select! {
+                _ = sleep(wait_for) => {}
+                _ = curtain_rx.changed() => {}
+            }
+
+            let (generation, mw, et, ports, subnet, prev_p2p, prev_relay) = {
                 let mgr = state.lock().await;
                 if !mgr.config.host_enabled || mgr.shutting_down || mgr.host_status == "starting" {
                     unhealthy_ticks = 0;
+                    no_peer_curtain_ticks = 0;
                     continue;
                 }
                 let subnet = derive_mesh_credentials(&mgr.config.device_id, &mgr.config.passcode)
                     .map(|creds| format!("{}.", creds.subnet_prefix)).unwrap_or_default();
-                (mgr.lifecycle_generation, mgr.moonlight_child.clone(), mgr.easytier_child.clone(),
-                    mgr.easytier_ports, subnet)
+                (
+                    mgr.lifecycle_generation,
+                    mgr.moonlight_child.clone(),
+                    mgr.easytier_child.clone(),
+                    mgr.easytier_ports,
+                    subnet,
+                    mgr.p2p_active,
+                    mgr.relay_online,
+                )
             };
             if observed_generation != Some(generation) {
                 observed_generation = Some(generation);
                 unhealthy_ticks = 0;
+                no_peer_curtain_ticks = 0;
             }
 
-            let (mw_running, et_running) = tokio::join!(child_running(&mw), child_running(&et));
+            let (mw_running, et_running) =
+                tokio::join!(child_running_fast(&mw), child_running_fast(&et));
             let capability_probe = async {
                 if !mw_running {
                     return HostCapabilities::default();
@@ -2405,9 +2656,14 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 if let (true, Some(cli), Some(ports)) = (et_running, cli.as_deref(), ports) {
                     return easytier_status(cli, ports.rpc, &subnet).await;
                 }
-                (false, false)
+                None
             };
-            let (caps, (p2p, relay)) = tokio::join!(capability_probe, relay_probe);
+            let (caps, et_status) = tokio::join!(capability_probe, relay_probe);
+            let (p2p, relay) = match et_status {
+                Some((p2p, relay, _)) => (p2p, relay),
+                None if !et_running => (false, false),
+                None => (prev_p2p, prev_relay),
+            };
             let health = caps.health;
             let (restart, moonlight_only, pending) = {
                 let mut mgr = state.lock().await;
@@ -2415,7 +2671,28 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     || !same_child(&mgr.moonlight_child, &mw) || !same_child(&mgr.easytier_child, &et)
                 {
                     unhealthy_ticks = 0;
+                    no_peer_curtain_ticks = 0;
                     continue;
+                }
+                if !mw_running || !et_running {
+                    no_peer_curtain_ticks = 0;
+                    if crate::native_ui::is_privacy_curtain_active() {
+                        crate::native_ui::clear_privacy_curtain_sync();
+                    }
+                } else if crate::native_ui::is_privacy_curtain_active() {
+                    match et_status {
+                        Some((_, _, true)) => no_peer_curtain_ticks = 0,
+                        Some((_, _, false)) => {
+                            no_peer_curtain_ticks = no_peer_curtain_ticks.saturating_add(1);
+                            if no_peer_curtain_ticks >= 2 {
+                                crate::native_ui::clear_privacy_curtain_sync();
+                                no_peer_curtain_ticks = 0;
+                            }
+                        }
+                        None => {}
+                    }
+                } else {
+                    no_peer_curtain_ticks = 0;
                 }
                 if !mw_running || health.is_alive() {
                     unhealthy_ticks = 0;
@@ -2464,23 +2741,41 @@ fn same_child(current: &Option<Arc<ManagedChild>>, observed: &Option<Arc<Managed
     }
 }
 
-async fn easytier_status(cli: &Path, rpc: u16, subnet: &str) -> (bool, bool) {
+fn parse_easytier_status(stdout: &str, subnet: &str) -> (bool, bool, bool) {
+    let text = stdout.to_ascii_lowercase();
+    let mut p2p = false;
+    let mut relay = false;
+    let mut mesh_peer = false;
+    for line in text.lines() {
+        let mut tokens = line
+            .split(|c: char| c.is_whitespace() || c == '|')
+            .filter(|tok| !tok.is_empty());
+        if tokens.clone().any(|tok| tok == "local") {
+            continue;
+        }
+        let direct = tokens.clone().any(|tok| tok == "p2p");
+        let relayed = tokens.any(|tok| tok == "relay" || tok.starts_with("relay("));
+        relay |= direct || relayed;
+        let on_subnet = !subnet.is_empty() && line.contains(subnet);
+        p2p |= direct && on_subnet;
+        mesh_peer |= (direct || relayed) && on_subnet;
+    }
+    (p2p, relay, mesh_peer)
+}
+
+async fn easytier_status(cli: &Path, rpc: u16, subnet: &str) -> Option<(bool, bool, bool)> {
     let mut cmd = Command::new(cli);
     configure_hidden_command(&mut cmd);
     cmd.kill_on_drop(true);
     cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc}"), "peer"]);
     let Ok(Ok(result)) = timeout(PROBE_TIMEOUT, cmd.output()).await else {
-        return (false, false);
+        return None;
     };
-    let text = String::from_utf8_lossy(&result.stdout).to_ascii_lowercase();
-    let mut p2p = false;
-    let mut relay = false;
-    for line in text.lines().filter(|line| !line.contains("local")) {
-        let direct = line.contains("p2p");
-        relay |= direct || line.contains("relay");
-        p2p |= direct && !subnet.is_empty() && line.contains(subnet);
+    if !result.status.success() {
+        return None;
     }
-    (p2p, relay)
+    let text = String::from_utf8_lossy(&result.stdout);
+    Some(parse_easytier_status(&text, subnet))
 }
 
 fn instance_dir() -> PathBuf {
@@ -2660,12 +2955,21 @@ pub fn lock_local_workstation() -> Result<(), String> {
                 Some(lock_screen())
             };
             dlclose(handle);
-            if let Some(result) = result {
-                return if result == 0 { Ok(()) } else { Err("锁屏失败".into()) };
+            if result == Some(0) {
+                return Ok(());
             }
         }
     }
 
+    let cgsession = Path::new("/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession");
+    if cgsession.is_file()
+        && std::process::Command::new(cgsession)
+            .arg("-suspend")
+            .status()
+            .is_ok_and(|status| status.success())
+    {
+        return Ok(());
+    }
     if std::process::Command::new("/usr/bin/pmset")
         .arg("displaysleepnow")
         .status()
@@ -2726,9 +3030,14 @@ async fn serve_request(
             }
         }
         "/api/host-action" if handshake => {
-            match serve_host_action(state, query).await {
-                Ok(locked) => {
-                    let body = json!({"ok": true, "locked": locked}).to_string();
+            match serve_host_action(app, state, query).await {
+                Ok((locked, curtain_active)) => {
+                    let body = json!({
+                        "ok": true,
+                        "locked": locked,
+                        "curtain_active": curtain_active,
+                    })
+                    .to_string();
                     respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
                 }
                 Err(status) => respond(socket, status, "", "").await,
@@ -2754,6 +3063,7 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
     let (sent, received) = tokio::sync::oneshot::channel();
     let handle = app.clone();
     if app.run_on_main_thread(move || {
+        crate::native_ui::clear_privacy_curtain_sync();
         let _ = sent.send(crate::tray::focus_main_window(&handle));
     }).is_err() {
         return false;
@@ -2762,9 +3072,10 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
 }
 
 async fn serve_host_action(
+    app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-) -> Result<bool, &'static str> {
+) -> Result<(bool, bool), &'static str> {
     let mut action = None;
     let mut ts = None;
     let mut sig = None;
@@ -2779,7 +3090,7 @@ async fn serve_host_action(
     let (Some(action), Some(ts), Some(sig)) = (action, ts, sig) else {
         return Err("401 Unauthorized");
     };
-    let should_lock = {
+    let (should_lock, require_lock, privacy_toggle) = {
         let mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
             || !verify_host_action(&mgr.config.passcode, action, ts, sig, unix_now())
@@ -2787,15 +3098,50 @@ async fn serve_host_action(
             return Err("401 Unauthorized");
         }
         match action {
-            "lock_screen" => true,
-            "session_end" => mgr.config.auto_lock_on_disconnect,
+            "lock_screen" => (true, true, None),
+            "session_end" => (mgr.config.auto_lock_on_disconnect, false, None),
+            "privacy_on" if mgr.host_status != "ready" => return Err("503 Service Unavailable"),
+            "privacy_on" => (false, false, Some(true)),
+            "privacy_off" => (false, false, Some(false)),
+            "privacy_status" => return Ok((false, crate::native_ui::is_privacy_curtain_active())),
             _ => return Err("400 Bad Request"),
         }
     };
-    if should_lock && !matches!(tokio::task::spawn_blocking(lock_local_workstation).await, Ok(Ok(()))) {
+    if let Some(enabled) = privacy_toggle {
+        let active = timeout(
+            Duration::from_millis(2500),
+            crate::native_ui::set_privacy_curtain_checked(app, enabled),
+        )
+        .await
+        .unwrap_or(Err("privacy curtain update timed out"))
+        .map_err(|error| {
+            eprintln!("隐私幕布更新失败: {error}");
+            "503 Service Unavailable"
+        })?;
+        return Ok((false, active));
+    }
+    let locked = if should_lock {
+        matches!(tokio::task::spawn_blocking(lock_local_workstation).await, Ok(Ok(())))
+    } else {
+        false
+    };
+    if require_lock && !locked {
         return Err("500 Internal Server Error");
     }
-    Ok(should_lock)
+    let active = timeout(
+        Duration::from_millis(2500),
+        crate::native_ui::set_privacy_curtain_checked(app, false),
+    )
+    .await
+    .unwrap_or(Err("privacy curtain teardown timed out"))
+    .map_err(|error| {
+        eprintln!("隐私幕布关闭失败: {error}");
+        "503 Service Unavailable"
+    })?;
+    if should_lock && !locked {
+        return Err("500 Internal Server Error");
+    }
+    Ok((locked, active))
 }
 
 async fn serve_handshake(
@@ -3011,6 +3357,45 @@ mod tests {
         assert_eq!(normalize_custom_passcode(" ab-12 ").unwrap(), "AB12");
         assert_eq!(normalize_custom_passcode("k9m4pq88").unwrap(), "K9M4PQ88");
         assert!(normalize_custom_passcode("123").is_err());
-        assert!(normalize_custom_passcode("123456789").is_err());
+        assert_eq!(normalize_custom_passcode("123456789").unwrap_err().is_empty(), false);
+    }
+
+    #[test]
+    fn test_v023_config_migration_and_easytier_status_parsing() {
+        let mut legacy: PersistedConfig = serde_json::from_str(
+            r#"{"auto_lock_on_disconnect":false,"stream_settings":{"chroma_444":true,"scale_mode":"invalid"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.migrated_v023_defaults);
+        apply_v023_config_migration(&mut legacy);
+        assert!(legacy.migrated_v023_defaults);
+        assert!(legacy.auto_lock_on_disconnect);
+        assert!(!legacy.stream_settings.chroma_444);
+        assert_eq!(legacy.stream_settings.scale_mode, "contain");
+
+        let mut migrated: PersistedConfig = serde_json::from_str(
+            r#"{"migrated_v023_defaults":true,"auto_lock_on_disconnect":false,"stream_settings":{"scale_mode":"fill"}}"#,
+        )
+        .unwrap();
+        apply_v023_config_migration(&mut migrated);
+        assert!(!migrated.auto_lock_on_disconnect);
+        assert_eq!(migrated.stream_settings.scale_mode, "fill");
+
+        assert_eq!(
+            parse_easytier_status("10.144.1.1 local\ntcp://relay:11010 relay", "10.144.1."),
+            (false, true, false)
+        );
+        assert_eq!(
+            parse_easytier_status("10.144.1.2/24 peer p2p", "10.144.1."),
+            (true, true, true)
+        );
+        assert_eq!(
+            parse_easytier_status("10.144.1.2/24 peer relay", "10.144.1."),
+            (false, true, true)
+        );
+        assert_eq!(
+            parse_easytier_status("10.144.1.2/24 controller.local p2p", "10.144.1."),
+            (true, true, true)
+        );
     }
 }

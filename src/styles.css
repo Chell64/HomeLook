@@ -19,29 +19,72 @@ body,
 }
 
 .desktop-shell {
-  background: rgba(244, 246, 250, 0.86);
+  --card-tint: rgba(255, 255, 255, 0.82);
+  background: transparent;
+  color-scheme: light;
 }
 
 .dark .desktop-shell {
-  background: rgba(15, 20, 30, 0.88);
+  --card-tint: rgba(27, 34, 49, 0.82);
+  color-scheme: dark;
+}
+
+.platform-macos {
+  --sidebar-tint: rgba(255, 255, 255, 0.64);
+  --sidebar-border: rgba(255, 255, 255, 0.28);
+  --sidebar-radius: 20px;
+  --card-border: rgba(255, 255, 255, 0.6);
+  --card-hover-border: rgba(255, 255, 255, 0.9);
+  --card-radius: 20px;
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.52), 0 8px 28px rgba(15, 23, 42, 0.06);
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+.dark .platform-macos {
+  --sidebar-tint: rgba(22, 28, 41, 0.82);
+  --sidebar-border: rgba(255, 255, 255, 0.06);
+  --card-border: rgba(255, 255, 255, 0.08);
+  --card-hover-border: rgba(255, 255, 255, 0.18);
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 28px rgba(0, 0, 0, 0.16);
+  background-color: rgba(12, 16, 24, 0.34);
+}
+
+.platform-windows {
+  --sidebar-tint: rgba(255, 255, 255, 0.64);
+  --sidebar-border: rgba(15, 23, 42, 0.07);
+  --sidebar-radius: 12px;
+  --card-border: var(--sidebar-border);
+  --card-radius: 14px;
+  --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+  background-color: rgba(243, 245, 249, 0.52);
+}
+
+.dark .platform-windows {
+  --sidebar-tint: rgba(22, 28, 41, 0.84);
+  --sidebar-border: rgba(255, 255, 255, 0.08);
+  background-color: rgba(16, 20, 28, 0.58);
 }
 
 .sidebar-surface {
-  background: rgba(255, 255, 255, 0.62);
-}
-
-.dark .sidebar-surface {
-  background: rgba(22, 28, 41, 0.72);
+  margin: 6px 0 6px 6px;
+  background: var(--sidebar-tint);
+  border: 1px solid var(--sidebar-border);
+  border-radius: var(--sidebar-radius);
 }
 
 .card-surface {
-  background: rgba(255, 255, 255, 0.82);
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: var(--card-tint);
+  border: 1px solid var(--card-border);
+  border-radius: var(--card-radius);
+  box-shadow: var(--card-shadow);
 }
 
-.dark .card-surface {
-  background: rgba(27, 34, 49, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+.platform-macos .card-surface {
+  transition: border-color 160ms ease;
+}
+
+.platform-macos .card-surface:hover {
+  border-color: var(--card-hover-border);
 }
 
 ::-webkit-scrollbar {

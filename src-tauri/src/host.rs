@@ -1,7 +1,7 @@
 use crate::protocol::{
     clean_device_id, derive_mesh_credentials, generate_device_id, generate_passcode,
     is_fake_ip, is_usable_public_ip, sanitize_bootstrap_peers, verify_handshake,
-    DEFAULT_BOOTSTRAP_PEERS,
+    verify_host_action, DEFAULT_BOOTSTRAP_PEERS,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -148,6 +148,8 @@ pub struct PersistedConfig {
     pub bootstrap_peers: Vec<String>,
     pub recent_peers: Vec<RecentPeer>,
     pub stream_settings: StreamSettings,
+    pub auto_lock_on_disconnect: bool,
+    pub default_privacy_mode: bool,
 }
 
 impl Default for PersistedConfig {
@@ -159,6 +161,8 @@ impl Default for PersistedConfig {
             bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| s.to_string()).collect(),
             recent_peers: Vec::new(),
             stream_settings: StreamSettings::default(),
+            auto_lock_on_disconnect: false,
+            default_privacy_mode: false,
         }
     }
 }
@@ -181,6 +185,12 @@ pub struct UiState {
     pub recent_peers: Vec<RecentPeer>,
     pub stream_settings: StreamSettings,
     pub last_error: Option<String>,
+    pub auto_lock_on_disconnect: bool,
+    pub default_privacy_mode: bool,
+    pub screen_recording_ok: bool,
+    pub accessibility_ok: bool,
+    pub virtual_display_supported: bool,
+    pub virtual_display_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +200,14 @@ pub struct HandshakeResponse {
     pub https_port: u16,
     pub access_pin: String,
     pub cert_sha256: String,
+    #[serde(default = "default_true")]
+    pub input_permission_ok: bool,
+    #[serde(default)]
+    pub virtual_display_ready: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct HostManager {
@@ -208,6 +226,10 @@ pub struct HostManager {
     web_url: String,
     cert_sha256: String,
     last_error: Option<String>,
+    screen_recording_ok: bool,
+    accessibility_ok: bool,
+    virtual_display_supported: bool,
+    virtual_display_installed: bool,
     handshake_bound: bool,
     focus_token: String,
     last_issued_pin: Option<(String, Instant)>,
@@ -268,6 +290,10 @@ impl HostManager {
             web_url: String::new(),
             cert_sha256: String::new(),
             last_error: None,
+            screen_recording_ok: !cfg!(target_os = "macos"),
+            accessibility_ok: !cfg!(target_os = "macos"),
+            virtual_display_supported: false,
+            virtual_display_installed: false,
             handshake_bound,
             focus_token,
             last_issued_pin: None,
@@ -309,7 +335,34 @@ impl HostManager {
             recent_peers: self.config.recent_peers.clone(),
             stream_settings: self.config.stream_settings.clone(),
             last_error: self.last_error.clone(),
+            auto_lock_on_disconnect: self.config.auto_lock_on_disconnect,
+            default_privacy_mode: self.config.default_privacy_mode,
+            screen_recording_ok: self.screen_recording_ok,
+            accessibility_ok: self.accessibility_ok,
+            virtual_display_supported: self.virtual_display_supported,
+            virtual_display_installed: self.virtual_display_installed,
         }
+    }
+
+    fn apply_capabilities(&mut self, caps: HostCapabilities) -> bool {
+        let changed = self.screen_recording_ok != caps.screen_recording_ok
+            || self.accessibility_ok != caps.accessibility_ok
+            || self.virtual_display_supported != caps.virtual_display_supported
+            || self.virtual_display_installed != caps.virtual_display_installed;
+        self.screen_recording_ok = caps.screen_recording_ok;
+        self.accessibility_ok = caps.accessibility_ok;
+        self.virtual_display_supported = caps.virtual_display_supported;
+        self.virtual_display_installed = caps.virtual_display_installed;
+        changed
+    }
+
+    fn update_permission_status(&mut self, health: NativeHealth) -> bool {
+        self.host_status = match (self.host_status.as_str(), health) {
+            ("needs_permission", NativeHealth::Ready) => "ready".into(),
+            ("ready", NativeHealth::NeedsPermission) => "needs_permission".into(),
+            _ => return false,
+        };
+        true
     }
 
     pub fn record_recent_peer(&mut self, device_id: &str, passcode: &str, hostname: &str, os: &str) {
@@ -634,6 +687,8 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
     map.insert("setup_completed".to_string(), json!(true));
     map.insert("native_host_enabled".to_string(), json!(true));
+    map.insert("virtual_display_enabled".to_string(), json!(true));
+    map.insert("virtual_display_exclusive".to_string(), json!(true));
 
     // Strictly run MoonlightWeb as headless local core: disable public rendezvous, tray notices & telemetry
     map.insert("internet_access_enabled".to_string(), json!(false));
@@ -676,11 +731,55 @@ fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Resul
     cmd.spawn().map_err(|e| format!("启动 MoonlightWeb 失败: {e}"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum NativeHealth {
     Ready,
+    NeedsPermission,
     Missing,
+    #[default]
     Unavailable,
+}
+
+impl NativeHealth {
+    fn is_alive(self) -> bool {
+        matches!(self, Self::Ready | Self::NeedsPermission)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HostCapabilities {
+    health: NativeHealth,
+    screen_recording_ok: bool,
+    accessibility_ok: bool,
+    virtual_display_supported: bool,
+    virtual_display_installed: bool,
+}
+
+impl HostCapabilities {
+    fn from_probe(host_found: bool, display: &Value, native: &Value) -> Self {
+        let screen_recording_ok = display["state"].as_str() != Some("no_capture_permission")
+            && native["needs_permission"].as_bool() != Some(true);
+        let accessibility_ok = display["input_permission"].as_bool() != Some(false)
+            && native["needs_input_permission"].as_bool() != Some(true);
+        let virtual_display = &display["virtual_display"];
+        let health = if !screen_recording_ok {
+            NativeHealth::NeedsPermission
+        } else if host_found {
+            NativeHealth::Ready
+        } else {
+            NativeHealth::Missing
+        };
+        Self {
+            health,
+            screen_recording_ok,
+            accessibility_ok,
+            virtual_display_supported: virtual_display["supported"]
+                .as_bool()
+                .or_else(|| native["virtual_display_supported"].as_bool())
+                .unwrap_or(false),
+            virtual_display_installed: virtual_display["installed"].as_bool().unwrap_or(false),
+        }
+    }
 }
 
 struct MoonlightApi {
@@ -723,23 +822,29 @@ impl MoonlightApi {
             .json(&value).send().await.ok()?.error_for_status().ok()
     }
 
-    async fn native_health(&self) -> NativeHealth {
+    async fn probe_capabilities(&self) -> HostCapabilities {
         // The local admin key also authorizes GET /api/hosts before the first PIN login.
         let Some(body) = self.get("/api/hosts").await else {
-            return NativeHealth::Unavailable;
+            return HostCapabilities::default();
         };
         let Some(hosts) = body["hosts"].as_array() else {
-            return NativeHealth::Unavailable;
+            return HostCapabilities::default();
         };
-        if hosts.iter().any(|host| {
+        let host = hosts.iter().find(|host| {
             host["uuid"].as_str() == Some("moonlightweb-native-host")
                 || host["backendType"].as_str() == Some("native")
                 || host["backend_type"].as_str() == Some("native")
-        }) {
-            NativeHealth::Ready
+        });
+        let display = host.map_or(&Value::Null, |host| &host["nativeDisplay"]);
+        let setup = if cfg!(target_os = "macos")
+            || display["state"].as_str().is_none()
+            || display["input_permission"].as_bool().is_none()
+        {
+            self.get("/api/setup/status").await.unwrap_or(Value::Null)
         } else {
-            NativeHealth::Missing
-        }
+            Value::Null
+        };
+        HostCapabilities::from_probe(host.is_some(), display, &setup["native"])
     }
 
     async fn fresh_pin(&self, prior: Option<&str>) -> Option<String> {
@@ -805,7 +910,7 @@ pub async fn sync_moonlightweb_local_core(
     let Some(api) = MoonlightApi::local(https_port).await else {
         return (None, false);
     };
-    if api.native_health().await != NativeHealth::Ready {
+    if api.probe_capabilities().await.health != NativeHealth::Ready {
         return (None, false);
     }
     if let Some(settings) = stream_settings {
@@ -2041,7 +2146,7 @@ async fn start_children(
         timeout(STARTUP_TIMEOUT, wait_for_easytier(&et, ports.rpc)).await
             .map_err(|_| "等待 EasyTier 启动超时".to_string())??;
     }
-    let (pin, cert) = timeout(STARTUP_TIMEOUT, wait_for_moonlight(&mw, &et)).await
+    let (pin, cert, caps) = timeout(STARTUP_TIMEOUT, wait_for_moonlight(&mw, &et)).await
         .map_err(|_| "等待 MoonlightWeb 原生主机、证书和 PIN 就绪超时".to_string())??;
 
     let mut mgr = state.lock().await;
@@ -2049,7 +2154,12 @@ async fn start_children(
         mgr.access_pin = pin;
         mgr.cert_sha256 = cert;
         mgr.web_url = format!("https://127.0.0.1:{MOONLIGHT_HTTPS_PORT}");
-        mgr.host_status = "ready".into();
+        mgr.apply_capabilities(caps);
+        mgr.host_status = if caps.health == NativeHealth::NeedsPermission {
+            "needs_permission".into()
+        } else {
+            "ready".into()
+        };
     }
     Ok(())
 }
@@ -2069,7 +2179,7 @@ async fn wait_for_easytier(child: &Option<Arc<ManagedChild>>, rpc: u16) -> Resul
 async fn wait_for_moonlight(
     mw: &Option<Arc<ManagedChild>>,
     et: &Option<Arc<ManagedChild>>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, HostCapabilities), String> {
     loop {
         let (mw_running, et_running) = tokio::join!(child_running(mw), child_running(et));
         if !mw_running {
@@ -2083,10 +2193,11 @@ async fn wait_for_moonlight(
             timeout(PROBE_TIMEOUT, probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT)),
         );
         if let (Some(api), Ok(Ok(cert))) = (api, cert) {
-            if !cert.is_empty() && api.native_health().await == NativeHealth::Ready {
+            let caps = api.probe_capabilities().await;
+            if !cert.is_empty() && caps.health.is_alive() {
                 if let Some(pin) = api.ensure_pin().await {
                     if child_running(mw).await && child_running(et).await {
-                        return Ok((pin, cert));
+                        return Ok((pin, cert, caps));
                     }
                 }
             }
@@ -2114,6 +2225,67 @@ pub async fn apply_stream_settings(
         apply_pending_settings(state).await;
     }
     Ok(state.lock().await.ui_state())
+}
+
+pub async fn apply_security_settings(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    auto_lock_on_disconnect: bool,
+    default_privacy_mode: bool,
+) -> Result<UiState, String> {
+    let mut mgr = state.lock().await;
+    mgr.config.auto_lock_on_disconnect = auto_lock_on_disconnect;
+    mgr.config.default_privacy_mode = default_privacy_mode;
+    mgr.save_sync();
+    let ui = mgr.ui_state();
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
+pub async fn open_host_permission(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    kind: &str,
+) -> Result<UiState, String> {
+    let path = match kind {
+        "screen" => "/api/system/open-screen-recording",
+        "accessibility" => "/api/system/open-accessibility",
+        _ => return Err("无效的权限类型".into()),
+    };
+    let (generation, mw) = {
+        let mgr = state.lock().await;
+        (mgr.lifecycle_generation, mgr.moonlight_child.clone())
+    };
+    let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await;
+    if let Some(api) = &api {
+        let _ = api.post(path, json!({})).await;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let url = if kind == "screen" {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        } else {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        };
+        let _ = tokio::task::spawn_blocking(move || std::process::Command::new("open").arg(url).status()).await;
+    }
+
+    sleep(Duration::from_millis(250)).await;
+    let caps = match api {
+        Some(api) => api.probe_capabilities().await,
+        None => HostCapabilities::default(),
+    };
+    let mut mgr = state.lock().await;
+    if caps.health != NativeHealth::Unavailable && !mgr.shutting_down
+        && mgr.config.host_enabled && mgr.lifecycle_generation == generation
+        && same_child(&mgr.moonlight_child, &mw)
+    {
+        mgr.apply_capabilities(caps);
+        mgr.update_permission_status(caps.health);
+    }
+    let ui = mgr.ui_state();
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
 }
 
 async fn apply_pending_settings(state: &Arc<Mutex<HostManager>>) {
@@ -2220,13 +2392,13 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
             }
 
             let (mw_running, et_running) = tokio::join!(child_running(&mw), child_running(&et));
-            let health_probe = async {
+            let capability_probe = async {
                 if !mw_running {
-                    return NativeHealth::Unavailable;
+                    return HostCapabilities::default();
                 }
                 match MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await {
-                    Some(api) => api.native_health().await,
-                    None => NativeHealth::Unavailable,
+                    Some(api) => api.probe_capabilities().await,
+                    None => HostCapabilities::default(),
                 }
             };
             let relay_probe = async {
@@ -2235,7 +2407,8 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 }
                 (false, false)
             };
-            let (health, (p2p, relay)) = tokio::join!(health_probe, relay_probe);
+            let (caps, (p2p, relay)) = tokio::join!(capability_probe, relay_probe);
+            let health = caps.health;
             let (restart, moonlight_only, pending) = {
                 let mut mgr = state.lock().await;
                 if mgr.shutting_down || mgr.lifecycle_generation != generation || mgr.host_status == "starting"
@@ -2244,7 +2417,7 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     unhealthy_ticks = 0;
                     continue;
                 }
-                if !mw_running || health == NativeHealth::Ready {
+                if !mw_running || health.is_alive() {
                     unhealthy_ticks = 0;
                 } else {
                     unhealthy_ticks = unhealthy_ticks.saturating_add(1);
@@ -2253,12 +2426,16 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 let child_dead = !mw_running || !et_running;
                 let restart = cooled_down && (child_dead || unhealthy_ticks >= 3
                     || (mgr.host_status == "error" && health == NativeHealth::Ready));
-                let status_changed = child_dead && mgr.host_status == "ready";
+                let caps_changed = health != NativeHealth::Unavailable && mgr.apply_capabilities(caps);
+                let status_changed = child_dead && matches!(mgr.host_status.as_str(), "ready" | "needs_permission");
                 if status_changed {
                     mgr.host_status = "error".into();
                     mgr.last_error = Some(if !et_running { "EasyTier 已退出" } else { "MoonlightWeb 已退出" }.into());
                 }
-                if mgr.p2p_active != p2p || mgr.relay_online != relay || status_changed {
+                let permission_status_changed = !child_dead && mgr.update_permission_status(health);
+                if mgr.p2p_active != p2p || mgr.relay_online != relay || status_changed
+                    || caps_changed || permission_status_changed
+                {
                     mgr.p2p_active = p2p;
                     mgr.relay_online = relay;
                     let _ = app.emit("homelook://state", mgr.ui_state());
@@ -2446,6 +2623,65 @@ async fn serve_listener(app: AppHandle, state: Arc<Mutex<HostManager>>, listener
     }
 }
 
+#[cfg(windows)]
+pub fn lock_local_workstation() -> Result<(), String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    if unsafe { LockWorkStation() } == 0 {
+        Err("锁屏失败".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn lock_local_workstation() -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_void};
+
+    const RTLD_LAZY: c_int = 1;
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe {
+        let path = c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+        let handle = dlopen(path.as_ptr(), RTLD_LAZY);
+        if !handle.is_null() {
+            let symbol = dlsym(handle, c"SACLockScreenImmediate".as_ptr());
+            let result = if symbol.is_null() {
+                None
+            } else {
+                // Call the symbol with its C ABI before unloading the framework.
+                let lock_screen: unsafe extern "C" fn() -> i32 = std::mem::transmute(symbol);
+                Some(lock_screen())
+            };
+            dlclose(handle);
+            if let Some(result) = result {
+                return if result == 0 { Ok(()) } else { Err("锁屏失败".into()) };
+            }
+        }
+    }
+
+    if std::process::Command::new("/usr/bin/pmset")
+        .arg("displaysleepnow")
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        Ok(())
+    } else {
+        Err("锁屏失败".into())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn lock_local_workstation() -> Result<(), String> {
+    Err("当前系统暂不支持锁屏".into())
+}
+
 async fn serve_request(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
@@ -2489,6 +2725,15 @@ async fn serve_request(
                 Err(_) => respond(socket, "503 Service Unavailable", "", "").await,
             }
         }
+        "/api/host-action" if handshake => {
+            match serve_host_action(state, query).await {
+                Ok(locked) => {
+                    let body = json!({"ok": true, "locked": locked}).to_string();
+                    respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
+                }
+                Err(status) => respond(socket, status, "", "").await,
+            }
+        }
         _ => respond(socket, "404 Not Found", "", "").await,
     }
 }
@@ -2514,6 +2759,43 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
         return false;
     }
     received.await.unwrap_or(false)
+}
+
+async fn serve_host_action(
+    state: &Arc<Mutex<HostManager>>,
+    query: &str,
+) -> Result<bool, &'static str> {
+    let mut action = None;
+    let mut ts = None;
+    let mut sig = None;
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match key {
+            "action" => action = Some(value),
+            "ts" => ts = value.parse::<u64>().ok(),
+            "sig" => sig = Some(value),
+            _ => {}
+        }
+    }
+    let (Some(action), Some(ts), Some(sig)) = (action, ts, sig) else {
+        return Err("401 Unauthorized");
+    };
+    let should_lock = {
+        let mgr = state.lock().await;
+        if !mgr.config.host_enabled || mgr.shutting_down
+            || !verify_host_action(&mgr.config.passcode, action, ts, sig, unix_now())
+        {
+            return Err("401 Unauthorized");
+        }
+        match action {
+            "lock_screen" => true,
+            "session_end" => mgr.config.auto_lock_on_disconnect,
+            _ => return Err("400 Bad Request"),
+        }
+    };
+    if should_lock && !matches!(tokio::task::spawn_blocking(lock_local_workstation).await, Ok(Ok(()))) {
+        return Err("500 Internal Server Error");
+    }
+    Ok(should_lock)
 }
 
 async fn serve_handshake(
@@ -2549,6 +2831,8 @@ async fn serve_handshake(
             https_port: MOONLIGHT_HTTPS_PORT,
             access_pin: String::new(),
             cert_sha256: mgr.cert_sha256.clone(),
+            input_permission_ok: mgr.accessibility_ok,
+            virtual_display_ready: mgr.virtual_display_installed,
         };
         (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
@@ -2633,9 +2917,57 @@ mod tests {
         assert_eq!(parsed.get("internet_access_enabled"), Some(&json!(false)));
         assert_eq!(parsed.get("stream_notifications"), Some(&json!(false)));
         assert_eq!(parsed.get("native_host_enabled"), Some(&json!(true)));
+        assert_eq!(parsed.get("virtual_display_enabled"), Some(&json!(true)));
+        assert_eq!(parsed.get("virtual_display_exclusive"), Some(&json!(true)));
         assert_eq!(parsed.get("setup_completed"), Some(&json!(true)));
         assert_eq!(parsed.get("upnp_enabled"), Some(&json!(false)));
         assert!(parsed.get("rendezvous_server").is_none());
+    }
+
+    #[test]
+    fn missing_capture_permission_keeps_moonlight_alive() {
+        let native = json!({"needs_permission": true, "virtual_display_supported": true});
+        let caps = HostCapabilities::from_probe(false, &Value::Null, &native);
+        assert_eq!(caps.health, NativeHealth::NeedsPermission);
+        assert!(caps.health.is_alive());
+        assert!(!caps.screen_recording_ok);
+        assert!(caps.virtual_display_supported);
+        assert!(!caps.virtual_display_installed);
+
+        let display = json!({"state": "no_capture_permission"});
+        let caps = HostCapabilities::from_probe(true, &display, &Value::Null);
+        assert_eq!(caps.health, NativeHealth::NeedsPermission);
+    }
+
+    #[test]
+    fn missing_accessibility_keeps_host_ready_to_stream() {
+        let display = json!({
+            "input_permission": false,
+            "virtual_display": {"supported": true, "installed": true},
+        });
+        let caps = HostCapabilities::from_probe(true, &display, &Value::Null);
+        assert_eq!(caps.health, NativeHealth::Ready);
+        assert!(caps.screen_recording_ok);
+        assert!(!caps.accessibility_ok);
+        assert!(caps.virtual_display_installed);
+
+        let native = json!({"needs_input_permission": true});
+        let caps = HostCapabilities::from_probe(true, &Value::Null, &native);
+        assert_eq!(caps.health, NativeHealth::Ready);
+        assert!(!caps.accessibility_ok);
+    }
+
+    #[test]
+    fn handshake_defaults_capabilities_for_older_hosts() {
+        let response: HandshakeResponse = serde_json::from_value(json!({
+            "hostname": "HomeLook-PC",
+            "os": "windows",
+            "https_port": MOONLIGHT_HTTPS_PORT,
+            "access_pin": "123456",
+            "cert_sha256": "fingerprint",
+        })).unwrap();
+        assert!(response.input_permission_ok);
+        assert!(!response.virtual_display_ready);
     }
 
     #[test]

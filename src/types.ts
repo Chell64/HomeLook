@@ -28,7 +28,19 @@ export interface UiState {
   device_id: string;
   passcode: string;
   host_enabled: boolean;
-  host_status: "stopped" | "starting" | "ready" | "error" | string;
+  host_status:
+    | "stopped"
+    | "starting"
+    | "ready"
+    | "needs_permission"
+    | "error"
+    | string;
+  auto_lock_on_disconnect: boolean;
+  default_privacy_mode: boolean;
+  screen_recording_ok: boolean;
+  accessibility_ok: boolean;
+  virtual_display_supported: boolean;
+  virtual_display_installed: boolean;
   tun_mode: "tun" | "no-tun" | string;
   host_ip: string;
   p2p_active: boolean;

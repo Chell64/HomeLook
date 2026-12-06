@@ -3,23 +3,22 @@ use crate::host::{
     find_easytier_core, resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager,
     HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
 };
-use crate::protocol::{derive_mesh_credentials, sign_handshake};
+use crate::protocol::{derive_mesh_credentials, sign_handshake, sign_host_action};
 use rand::Rng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, TcpListener as StdTcpListener, UdpSocket};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{
-    AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
-};
+use tauri::{AppHandle, LogicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
@@ -37,12 +36,51 @@ pub struct ConnectResult {
 
 const SESSION_POLL: Duration = Duration::from_millis(250);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const SESSION_END_TIMEOUT: Duration = Duration::from_millis(750);
 const CONNECTION_CANCELLED: &str = "远程连接已取消";
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const WINDOW_CONTROL_PATH: &str = "/__homelook__/window";
 
 enum SessionPhase {
     Starting(oneshot::Sender<()>),
-    Active(WebviewWindow, JoinHandle<()>),
+    Active {
+        primary_window: WebviewWindow,
+        split_windows: HashMap<String, WebviewWindow>,
+        failed_split_window: Option<WebviewWindow>,
+        proxy_task: JoinHandle<()>,
+        end_lock_meta: (u16, String),
+        end_notified: AtomicBool,
+    },
     Stopping(Option<JoinHandle<()>>),
+}
+
+struct SessionProxyMeta {
+    device_id: String,
+    generation: u64,
+    passcode: String,
+    hostname: String,
+    local_port: u16,
+    fwd_hs: u16,
+    stream_settings_json: String,
+    stream_context: Value,
+    window_token: String,
+    session_state: Arc<Mutex<SessionManager>>,
+}
+
+impl SessionProxyMeta {
+    fn primary_label(&self) -> String {
+        format!("session-{}-{}", self.device_id, self.generation)
+    }
+
+    fn local_url(&self) -> String {
+        format!("http://localhost:{}", self.local_port)
+    }
+
+    fn init_script(&self, label: &str) -> String {
+        let mut context = self.stream_context.clone();
+        context["windowLabel"] = json!(label);
+        build_direct_stream_init_js(&self.stream_settings_json, &context.to_string())
+    }
 }
 
 struct SessionHandle {
@@ -53,17 +91,29 @@ struct SessionHandle {
 }
 
 impl SessionHandle {
-    fn begin_stopping(&mut self) {
+    fn begin_stopping(&mut self) -> Option<(u16, String)> {
         if matches!(self.phase, SessionPhase::Stopping(_)) {
-            return;
+            return None;
         }
-        if let SessionPhase::Active(window, proxy_task) =
-            std::mem::replace(&mut self.phase, SessionPhase::Stopping(None))
-        {
+        if let SessionPhase::Active {
+            primary_window,
+            split_windows,
+            failed_split_window,
+            proxy_task,
+            end_lock_meta,
+            end_notified,
+        } = std::mem::replace(&mut self.phase, SessionPhase::Stopping(None)) {
             proxy_task.abort();
             self.phase = SessionPhase::Stopping(Some(proxy_task));
-            let _ = window.close();
+            for window in split_windows.into_values().chain(failed_split_window) {
+                let _ = window.close();
+            }
+            let _ = primary_window.close();
+            if !end_notified.swap(true, Ordering::AcqRel) {
+                return Some(end_lock_meta);
+            }
         }
+        None
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
@@ -133,7 +183,9 @@ impl SessionManager {
         let Some(session) = self.sessions.get_mut(device_id) else {
             return Ok(());
         };
-        session.begin_stopping();
+        if let Some((port, passcode)) = session.begin_stopping() {
+            let _ = send_host_action(port, &passcode, "session_end", SESSION_END_TIMEOUT).await;
+        }
         let kill_error = session.start_kill().err();
         session.finish_stopping(tokio::time::Instant::now() + STOP_TIMEOUT, kill_error).await?;
         self.sessions.remove(device_id);
@@ -147,7 +199,7 @@ impl SessionManager {
     #[allow(dead_code)]
     pub fn close_all_sync(&mut self) {
         for session in self.sessions.values_mut() {
-            session.begin_stopping();
+            let _ = session.begin_stopping();
             let _ = session.start_kill();
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
@@ -172,9 +224,21 @@ impl SessionManager {
 
 pub async fn shutdown_all_sessions(state: &Arc<Mutex<SessionManager>>) -> Result<(), String> {
     let mut manager = state.lock().await;
+    let mut notifications = JoinSet::new();
+    for session in manager.sessions.values_mut() {
+        if let Some((port, passcode)) = session.begin_stopping() {
+            notifications.spawn(async move {
+                send_host_action(port, &passcode, "session_end", SESSION_END_TIMEOUT).await
+            });
+        }
+    }
+    let _ = tokio::time::timeout(SESSION_END_TIMEOUT, async {
+        while notifications.join_next().await.is_some() {}
+    }).await;
+    notifications.abort_all();
+
     let mut kill_errors = HashMap::new();
     for (device_id, session) in &mut manager.sessions {
-        session.begin_stopping();
         if let Err(error) = session.start_kill() {
             kill_errors.insert(device_id.clone(), error);
         }
@@ -207,8 +271,8 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
         };
         let should_stop = match &session.phase {
             SessionPhase::Starting(cancel_tx) => cancel_tx.is_closed(),
-            SessionPhase::Active(_, task) => {
-                task.is_finished()
+            SessionPhase::Active { proxy_task, .. } => {
+                proxy_task.is_finished()
                     || !matches!(session.easytier_child.as_mut().map(Child::try_wait), Some(Ok(None)))
             }
             SessionPhase::Stopping(_) => true,
@@ -217,6 +281,16 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
             return;
         }
     }
+}
+
+async fn send_host_action(port: u16, passcode: &str, action: &str, timeout: Duration) -> bool {
+    let Ok(client) = build_direct_http_client(timeout) else {
+        return false;
+    };
+    let ts = unix_now();
+    let sig = sign_host_action(passcode, action, ts);
+    let url = format!("http://127.0.0.1:{port}/api/host-action?action={action}&ts={ts}&sig={sig}");
+    client.get(url).send().await.is_ok_and(|response| response.status().is_success())
 }
 
 #[derive(Debug)]
@@ -523,11 +597,11 @@ pub async fn connect_to_remote(
             (hs, https, media)
         };
         let hs = wait_for_remote_handshake(session_state, device_id, generation, fwd_hs, passcode).await?;
-        Ok((hs, fwd_https, fwd_media_udp))
+        Ok((hs, fwd_hs, fwd_https, fwd_media_udp))
     };
 
     let connect = async {
-        let (hs, fwd_https, fwd_media_udp) = tokio::select! {
+        let (hs, fwd_hs, fwd_https, fwd_media_udp) = tokio::select! {
             biased;
             _ = &mut cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
             result = open_session => result,
@@ -541,33 +615,51 @@ pub async fn connect_to_remote(
         let session = manager.session_mut(device_id, generation)
             .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
             .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
-        let label = format!("session-{device_id}-{generation}");
-        let (local_port, proxy_task) = start_tls_loopback_proxy(
-            app.clone(),
-            label.clone(),
-            device_id,
-            fwd_https,
-            expected_sha256,
+        let (ipv4, ipv6) = bind_loopback_listeners(device_id)
+            .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
+        let local_port = ipv4.local_addr().map_err(|e| e.to_string())?.port();
+        let raw_pin = hs.access_pin.trim();
+        let safe_pin = if raw_pin.len() == 6 && raw_pin.bytes().all(|c| c.is_ascii_digit()) {
+            raw_pin
+        } else {
+            ""
+        };
+        let window_token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
+        let meta = Arc::new(SessionProxyMeta {
+            device_id: device_id.to_owned(),
+            generation,
+            passcode: passcode.to_owned(),
+            hostname: hs.hostname.clone(),
+            local_port,
+            fwd_hs,
+            stream_settings_json: Value::Object(cfg.stream_settings.to_moonlight_json()).to_string(),
+            stream_context: json!({
+                "safePin": safe_pin,
+                "mediaPort": fwd_media_udp,
+                "hostName": hs.hostname,
+                "remoteOs": hs.os,
+                "certSha256": hex::encode(expected_sha256),
+                "defaultPrivacyMode": cfg.default_privacy_mode,
+                "inputPermissionOk": hs.input_permission_ok,
+                "virtualDisplayReady": hs.virtual_display_ready,
+                "origin": format!("http://localhost:{local_port}"),
+                "windowToken": window_token,
+            }),
+            window_token,
+            session_state: Arc::clone(session_state),
+        });
+        let label = meta.primary_label();
+        let local_url = meta.local_url();
+        let proxy_task = start_tls_loopback_proxy(
+            app.clone(), meta.clone(), (ipv4, ipv6), fwd_https, expected_sha256,
         )?;
-        let local_url = format!("http://localhost:{local_port}");
         let open_window = || {
-            let raw_pin = hs.access_pin.trim();
-            let safe_pin = if raw_pin.len() == 6 && raw_pin.bytes().all(|c| c.is_ascii_digit()) {
-                raw_pin
-            } else {
-                ""
-            };
-            let stream_settings_json = Value::Object(cfg.stream_settings.to_moonlight_json()).to_string();
-            let host_display_json = Value::String(hs.hostname.clone()).to_string();
             let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
-            let init_js = build_direct_stream_init_js(
-                safe_pin, fwd_media_udp, &stream_settings_json, &host_display_json,
-            );
             WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
                 .title(format!("HomeLook 远控 — {}", hs.hostname))
                 .inner_size(1280.0, 800.0)
                 .resizable(true)
-                .initialization_script(&init_js)
+                .initialization_script(&meta.init_script(&label))
                 .build()
                 .map_err(|e| format!("打开控屏窗口失败: {e}"))
         };
@@ -594,7 +686,14 @@ pub async fn connect_to_remote(
                 });
             }
         });
-        session.phase = SessionPhase::Active(win, proxy_task);
+        session.phase = SessionPhase::Active {
+            primary_window: win,
+            split_windows: HashMap::new(),
+            failed_split_window: None,
+            proxy_task,
+            end_lock_meta: (fwd_hs, passcode.to_owned()),
+            end_notified: AtomicBool::new(false),
+        };
         Ok((hs, label, local_url))
     };
 
@@ -615,22 +714,36 @@ pub async fn connect_to_remote(
     Ok(ConnectResult { label, hostname: hs.hostname, access_pin: hs.access_pin, local_url })
 }
 
-fn build_direct_stream_init_js(
-    safe_pin: &str,
-    fwd_media_udp: u16,
-    stream_settings_json: &str,
-    host_display_json: &str,
-) -> String {
+fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) -> String {
     format!(
         r###"(function() {{
+  const ctx = {hl_ctx_json};
+  if (location.origin !== ctx.origin || window.top !== window) return;
   window.__HOMELOOK_PROXY__ = true;
+  const params = new URLSearchParams(location.search);
+  const targetDisplayId = params.get("hl_display");
+  const targetSlot = Number(params.get("hl_slot"));
+  const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
+  let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode && ctx.virtualDisplayReady);
+  let splitOpen = false;
+  let openingSplit = false;
+  let splitFailed = false;
+  let onSplitFailure;
   try {{
     localStorage.setItem("mw_self_stream_warn", "off");
-    const desired = {stream_settings_json};
-    localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
+    if (!isSplitWindow) {{
+      const desired = {stream_settings_json};
+      desired.others_off = privacyModeActive;
+      localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
+      if (ctx.certSha256) {{
+        const previous = localStorage.getItem("mw-hl-cert");
+        if (previous && previous !== ctx.certSha256) localStorage.removeItem("mw-hl-bind:mw-bind-v1");
+        localStorage.setItem("mw-hl-cert", ctx.certSha256);
+      }}
+    }}
   }} catch (_) {{}}
 
-  const mediaPort = {fwd_media_udp};
+  const mediaPort = ctx.mediaPort;
   if (mediaPort > 0 && typeof RTCPeerConnection === "function") {{
     const proto = RTCPeerConnection.prototype;
     const origAdd = proto.addIceCandidate;
@@ -652,16 +765,63 @@ fn build_direct_stream_init_js(
     }};
   }}
 
-  const safePin = "{safe_pin}";
-  const hostName = {host_display_json};
+  const {{ safePin, hostName }} = ctx;
 
-  function postWindowAction(action) {{
+  function postWindowAction(action, fields = {{}}) {{
     return fetch("/__homelook__/window", {{
       method: "POST",
-      headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify({{ action }})
+      headers: {{ "Content-Type": "application/json", "X-HomeLook-Window": ctx.windowToken }},
+      body: JSON.stringify({{ ...fields, action, windowLabel: ctx.windowLabel }})
     }}).then(r => r.json()).catch(() => null);
   }}
+
+  async function refreshSplitStatus() {{
+    const result = await postWindowAction("split_status");
+    if (typeof result?.open === "boolean") splitOpen = result.open;
+    return splitOpen;
+  }}
+
+  window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {{
+    const launch = backend.launchApp;
+    backend.launchApp = async function(host, id, settings = {{}}) {{
+      if (isSplitWindow) {{
+        if (splitFailed) return {{ status: "dual_unavailable" }};
+        const result = await launch.call(this, host, id, {{
+          ...settings, standby: true, session_slot: 1,
+          client_uniqueid: backend.clientUniqueIdForSlot(1), others_off: false
+        }});
+        if (result?.status === "dual_unavailable") {{
+          splitFailed = true;
+          void postWindowAction("split_failed");
+          onSplitFailure?.();
+        }}
+        return result;
+      }}
+      if (splitOpen && await refreshSplitStatus()) {{
+        settings = {{
+          ...settings, standby: true, session_slot: 0,
+          client_uniqueid: backend.clientUniqueIdForSlot(0), others_off: false
+        }};
+      }}
+      return launch.call(this, host, id, settings);
+    }};
+    if (!isSplitWindow) return;
+
+    const quit = backend.quitApp;
+    backend.quitApp = function(host, settings = {{}}) {{
+      if (splitFailed) return Promise.resolve();
+      return quit.call(this, host, {{
+        ...settings, session_slot: 1, client_uniqueid: backend.clientUniqueIdForSlot(1)
+      }});
+    }};
+    const beaconBodies = backend.quitBeaconBodies;
+    if (typeof beaconBodies === "function") {{
+      backend.quitBeaconBodies = function(...args) {{
+        if (splitFailed) return [];
+        return beaconBodies.apply(this, args).filter(body => body && body.session_slot === 1);
+      }};
+    }}
+  }};
 
   function initShell() {{
     if (document.getElementById("homelook-veil")) return;
@@ -690,17 +850,69 @@ fn build_direct_stream_init_js(
       <div id="homelook-capsule">
         <span class="hl-cap-host" id="hl-cap-host"></span>
         <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-lock">锁屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-clip">剪贴板</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-sound">声音</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-stats">统计</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-mini">小窗</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
         <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
-      </div>`;
+      </div>
+      <div id="hl-perm-banner" role="status" hidden>
+        对方 Mac 未开启「辅助功能」权限，鼠标键盘暂不可控 — 请在 Mac 端 HomeLook 点击「开启辅助功能」
+        <button type="button" id="hl-perm-close" aria-label="关闭权限提示">×</button>
+      </div>
+      <div id="hl-toast" role="status" hidden></div>`;
     document.body.appendChild(zone);
     document.getElementById("hl-cap-host").textContent = hostName;
 
+    const privacyButton = document.getElementById("hl-cap-privacy");
+    const splitButton = document.getElementById("hl-cap-split");
+    const permBanner = document.getElementById("hl-perm-banner");
+    const toast = document.getElementById("hl-toast");
+    privacyButton.hidden = isSplitWindow;
+    document.getElementById("hl-cap-cad").hidden = ctx.remoteOs === "macos";
+    let permDismissed = false;
+    document.getElementById("hl-perm-close").onclick = () => {{
+      permDismissed = true;
+      permBanner.hidden = true;
+    }};
+    let toastTimer;
+    function showToast(text) {{
+      toast.textContent = text;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {{ toast.hidden = true; }}, 2200);
+    }}
+    function refreshPermissionBanner(app) {{
+      const currentHost = app?.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
+      const permission = app?._selectedHost?.nativeDisplay?.input_permission
+        ?? currentHost?.nativeDisplay?.input_permission
+        ?? app?._lastStreamHost?.nativeDisplay?.input_permission;
+      if (permission === true) permDismissed = false;
+      permBanner.hidden = permDismissed || !(permission === false
+        || (permission !== true && ctx.remoteOs === "macos" && ctx.inputPermissionOk === false));
+    }}
+    function refreshPrivacyButton() {{
+      privacyButton.classList.toggle("is-active", privacyModeActive);
+      privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
+    }}
+    function setOthersOff(app, enabled) {{
+      try {{
+        const settings = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
+        settings.others_off = Boolean(enabled);
+        localStorage.setItem("mw-streaming-settings", JSON.stringify(settings));
+      }} catch (_) {{}}
+      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = Boolean(enabled);
+      refreshPrivacyButton();
+    }}
 
+    let lastPhysicalDisplayId = null;
+    let splitDisplayId = null;
+    let nextSplitPoll = 0;
     const nativeHostUuid = "moonlightweb-native-host";
     const launchTimeout = 30000;
     const connectTimeout = 25000;
@@ -727,7 +939,10 @@ fn build_direct_stream_init_js(
     let reconnectViewCount = 0;
     let launchEpoch = 0;
     let lastLaunchEpoch = 0;
+    let pendingSwitch = null;
     const guardedApps = new WeakSet();
+    refreshPrivacyButton();
+    refreshPermissionBanner(window.__HOMELOOK_APP__);
 
     function showVeil(title, sub, showErrorActions) {{
       const t = document.getElementById("hl-veil-title");
@@ -762,12 +977,11 @@ fn build_direct_stream_init_js(
           if (hostCard && hostCard.getAttribute("data-uuid") !== nativeHostUuid) continue;
           const id = el.getAttribute("data-app-id");
           if (!id) continue;
-          if (Array.isArray(models) && models.length) {{
-            const model = models.find(a => String(a.id) === String(id));
-            if (model && (!model.device || model.isHostApp)) continue;
-          }}
+          const model = Array.isArray(models) ? models.find(a => String(a.id) === String(id)) : null;
+          if (model && ((!model.device && !model.isMadeForStream) || model.isHostApp)) continue;
           const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
-          const virtual = /virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name);
+          const virtual = Boolean(model?.isMadeForStream || model?.device?.key === "moonlightweb-virtual-display"
+            || model?.device?.virtual === true || /virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name));
           if (el.querySelector(".app-card-image img")) continue;
           if (!el.querySelector(".app-card-image--host") && !virtual) continue;
           displays.push({{ id, label: name || "屏幕", virtual, el }});
@@ -780,6 +994,7 @@ fn build_direct_stream_init_js(
     function refreshScreenButton() {{
       const btn = document.getElementById("hl-cap-screen");
       if (!btn) return;
+      splitButton.style.display = !isSplitWindow && cachedDisplays.length >= 2 ? "inline-flex" : "none";
       if (cachedDisplays.length > 1) {{
         btn.style.display = "inline-flex";
         btn.textContent = "切屏 (" + (currentDisplayIdx + 1) + "/" + cachedDisplays.length + ")";
@@ -837,6 +1052,15 @@ fn build_direct_stream_init_js(
           return isCurrent() ? result : null;
         }};
       }}
+      const seamless = app._seamlessRelaunch;
+      if (typeof seamless === "function") {{
+        app._seamlessRelaunch = function(index) {{
+          if ((isSplitWindow || splitOpen || openingSplit) && typeof app._relaunchTransport === "function") {{
+            return app._relaunchTransport(index);
+          }}
+          return seamless.call(this, index);
+        }};
+      }}
     }}
 
     async function stopStream(app) {{
@@ -872,11 +1096,18 @@ fn build_direct_stream_init_js(
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
       reconnectViewCount = 0;
+      if (!display.virtual) lastPhysicalDisplayId = display.id;
       showVeil("正在开启桌面画面", display.label, false);
       display.el.click();
     }}
 
     function recoverDisplay(app, now) {{
+      if (isSplitWindow) {{
+        clearInterval(loop);
+        showVeil("无法建立分屏画面", "请检查网络后重试", true);
+        stopForRecovery(app);
+        return;
+      }}
       const cards = queryDisplayCards(app);
       const next = (cards.length ? cards : cachedDisplays)
         .find(card => card.virtual && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
@@ -891,17 +1122,141 @@ fn build_direct_stream_init_js(
       stopForRecovery(app);
     }}
 
-    document.getElementById("hl-cap-screen").onclick = () => {{
-      const app = window.__HOMELOOK_APP__;
-      if (app?.state !== "streaming" || cachedDisplays.length < 2 || switchingScreen) return;
-      const next = cachedDisplays[(currentDisplayIdx + 1) % cachedDisplays.length];
+    function fastSwitchDisplay(app, nextCard, forceInPlace = false) {{
+      const nextModel = (app?._selectedHost?.apps || app?._lastStreamHost?.apps)
+        ?.find(a => String(a.id) === String(nextCard.id))
+        || app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps?.find(a => String(a.id) === String(nextCard.id));
+      function applyLaunchOverrides() {{
+        lastLaunchEpoch = ++launchEpoch;
+        app._lastStreamApp = nextModel;
+        if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = privacyModeActive;
+        currentDisplayIdx = cachedDisplays.findIndex(card => card.id === nextCard.id);
+        refreshScreenButton();
+      }}
+
+      const index = app._transportIndex || 0;
+      if (!forceInPlace && !isSplitWindow && !splitOpen && !openingSplit
+          && app.state === "streaming" && app._dualSupported !== false
+          && typeof app._seamlessRelaunch === "function"
+          && !app._standbyView && !app._standbyLaunching && nextModel) {{
+        pendingSwitch = {{ view: app.streamView, app: app._lastStreamApp, index: currentDisplayIdx }};
+        applyLaunchOverrides();
+        showToast("正在切换至 " + nextCard.label);
+        void Promise.resolve(app._seamlessRelaunch(index)).catch(() => {{
+          if (pendingSwitch && app.state === "streaming") fastSwitchDisplay(app, nextCard, true);
+        }});
+        return;
+      }}
+      if (app.state === "streaming" && typeof app._relaunchTransport === "function" && nextModel) {{
+        pendingSwitch = null;
+        switchingScreen = true;
+        launchAttemptAt = relaunchStartedAt = Date.now();
+        applyLaunchOverrides();
+        showToast("正在切换至 " + nextCard.label);
+        void app._relaunchTransport(index);
+        return;
+      }}
       switchingScreen = true;
       launchAttemptAt = Date.now();
       fallbackAttemptAt = 0;
       triedDisplayIds.clear();
-      queuedDisplayId = next.id;
-      showVeil("正在切换屏幕", next.label, false);
+      queuedDisplayId = nextCard.id;
+      showVeil("正在切换屏幕", nextCard.label, false);
       stopForRecovery(app);
+    }}
+
+    function canSwitch(app) {{
+      return app?.state === "streaming" && !switchingScreen && !pendingSwitch
+        && !app._relaunching && !app._standbyView && !app._standbyLaunching;
+    }}
+
+    document.getElementById("hl-cap-screen").onclick = async () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (!canSwitch(app) || cachedDisplays.length < 2 || openingSplit) return;
+      if (privacyModeActive) return showToast("关闭隐私屏后即可切屏");
+      if (splitOpen) await refreshSplitStatus();
+      if (!canSwitch(app) || openingSplit || privacyModeActive) return;
+      fastSwitchDisplay(app, cachedDisplays[(currentDisplayIdx + 1) % cachedDisplays.length]);
+    }};
+
+    splitButton.onclick = async () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (isSplitWindow || openingSplit || !canSwitch(app) || cachedDisplays.length < 2) return;
+      if (privacyModeActive) return showToast("关闭隐私屏后即可分屏");
+      openingSplit = true;
+      try {{
+        await refreshSplitStatus();
+        const display = (splitOpen && cachedDisplays.find(card => card.id === splitDisplayId))
+          || cachedDisplays.find((_, index) => index !== currentDisplayIdx);
+        if (!splitOpen && app._activeSlot === 1) {{
+          // The upstream seamless switch can leave the primary on slot 1.
+          // Move it back before reserving slot 1 for the second window.
+          await app._relaunchTransport?.(app._transportIndex || 0);
+          if (app.state !== "streaming" || app._activeSlot !== 0) {{
+            showToast("当前画面无法开启分屏");
+            return;
+          }}
+        }}
+        const result = await postWindowAction("open_split", {{ display_id: display.id, display_name: display.label }});
+        if (result?.ok) {{
+          splitOpen = true;
+          splitDisplayId = display.id;
+        }} else {{
+          showToast(result?.split_busy ? "请先关闭当前分屏窗口" : "无法打开分屏窗口");
+        }}
+      }} catch (_) {{
+        showToast("无法打开分屏窗口");
+      }} finally {{
+        openingSplit = false;
+      }}
+    }};
+
+    privacyButton.onclick = async () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (isSplitWindow) return;
+      if (splitOpen && !openingSplit) await refreshSplitStatus();
+      if (splitOpen || openingSplit) {{
+        showToast("关闭分屏窗口后即可开启隐私屏");
+        return;
+      }}
+      if (!canSwitch(app)) return;
+      const updated = queryDisplayCards(app);
+      let cards = updated.length ? updated : cachedDisplays;
+      let target;
+      if (!privacyModeActive) {{
+        target = cards.find(card => card.virtual);
+        if (!target) return showToast("当前被控端未检测到虚拟显示器，无法开启隐私屏");
+        const current = cachedDisplays[currentDisplayIdx];
+        if (current && !current.virtual) lastPhysicalDisplayId = current.id;
+      }} else {{
+        // A powered-off physical display may be absent from the latest list.
+        cards = [...cards, ...cachedDisplays.filter(card => !cards.some(next => next.id === card.id))];
+        target = cards.find(card => card.id === lastPhysicalDisplayId && !card.virtual)
+          || cards.find(card => !card.virtual) || cards[0];
+        if (!target) return;
+      }}
+      cachedDisplays = cards;
+      privacyModeActive = !privacyModeActive;
+      setOthersOff(app, privacyModeActive);
+      fastSwitchDisplay(app, target, true);
+    }};
+
+    document.getElementById("hl-cap-lock").onclick = async () => {{
+      const result = await postWindowAction("lock_remote");
+      showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
+    }};
+
+    document.getElementById("hl-cap-clip").onclick = async () => {{
+      const sv = window.__HOMELOOK_APP__?.streamView;
+      if (!sv?._clipboardEnabled || typeof sv.webrtc?.send !== "function") {{
+        return showToast("当前连接未启用剪贴板");
+      }}
+      const result = await postWindowAction("read_clipboard");
+      if (!result?.ok) return showToast("读取本地剪贴板失败");
+      if (!result.text) return showToast("本地剪贴板没有文本");
+      if (sv !== window.__HOMELOOK_APP__?.streamView) return;
+      sv.webrtc.send({{ type: "clipboardpaste", text: result.text, injectCtrl: true }});
+      sv._refocusCapture?.();
     }};
 
     document.getElementById("hl-cap-sound").onclick = () => {{
@@ -963,12 +1318,35 @@ fn build_direct_stream_init_js(
       await postWindowAction("close");
     }};
 
-const loop = setInterval(() => {{
+    const loop = setInterval(() => {{
       const now = Date.now();
       const app = window.__HOMELOOK_APP__;
       const isStreaming = app?.state === "streaming";
       const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
       const view = app?.streamView;
+      refreshPermissionBanner(app);
+      if (app) installLaunchGuards(app);
+      if (splitOpen && !openingSplit && now >= nextSplitPoll) {{
+        nextSplitPoll = now + 1000;
+        void refreshSplitStatus();
+      }}
+      if (view && !view._hlClipHooked && typeof view._applyHostClipboard === "function") {{
+        view._hlClipHooked = true;
+        const apply = view._applyHostClipboard.bind(view);
+        view._applyHostClipboard = text => {{
+          void postWindowAction("write_clipboard", {{ text }});
+          return apply(text);
+        }};
+      }}
+      if (pendingSwitch && !app?._standbyLaunching && !app?._standbyView && !app?._relaunching) {{
+        if (view === pendingSwitch.view) {{
+          app._lastStreamApp = pendingSwitch.app;
+          currentDisplayIdx = pendingSwitch.index;
+          refreshScreenButton();
+          showToast("切屏失败");
+        }}
+        pendingSwitch = null;
+      }}
       const video = view?.videoEl;
       const hasLiveFrame = isStreaming && queuedDisplayId === null && view && view !== ignoredView
         && (view._firstFrameRendered === true
@@ -996,8 +1374,6 @@ const loop = setInterval(() => {{
           pinSubmitted = true;
         }}
       }}
-      if (app) installLaunchGuards(app);
-
       if (queuedDisplayId !== null) {{
         if (inDisplayList && !stoppingStream) {{
           const cards = queryDisplayCards(app);
@@ -1053,8 +1429,19 @@ const loop = setInterval(() => {{
         }}
         if (!displayListEnteredAt) displayListEnteredAt = now;
         const cards = queryDisplayCards(app);
-        if (cards.length) {{
-          launchDisplay(cards, cards[0], now);
+        let display = isSplitWindow ? cards.find(card => String(card.id) === targetDisplayId) : cards[0];
+        if (display && privacyModeActive) {{
+          const virtual = cards.find(card => card.virtual);
+          if (virtual) {{
+            lastPhysicalDisplayId = cards.find(card => !card.virtual)?.id ?? null;
+            display = virtual;
+          }} else {{
+            privacyModeActive = false;
+            setOthersOff(app, false);
+          }}
+        }}
+        if (display) {{
+          launchDisplay(cards, display, now);
         }} else if (now - displayListEnteredAt >= 15000) {{
           clearInterval(loop);
           showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
@@ -1071,6 +1458,12 @@ const loop = setInterval(() => {{
       }}
     }}, 180);
 
+    onSplitFailure = () => {{
+      clearInterval(loop);
+      document.getElementById("hl-btn-retry").hidden = true;
+      showVeil("无法开启分屏", "被控端当前仅允许单路画面，无法开启分屏", true);
+    }};
+    if (splitFailed) onSplitFailure();
   }}
 
   if (document.readyState === "loading") {{
@@ -1084,11 +1477,11 @@ const loop = setInterval(() => {{
 
 fn start_tls_loopback_proxy(
     app: AppHandle,
-    win_label: String,
-    device_id: &str,
+    meta: Arc<SessionProxyMeta>,
+    (ipv4, ipv6): (TcpListener, Option<TcpListener>),
     upstream_port: u16,
     expected_sha256: [u8; 32],
-) -> Result<(u16, JoinHandle<()>), String> {
+) -> Result<JoinHandle<()>, String> {
     let verifier = Arc::new(PinnedSha256Verifier { expected_sha256 });
     let tls_cfg_http = rustls::ClientConfig::builder()
         .dangerous()
@@ -1110,11 +1503,7 @@ fn start_tls_loopback_proxy(
         .build()
         .map_err(|e| format!("初始化本地 HTTP 连接池失败: {e}"))?;
 
-    let (ipv4, ipv6) = bind_loopback_listeners(device_id)
-        .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
-    let local_port = ipv4.local_addr().map_err(|e| e.to_string())?.port();
-
-    let handle = tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let connector = TlsConnector::from(tls_cfg_ws);
         let mut clients = JoinSet::new();
         loop {
@@ -1136,7 +1525,7 @@ fn start_tls_loopback_proxy(
             let hc = http_client.clone();
             let conn = connector.clone();
             let app_c = app.clone();
-            let lbl_c = win_label.clone();
+            let meta_c = Arc::clone(&meta);
             clients.spawn(async move {
                 let _ = handle_proxy_client(
                     client_sock,
@@ -1145,14 +1534,12 @@ fn start_tls_loopback_proxy(
                     "127.0.0.1",
                     upstream_port,
                     app_c,
-                    lbl_c,
+                    meta_c,
                 )
                 .await;
             });
         }
-    });
-
-    Ok((local_port, handle))
+    }))
 }
 
 async fn handle_proxy_client(
@@ -1162,7 +1549,7 @@ async fn handle_proxy_client(
     upstream_host: &str,
     upstream_port: u16,
     app: AppHandle,
-    win_label: String,
+    meta: Arc<SessionProxyMeta>,
 ) -> Result<(), String> {
     let mut carry: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -1268,6 +1655,18 @@ async fn handle_proxy_client(
             return Ok(());
         }
 
+        let path_only = target_path.split('?').next().unwrap_or(target_path);
+        let is_window_control = path_only == WINDOW_CONTROL_PATH;
+        if is_window_control && (!method_str.eq_ignore_ascii_case("POST")
+            || content_len > MAX_CLIPBOARD_BYTES * 6 + 4096
+            || !raw_headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("X-HomeLook-Window") && *value == meta.window_token
+            }))
+        {
+            client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await.map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         while carry.len() < content_len {
             let n = tokio::time::timeout(Duration::from_secs(15), client.read(&mut tmp))
                 .await
@@ -1286,10 +1685,14 @@ async fn handle_proxy_client(
 
         let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
             .unwrap_or(reqwest::Method::GET);
-        let path_only = target_path.split('?').next().unwrap_or(target_path);
-
-        if path_only == "/__homelook__/window" && method_str.eq_ignore_ascii_case("POST") {
-            let resp_json = handle_window_control_action(&app, &win_label, &req_body);
+        if is_window_control {
+            let resp_json = match serde_json::from_slice::<Value>(&req_body) {
+                Ok(body) => {
+                    let win_label = body["windowLabel"].as_str().unwrap_or_default();
+                    handle_window_control_action(&app, win_label, &meta, &body).await
+                }
+                Err(_) => json!({ "ok": false }),
+            };
             let body_str = resp_json.to_string();
             let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
             let out = format!(
@@ -1429,15 +1832,125 @@ async fn handle_proxy_client(
     }
 }
 
-fn handle_window_control_action(app: &AppHandle, win_label: &str, raw_body: &[u8]) -> Value {
-    let action = serde_json::from_slice::<Value>(raw_body)
-        .ok()
-        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
-        .unwrap_or_default();
-    let Some(win) = app.get_webview_window(win_label) else {
-        return serde_json::json!({ "ok": false });
+fn encode_uri_component(value: &str) -> String {
+    use std::fmt::Write;
+
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn open_split_window(
+    app: &AppHandle,
+    meta: &SessionProxyMeta,
+    display_id: &str,
+    display_name: &str,
+) -> Result<WebviewWindow, String> {
+    let url = url::Url::parse(&format!(
+        "{}/?hl_display={}&hl_slot=1",
+        meta.local_url(), encode_uri_component(display_id),
+    )).map_err(|error| error.to_string())?;
+    let label = format!("{}-split-{:016x}", meta.primary_label(), rand::random::<u64>());
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title(format!("HomeLook 分屏 — {} ({display_name})", meta.hostname))
+        .inner_size(1100.0, 720.0)
+        .resizable(true)
+        .initialization_script(&meta.init_script(&label))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let state = Arc::downgrade(&meta.session_state);
+    let generation = meta.generation;
+    let device_id = meta.device_id.clone();
+    let display_id = display_id.to_owned();
+    win.on_window_event(move |event| {
+        if !matches!(event, WindowEvent::Destroyed) {
+            return;
+        }
+        let Some(state) = state.upgrade() else { return };
+        let (device_id, display_id, label) = (device_id.clone(), display_id.clone(), label.clone());
+        tauri::async_runtime::spawn(async move {
+            let mut manager = state.lock().await;
+            if let Some(SessionHandle {
+                phase: SessionPhase::Active { split_windows, failed_split_window, .. },
+                ..
+            }) = manager.session_mut(&device_id, generation) {
+                if split_windows.get(&display_id).is_some_and(|win| win.label() == label) {
+                    split_windows.remove(&display_id);
+                }
+                if failed_split_window.as_ref().is_some_and(|win| win.label() == label) {
+                    *failed_split_window = None;
+                }
+            }
+        });
+    });
+    Ok(win)
+}
+
+async fn handle_window_control_action(
+    app: &AppHandle,
+    win_label: &str,
+    meta: &SessionProxyMeta,
+    body: &Value,
+) -> Value {
+    let action = body["action"].as_str().unwrap_or_default();
+    let (win, is_split) = {
+        let mut manager = meta.session_state.lock().await;
+        let Some(SessionHandle {
+            phase: SessionPhase::Active { primary_window, split_windows, failed_split_window, .. },
+            ..
+        }) = manager.session_mut(&meta.device_id, meta.generation) else {
+            return json!({ "ok": false });
+        };
+        if win_label == primary_window.label() {
+            match action {
+                "split_status" => return json!({ "ok": true, "open": !split_windows.is_empty() }),
+                "open_split" => {
+                    let Some(display_id) = body["display_id"].as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 256) else {
+                        return json!({ "ok": false });
+                    };
+                    if let Some(existing) = split_windows.get(display_id) {
+                        let _ = existing.set_focus();
+                        return json!({ "ok": true, "reused": true });
+                    }
+                    if !split_windows.is_empty() {
+                        return json!({ "ok": false, "split_busy": true });
+                    }
+                    if let Some(failed) = failed_split_window.take() {
+                        let _ = failed.close();
+                    }
+                    let name: String = body["display_name"].as_str()
+                        .unwrap_or("屏幕").chars().take(128).collect();
+                    return match open_split_window(app, meta, display_id, &name) {
+                        Ok(window) => {
+                            split_windows.insert(display_id.to_owned(), window);
+                            json!({ "ok": true, "reused": false })
+                        }
+                        Err(_) => json!({ "ok": false }),
+                    };
+                }
+                _ => (primary_window.clone(), false),
+            }
+        } else if let Some((id, window)) = split_windows.iter().find(|(_, win)| win.label() == win_label) {
+            if action == "split_failed" {
+                let id = id.clone();
+                *failed_split_window = split_windows.remove(&id);
+                return json!({ "ok": true });
+            }
+            (window.clone(), true)
+        } else if let Some(window) = failed_split_window.as_ref().filter(|win| win.label() == win_label) {
+            (window.clone(), true)
+        } else {
+            return json!({ "ok": false });
+        }
     };
-    match action.as_str() {
+    match action {
         "close" => {
             let _ = win.close();
             serde_json::json!({ "ok": true })
@@ -1458,13 +1971,191 @@ fn handle_window_control_action(app: &AppHandle, win_label: &str, raw_body: &[u8
                 let _ = win.set_always_on_top(true);
             } else {
                 let _ = win.set_always_on_top(false);
-                let _ = win.set_size(LogicalSize::new(1280.0_f64, 800.0_f64));
+                let (width, height) = if is_split { (1100.0, 720.0) } else { (1280.0, 800.0) };
+                let _ = win.set_size(LogicalSize::new(width, height));
                 let _ = win.center();
             }
             serde_json::json!({ "ok": true, "mini": next_mini, "fullscreen": false })
         }
-        _ => serde_json::json!({ "ok": false }),
+        "lock_remote" => {
+            let ok = send_host_action(meta.fwd_hs, &meta.passcode, "lock_screen", Duration::from_secs(3)).await;
+            json!({ "ok": ok })
+        }
+        "write_clipboard" => {
+            let Some(text) = body["text"].as_str().filter(|text| text.len() <= MAX_CLIPBOARD_BYTES) else {
+                return json!({ "ok": false });
+            };
+            json!({ "ok": write_clipboard(&win, text).await })
+        }
+        "read_clipboard" => match read_clipboard().await {
+            Some(text) => json!({ "ok": true, "text": text }),
+            None => json!({ "ok": false, "text": "" }),
+        },
+        _ => json!({ "ok": false }),
     }
+}
+
+#[cfg(windows)]
+async fn write_clipboard(window: &WebviewWindow, text: &str) -> bool {
+    let owner = match window.hwnd() {
+        Ok(hwnd) => hwnd.0 as usize,
+        Err(_) => return false,
+    };
+    let text = text.to_owned();
+    tokio::task::spawn_blocking(move || windows_clipboard::write(owner, &text))
+        .await.unwrap_or(false)
+}
+
+#[cfg(windows)]
+async fn read_clipboard() -> Option<String> {
+    tokio::task::spawn_blocking(windows_clipboard::read).await.ok().flatten()
+}
+
+#[cfg(windows)]
+mod windows_clipboard {
+    use super::MAX_CLIPBOARD_BYTES;
+    use std::{ffi::c_void, ptr, thread, time::Duration};
+
+    type Handle = *mut c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: Handle) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, memory: Handle) -> Handle;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(format: u32) -> Handle;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, size: usize) -> Handle;
+        fn GlobalSize(memory: Handle) -> usize;
+        fn GlobalLock(memory: Handle) -> Handle;
+        fn GlobalUnlock(memory: Handle) -> i32;
+        fn GlobalFree(memory: Handle) -> Handle;
+    }
+
+    struct Clipboard;
+
+    impl Clipboard {
+        fn open(owner: Handle) -> Option<Self> {
+            for attempt in 0..=3 {
+                if unsafe { OpenClipboard(owner) } != 0 {
+                    return Some(Self);
+                }
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    pub fn write(owner: usize, text: &str) -> bool {
+        if text.contains('\0') {
+            return false;
+        }
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * std::mem::size_of::<u16>());
+            if memory.is_null() {
+                return false;
+            }
+            let dest = GlobalLock(memory).cast::<u16>();
+            if !dest.is_null() {
+                ptr::copy_nonoverlapping(utf16.as_ptr(), dest, utf16.len());
+                GlobalUnlock(memory);
+                if let Some(_clipboard) = Clipboard::open(owner as Handle) {
+                    if EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                        // SetClipboardData transfers ownership to the system.
+                        return true;
+                    }
+                }
+            }
+            GlobalFree(memory);
+            false
+        }
+    }
+
+    pub fn read() -> Option<String> {
+        let _clipboard = Clipboard::open(ptr::null_mut())?;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return Some(String::new());
+            }
+            let memory = GetClipboardData(CF_UNICODETEXT);
+            if memory.is_null() {
+                return None;
+            }
+            let len = (GlobalSize(memory) / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_BYTES + 1);
+            let text = GlobalLock(memory).cast::<u16>();
+            if text.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(text, len);
+            let value = units.iter().position(|&unit| unit == 0)
+                .and_then(|end| String::from_utf16(&units[..end]).ok())
+                .filter(|text| text.len() <= MAX_CLIPBOARD_BYTES);
+            GlobalUnlock(memory);
+            value
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[cfg(target_os = "macos")]
+async fn write_clipboard(_window: &WebviewWindow, text: &str) -> bool {
+    tokio::time::timeout(CLIPBOARD_TIMEOUT, async {
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        child.wait().await.map(|status| status.success())
+    }).await.is_ok_and(|result| result.unwrap_or(false))
+}
+
+#[cfg(target_os = "macos")]
+async fn read_clipboard() -> Option<String> {
+    tokio::time::timeout(CLIPBOARD_TIMEOUT, async {
+        let mut child = Command::new("/usr/bin/pbpaste")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn().ok()?;
+        let mut bytes = Vec::new();
+        child.stdout.take()?.take((MAX_CLIPBOARD_BYTES + 1) as u64)
+            .read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > MAX_CLIPBOARD_BYTES || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }).await.ok().flatten()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+async fn write_clipboard(_window: &WebviewWindow, _text: &str) -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+async fn read_clipboard() -> Option<String> {
+    None
 }
 
 const HOMELOOK_DIRECT_CSS: &str = r#"<style id="homelook-direct-css">
@@ -1593,6 +2284,33 @@ html, body, #app, #main-content {
 #homelook-capsule-zone:hover .hl-capsule-handle {
   opacity: 0.15;
 }
+#homelook-capsule-zone [hidden], #homelook-veil [hidden] {
+  display: none !important;
+}
+#hl-perm-banner, #hl-toast {
+  margin-top: 6px;
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.92);
+  font-size: 12px;
+  text-align: center;
+}
+#hl-perm-banner {
+  color: #fde68a;
+  pointer-events: none;
+}
+#hl-perm-close {
+  margin-left: 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  pointer-events: auto;
+}
+#hl-toast {
+  pointer-events: none;
+}
 .hl-cap-host {
   font-size: 11px;
   font-weight: 600;
@@ -1636,6 +2354,77 @@ html, body, #app, #main-content {
 }
 </style></head>"#;
 
+fn rewrite_pairing_crypto(script: &str) -> String {
+    script
+        .replacen(
+            "export function onPlainLoopback(loc = globalThis.location) {",
+            "export function onPlainLoopback(loc = globalThis.location) { if (globalThis.__HOMELOOK_PROXY__) return false;",
+            1,
+        )
+        .replacen(
+            "crypto.subtle.generateKey(ALGORITHM, false, ['sign', 'verify'])",
+            "crypto.subtle.generateKey(ALGORITHM, Boolean(globalThis.__HOMELOOK_PROXY__), ['sign', 'verify'])",
+            1,
+        )
+        .replacen(
+            "function openDb() {",
+            "function openDb() {\n    if (globalThis.__HOMELOOK_PROXY__) return Promise.resolve({ __hlLocal: true, close() {} });",
+            1,
+        )
+        .replacen(
+            "function dbGet(db, key) {",
+            r#"function dbGet(db, key) {
+    if (db && db.__hlLocal) return (async () => {
+        const storageKey = 'mw-hl-bind:' + key;
+        const raw = localStorage.getItem(storageKey);
+        if (raw === null) return undefined;
+        try {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed?.spki !== 'string' || !parsed.spki) throw new Error('Missing SPKI');
+            const publicKeySpki = base64ToBytes(parsed.spki);
+            const privateKey = await crypto.subtle.importKey('jwk', parsed.jwk, ALGORITHM, true, ['sign']);
+            return { privateKey, publicKeySpki, hostPublicKey: parsed.hostPublicKey || null, hostId: parsed.hostId || null };
+        } catch (_) {
+            localStorage.removeItem(storageKey);
+            return undefined;
+        }
+    })();"#,
+            1,
+        )
+        .replacen(
+            "function dbPut(db, key, value) {",
+            r#"function dbPut(db, key, value) {
+    if (db && db.__hlLocal) return (async () => {
+        const storageKey = 'mw-hl-bind:' + key;
+        if (!value) {
+            localStorage.removeItem(storageKey);
+            return;
+        }
+        const jwk = await crypto.subtle.exportKey('jwk', value.privateKey);
+        localStorage.setItem(storageKey, JSON.stringify({
+            jwk, spki: bytesToBase64(value.publicKeySpki),
+            hostPublicKey: value.hostPublicKey || null, hostId: value.hostId || null
+        }));
+    })();"#,
+            1,
+        )
+        .replacen(
+            "if (!globalThis.crypto?.subtle || !globalThis.indexedDB)",
+            "if (!globalThis.crypto?.subtle || (!globalThis.indexedDB && !globalThis.__HOMELOOK_PROXY__))",
+            1,
+        )
+        .replacen(
+            "if (!hostPublicKeyBase64 || !globalThis.indexedDB)",
+            "if (!hostPublicKeyBase64 || (!globalThis.indexedDB && !globalThis.__HOMELOOK_PROXY__))",
+            1,
+        )
+        .replacen(
+            "if (onPlainLoopback() || !globalThis.indexedDB) return;",
+            "if (onPlainLoopback() || (!globalThis.indexedDB && !globalThis.__HOMELOOK_PROXY__)) return;",
+            1,
+        )
+}
+
 fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(raw).ok()?;
     match path_only {
@@ -1645,13 +2434,7 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             }
             Some(text.replace("</head>", HOMELOOK_DIRECT_CSS).into_bytes())
         }
-        "/js/util/pairingCrypto.js" => Some(
-            text.replace(
-                "export function onPlainLoopback(loc = globalThis.location) {",
-                "export function onPlainLoopback(loc = globalThis.location) { if (globalThis.__HOMELOOK_PROXY__) return false;",
-            )
-            .into_bytes(),
-        ),
+        "/js/util/pairingCrypto.js" => Some(rewrite_pairing_crypto(text).into_bytes()),
         "/js/app.js" => Some(
             text.replace(
                 "if (window.location.protocol === 'http:' && !this._plainHttpTv) {",
@@ -1663,11 +2446,11 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             )
             .replace(
                 "await BackendClient.quitApp(host.uuid, { session_slot: 0 });",
-                "if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: 0 }); }",
+                "if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0 }); }",
             )
             .replace(
                 "MoonlightApp.init();",
-                "window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();",
+                "window.__HOMELOOK_APP__ = MoonlightApp; window.__HOMELOOK_CONFIGURE_BACKEND__?.(BackendClient); MoonlightApp.init();",
             )
             .into_bytes(),
         ),
@@ -1718,7 +2501,7 @@ function deferred() {
 
 function setup({
   state = "app_list", hostUuid, appCards = cards, hostCards = cards,
-  apps = models, launch
+  apps = models, launch, search = "", context = {}, storage = new Map(), onAction
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
   const launches = [], actions = [], stopped = [];
@@ -1730,10 +2513,12 @@ function setup({
     return {
       style: {}, disabled: false, value: "",
       dispatchEvent() {},
+      setAttribute() {},
       classList: {
         names: new Set(),
         add(name) { this.names.add(name); },
-        remove(name) { this.names.delete(name); }
+        remove(name) { this.names.delete(name); },
+        toggle(name, enabled) { enabled ? this.add(name) : this.remove(name); }
       }
     };
   }
@@ -1787,8 +2572,18 @@ function setup({
       this.state = "app_list";
     }
   };
+  const window = { __HOMELOOK_APP__: app };
+  window.top = window;
+  const initScript = initTemplate.replace(defaultContext, () =>
+    JSON.stringify({ ...JSON.parse(defaultContext), ...context }));
   vm.runInNewContext(initScript, {
-    window: { __HOMELOOK_APP__: app },
+    window, URLSearchParams,
+    location: { origin: "http://localhost:49200", search },
+    localStorage: {
+      getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
     document: {
       getElementById: id => elements.get(id) || null,
       readyState: "complete",
@@ -1815,15 +2610,19 @@ function setup({
     Event: class {},
     setInterval(fn, ms) { assert.equal(ms, 180); interval = fn; return 1; },
     clearInterval() { interval = undefined; },
+    setTimeout() {},
+    clearTimeout() {},
     fetch(url, { body }) {
       assert.equal(url, "/__homelook__/window");
-      actions.push(JSON.parse(body).action);
-      return Promise.resolve({ json: async () => ({ ok: true }) });
+      const data = JSON.parse(body);
+      actions.push(data.action);
+      return Promise.resolve({ json: async () => onAction ? onAction(data) : { ok: true } });
     }
   });
 
   return {
-    app, launches, actions, elements, element, stopped,
+    app, launches, actions, elements, element, stopped, storage,
+    configure: backend => window.__HOMELOOK_CONFIGURE_BACKEND__(backend),
     view(transport, connected = false) {
       return { transport, connected, async quit() { stopped.push("quit"); } };
     },
@@ -1934,7 +2733,7 @@ async function run() {
   live._firstFrameRendered = true;
   switchScreen.app._startStreamView(live);
   await switchScreen.runTo(600);
-  switchScreen.elements.get("hl-cap-screen").onclick();
+  await switchScreen.elements.get("hl-cap-screen").onclick();
   await switchScreen.runTo(1300);
   assert.deepEqual(switchScreen.launches, ["1", "2"]);
   assert.deepEqual(switchScreen.stopped, ["quit", "abort"]);
@@ -1958,13 +2757,141 @@ async function run() {
   assert.equal(submissions, 1);
   assert.equal(input.value, "123456");
   assert.equal(pin.elements.get("hl-veil-actions").style.display, undefined);
+
+  const fast = setup();
+  await fast.runTo(300);
+  const oldView = { _firstFrameRendered: true };
+  fast.app._startStreamView(oldView);
+  fast.app._transportIndex = 2;
+  const switches = [];
+  fast.app._seamlessRelaunch = function(index) {
+    switches.push(["seamless", index, this._lastStreamApp.id]);
+    this._standbyView = { _firstFrameRendered: true };
+  };
+  fast.app._promoteStandby = function() {
+    this.streamView = this._standbyView;
+    this._standbyView = null;
+  };
+  fast.app._relaunchTransport = function(index) {
+    switches.push(["in-place", index, this._lastStreamApp.id, this._lastStreamingSettings.others_off]);
+    this._startStreamView({ _firstFrameRendered: true });
+  };
+  fast.app._lastStreamingSettings = {};
+  await fast.runTo(600);
+  await fast.elements.get("hl-cap-screen").onclick();
+  assert.deepEqual(switches, [["seamless", 2, 2]]);
+  assert.equal(fast.app.streamView, oldView);
+  assert.equal(fast.hidden(), true);
+  fast.app._promoteStandby();
+  await fast.runTo(800);
+  fast.app._dualSupported = false;
+  await fast.elements.get("hl-cap-screen").onclick();
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
+  await fast.runTo(1000);
+
+  const settings = () => JSON.parse(fast.storage.get("mw-streaming-settings"));
+  const privacy = fast.elements.get("hl-cap-privacy");
+  await privacy.onclick();
+  assert.equal(settings().others_off, true);
+  assert.equal(privacy.classList.names.has("is-active"), true);
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 2, true]);
+  await fast.runTo(1200);
+  await privacy.onclick();
+  assert.equal(settings().others_off, false);
+  assert.equal(privacy.classList.names.has("is-active"), false);
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
+  assert.deepEqual(fast.stopped, []);
+
+  // Model metadata identifies the virtual display even if its name is localized.
+  const defaultPrivacy = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+    appCards: [physical, { ...virtual, name: "HomeLook" }],
+    apps: [{ id: 1, device: true }, { id: 2, device: { key: "moonlightweb-virtual-display" } }]
+  });
+  await defaultPrivacy.runTo(300);
+  assert.deepEqual(defaultPrivacy.launches, ["2"]);
+  assert.equal(JSON.parse(defaultPrivacy.storage.get("mw-streaming-settings")).others_off, true);
+
+  const splitStorage = new Map([["mw-streaming-settings", '{"others_off":true}']]);
+  const split = setup({ search: "?hl_display=2&hl_slot=1", storage: splitStorage });
+  await split.runTo(300);
+  assert.deepEqual(split.launches, ["2"]);
+  assert.equal(splitStorage.get("mw-streaming-settings"), '{"others_off":true}');
+  assert.equal(split.elements.get("hl-cap-privacy").hidden, true);
+  const quit = [], splitLaunch = [];
+  const slot1 = { session_slot: 1, quit_ticket: "second" };
+  const backend = {
+    clientUniqueIdForSlot: slot => "id-" + slot,
+    quitBeaconBodies: host => host === "native"
+      ? [null, {}, { session_slot: 0, quit_ticket: "primary" }, slot1] : [{}],
+    quitApp: async (_, data) => quit.push(data),
+    launchApp: async (_, id, data) => {
+      splitLaunch.push([id, data]);
+      return { status: id === "2" ? "streaming" : "dual_unavailable" };
+    }
+  };
+  split.configure(backend);
+  assert.deepEqual(Array.from(backend.quitBeaconBodies("native")), [slot1]);
+  assert.deepEqual(Array.from(backend.quitBeaconBodies("other")), []);
+  await backend.quitApp("native", { session_slot: 0 });
+  assert.equal(quit[0].session_slot, 1);
+  assert.equal(quit[0].client_uniqueid, "id-1");
+  await backend.launchApp("native", "2", { others_off: true, session_slot: 0 });
+  assert.equal(splitLaunch[0][1].session_slot, 1);
+  assert.equal(splitLaunch[0][1].standby, true);
+  assert.equal(splitLaunch[0][1].others_off, false);
+  await backend.launchApp("native", "1");
+  assert.deepEqual(split.actions, ["split_failed"]);
+  assert.equal(split.elements.get("hl-veil-sub").textContent, "被控端当前仅允许单路画面，无法开启分屏");
+  assert.deepEqual(Array.from(backend.quitBeaconBodies("native")), []);
+
+  let splitOpen = false;
+  const open = deferred();
+  const controller = setup({
+    onAction({ action }) {
+      if (action === "split_status") return { ok: true, open: splitOpen };
+      if (action === "open_split") return open.promise;
+      return { ok: true };
+    }
+  });
+  await controller.runTo(300);
+  controller.app._startStreamView({ _firstFrameRendered: true });
+  await controller.runTo(600);
+  const opening = controller.elements.get("hl-cap-split").onclick();
+  await controller.elements.get("hl-cap-privacy").onclick();
+  assert.equal(controller.elements.get("hl-toast").textContent, "关闭分屏窗口后即可开启隐私屏");
+  splitOpen = true;
+  open.resolve({ ok: true });
+  await opening;
+  const primarySettings = [];
+  const primaryBackend = {
+    launchApp: async (_, __, settings) => primarySettings.push(settings),
+    clientUniqueIdForSlot: slot => "primary-" + slot
+  };
+  controller.configure(primaryBackend);
+  await primaryBackend.launchApp("native", "1");
+  assert.equal(primarySettings[0].session_slot, 0);
+  assert.equal(primarySettings[0].standby, true);
+  await controller.elements.get("hl-cap-privacy").onclick();
+  assert.equal(JSON.parse(controller.storage.get("mw-streaming-settings")).others_off, false);
+  splitOpen = false;
+  await primaryBackend.launchApp("native", "1");
+  assert.equal(primarySettings[1].standby, undefined);
+  await controller.elements.get("hl-cap-privacy").onclick();
+  assert.equal(JSON.parse(controller.storage.get("mw-streaming-settings")).others_off, true);
+
+  const mac = setup({ context: { remoteOs: "macos", inputPermissionOk: false } });
+  assert.equal(mac.elements.get("hl-perm-banner").hidden, false);
+  assert.equal(mac.elements.get("hl-cap-cad").hidden, true);
+  mac.app.hostListView.hosts = [{ uuid: "moonlightweb-native-host", nativeDisplay: { input_permission: true } }];
+  await mac.runTo(300);
+  assert.equal(mac.elements.get("hl-perm-banner").hidden, true);
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });
 "###;
 
-    #[test]
-    fn display_launch_and_transport_recovery() {
+    fn run_node(script: &str) {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
@@ -1979,14 +2906,100 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             Err(error) => panic!("could not start Node: {error}"),
         };
-        let init = serde_json::to_string(&build_direct_stream_init_js(
-            "123456", 0, "{}", "\"Test host\"",
-        )).unwrap();
         node.stdin.take().unwrap()
-            .write_all(format!("const initScript = {init};\n{DISPLAY_SIMULATION}").as_bytes())
+            .write_all(script.as_bytes())
             .unwrap();
         let output = node.wait_with_output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn display_launch_and_transport_recovery() {
+        let context = json!({
+            "origin": "http://localhost:49200", "hostName": "Test host", "safePin": "123456",
+        });
+        let init = serde_json::to_string(&build_direct_stream_init_js("{}", &context.to_string())).unwrap();
+        // Inject context overrides into separate copies of the initialization script.
+        let context = serde_json::to_string(&context.to_string()).unwrap();
+        run_node(&format!(
+            "const initTemplate = {init};\nconst defaultContext = {context};\n{DISPLAY_SIMULATION}"
+        ));
+    }
+
+    const PAIRING_CRYPTO_FIXTURE: &str = r#"const ALGORITHM = { name: 'ECDSA', namedCurve: 'P-256' };
+export function onPlainLoopback(loc = globalThis.location) { return loc.protocol === 'http:'; }
+function openDb() { throw new Error('IndexedDB used'); }
+function dbGet(db, key) { throw new Error('IndexedDB read'); }
+function dbPut(db, key, value) { throw new Error('IndexedDB write'); }
+const base64ToBytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+const bytesToBase64 = value => btoa(String.fromCharCode(...value));
+async function identity() {
+    if (onPlainLoopback()) throw new Error('plain loopback');
+    if (!globalThis.crypto?.subtle || !globalThis.indexedDB) return null;
+    const db = await openDb();
+    let record = await dbGet(db, 'mw-bind-v1');
+    if (!record) {
+        const pair = await crypto.subtle.generateKey(ALGORITHM, false, ['sign', 'verify']);
+        record = { privateKey: pair.privateKey, publicKeySpki: new Uint8Array([1, 2, 3]), hostId: 'host' };
+        await dbPut(db, 'mw-bind-v1', record);
+    }
+    db.close();
+    return record;
+}
+async function clearIdentity() {
+    if (onPlainLoopback() || !globalThis.indexedDB) return;
+    const db = await openDb();
+    await dbPut(db, 'mw-bind-v1', undefined);
+    db.close();
+}"#;
+
+    const PAIRING_CRYPTO_SIMULATION: &str = r#"const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const key = 'mw-hl-bind:mw-bind-v1';
+const storage = new Map();
+const context = vm.createContext({
+    location: { protocol: 'http:' },
+    crypto: require('node:crypto').webcrypto, atob, btoa,
+    localStorage: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+        removeItem: key => storage.delete(key),
+    }
+});
+vm.runInContext(pairingScript.replace('export function', 'function'), context);
+async function run() {
+    assert.equal(context.onPlainLoopback(), true);
+    context.__HOMELOOK_PROXY__ = true;
+    assert.equal(context.onPlainLoopback(), false);
+    const db = await context.openDb();
+    assert.equal(db.__hlLocal, true);
+    assert.doesNotThrow(() => db.close());
+    const generated = await context.identity();
+    const saved = storage.get(key);
+    const loaded = await context.identity();
+    assert.equal(storage.get(key), saved);
+    assert.equal(generated.privateKey.extractable, true);
+    assert.equal(loaded.privateKey.extractable, true);
+    assert.equal(loaded.hostId, 'host');
+    assert.deepEqual(Array.from(loaded.publicKeySpki), [1, 2, 3]);
+    for (const corrupt of ['{', JSON.stringify({ ...JSON.parse(saved), jwk: {} })]) {
+        storage.set(key, corrupt);
+        assert.equal(await context.dbGet(db, 'mw-bind-v1'), undefined);
+        assert.equal(storage.has(key), false);
+        storage.set(key, corrupt);
+        assert.equal((await context.identity()).privateKey.type, 'private');
+        assert.notEqual(storage.get(key), corrupt);
+    }
+    await context.clearIdentity();
+    assert.equal(storage.has(key), false);
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });"#;
+
+    #[test]
+    fn pairing_crypto_recovers_corrupt_local_identity() {
+        let script = rewrite_moonlight_asset("/js/util/pairingCrypto.js", PAIRING_CRYPTO_FIXTURE.as_bytes()).unwrap();
+        let script = serde_json::to_string(std::str::from_utf8(&script).unwrap()).unwrap();
+        run_node(&format!("const pairingScript = {script};\n{PAIRING_CRYPTO_SIMULATION}"));
     }
 
     #[tokio::test]
@@ -2031,8 +3044,10 @@ run().catch(error => { console.error(error); process.exitCode = 1; });
             String::from_utf8(rewrite_moonlight_asset("/js/app.js", app_js).unwrap()).unwrap();
         assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
         assert!(out_app.contains("!this._plainHttpTv && !window.__HOMELOOK_PROXY__"));
-        assert!(out_app.contains("window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();"));
-        assert!(out_app.contains("if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: 0 }); }"));
+        assert!(out_app.contains("window.__HOMELOOK_APP__ = MoonlightApp;"));
+        assert!(out_app.contains("window.__HOMELOOK_CONFIGURE_BACKEND__?.(BackendClient); MoonlightApp.init();"));
+        assert!(out_app.contains("if (this?._homeLookMayQuitAbortedLaunch !== false)"));
+        assert!(out_app.contains("typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0"));
     }
 
     #[test]

@@ -27,6 +27,20 @@ import type {
 type NavTab = "remote" | "devices" | "media" | "settings";
 
 const THEME_STORAGE_KEY = "homelook-theme";
+const MACOS_PERMISSIONS = [
+  {
+    kind: "screen",
+    flag: "screen_recording_ok",
+    label: "未授权录屏",
+    action: "开启录屏权限",
+  },
+  {
+    kind: "accessibility",
+    flag: "accessibility_ok",
+    label: "未授权辅助功能",
+    action: "开启辅助功能",
+  },
+] as const;
 const DEFAULT_PEERS = [
   "tcp://easytier.weiai.org.cn:11010",
   "tcp://et1.fuis.top:11010",
@@ -143,6 +157,7 @@ export default function App() {
   const [pendingHostAction, setPendingHostAction] = useState<
     "starting" | "stopping" | null
   >(null);
+  const [savingSecuritySettings, setSavingSecuritySettings] = useState(false);
 
   const [showPass, setShowPass] = useState(false);
   const [editingPass, setEditingPass] = useState(false);
@@ -244,6 +259,33 @@ export default function App() {
       void refreshState();
     } finally {
       setPendingHostAction(null);
+    }
+  };
+
+  const openPermissionSettings = async (kind: "screen" | "accessibility") => {
+    try {
+      const next = await invoke<UiState>("open_permission_settings", { kind });
+      setState(next);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const updateSecuritySettings = async (
+    nextAutoLock: boolean,
+    nextDefaultPrivacy: boolean
+  ) => {
+    setSavingSecuritySettings(true);
+    try {
+      const next = await invoke<UiState>("save_security_settings", {
+        autoLockOnDisconnect: nextAutoLock,
+        defaultPrivacyMode: nextDefaultPrivacy,
+      });
+      setState(next);
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setSavingSecuritySettings(false);
     }
   };
 
@@ -371,6 +413,13 @@ export default function App() {
           pill: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
         };
       }
+      if (state.host_status === "needs_permission") {
+        return {
+          label: "待授权",
+          dot: "bg-amber-400",
+          pill: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+        };
+      }
     }
     return {
       label: pendingHostAction === "stopping" ? "正在关闭..." : "正在启动...",
@@ -378,6 +427,13 @@ export default function App() {
       pill: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
     };
   }, [pendingHostAction, state]);
+
+  const missingPermissions =
+    state?.os === "macos" &&
+    state.host_enabled &&
+    (state.host_status === "ready" || state.host_status === "needs_permission")
+      ? MACOS_PERMISSIONS.filter(({ flag }) => !state[flag])
+      : [];
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
     { id: "remote", label: "远程控制", icon: <Monitor className="w-4 h-4" /> },
@@ -398,6 +454,9 @@ export default function App() {
             <span className={`w-2.5 h-2.5 rounded-full ${hostStatus.dot}`} />
             <span className="text-[15px] font-bold tracking-tight">
               HomeLook
+            </span>
+            <span className="mono ml-auto text-[10px] text-slate-500 dark:text-slate-400">
+              v0.2.2
             </span>
           </div>
 
@@ -470,6 +529,28 @@ export default function App() {
                       />
                     </div>
                   </div>
+
+                  {missingPermissions.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {missingPermissions.map(({ kind, label, action }) => (
+                        <div
+                          key={kind}
+                          className="flex items-center gap-1.5 whitespace-nowrap text-[11px] font-semibold"
+                        >
+                          <span className="rounded-md bg-amber-500/15 px-2 py-1 text-amber-700 dark:text-amber-400">
+                            {label}
+                          </span>
+                          <button
+                            type="button"
+                            className="cursor-pointer rounded-md bg-amber-500/20 px-2 py-1 text-amber-800 transition hover:bg-amber-500/30 dark:text-amber-300"
+                            onClick={() => void openPermissionSettings(kind)}
+                          >
+                            {action}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   <div className="flex flex-col gap-1.5 pt-2">
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -621,6 +702,22 @@ export default function App() {
                       {state.last_error}
                     </span>
                   )}
+                  <div className="mt-1 flex w-full items-center justify-between gap-2 border-t border-black/[0.05] pt-2 dark:border-white/[0.06]">
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
+                      断开自动锁屏
+                    </span>
+                    <Switch
+                      checked={Boolean(state?.auto_lock_on_disconnect)}
+                      disabled={!state || savingSecuritySettings}
+                      onChange={() =>
+                        void updateSecuritySettings(
+                          !state?.auto_lock_on_disconnect,
+                          Boolean(state?.default_privacy_mode)
+                        )
+                      }
+                      ariaLabel="断开自动锁屏"
+                    />
+                  </div>
                 </div>
               </section>
 
@@ -718,6 +815,22 @@ export default function App() {
                       暂无最近连接记录
                     </span>
                   )}
+                  <div className="mt-2 flex items-center justify-between gap-2 border-t border-black/[0.05] pt-2 dark:border-white/[0.06]">
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
+                      连接即开隐私屏
+                    </span>
+                    <Switch
+                      checked={Boolean(state?.default_privacy_mode)}
+                      disabled={!state || savingSecuritySettings}
+                      onChange={() =>
+                        void updateSecuritySettings(
+                          Boolean(state?.auto_lock_on_disconnect),
+                          !state?.default_privacy_mode
+                        )
+                      }
+                      ariaLabel="连接即开隐私屏"
+                    />
+                  </div>
                 </div>
               </section>
             </div>

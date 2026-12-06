@@ -4,9 +4,10 @@ mod proxy;
 mod tray;
 
 use crate::host::{
-    apply_stream_settings, prepare_focus_server, spawn_monitor_loop, start_focus_server,
-    start_handshake_server, start_or_restart_host, try_acquire_primary_or_focus_existing,
-    update_host, HostManager, SingleInstanceResult, StreamSettings, UiState,
+    apply_security_settings, apply_stream_settings, open_host_permission, prepare_focus_server,
+    spawn_monitor_loop, start_focus_server, start_handshake_server, start_or_restart_host,
+    try_acquire_primary_or_focus_existing, update_host, HostManager, SingleInstanceResult,
+    StreamSettings, UiState,
 };
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -111,6 +112,25 @@ async fn save_stream_settings(
 }
 
 #[tauri::command]
+async fn save_security_settings(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    auto_lock_on_disconnect: bool,
+    default_privacy_mode: bool,
+) -> Result<UiState, String> {
+    apply_security_settings(&app, &shared.host, auto_lock_on_disconnect, default_privacy_mode).await
+}
+
+#[tauri::command]
+async fn open_permission_settings(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    kind: String,
+) -> Result<UiState, String> {
+    open_host_permission(&app, &shared.host, &kind).await
+}
+
+#[tauri::command]
 async fn save_bootstrap_peers(
     app: AppHandle,
     shared: State<'_, AppShared>,
@@ -197,6 +217,8 @@ pub fn run() {
             rotate_passcode,
             set_custom_passcode,
             save_stream_settings,
+            save_security_settings,
+            open_permission_settings,
             save_bootstrap_peers,
             remove_recent_peer,
             connect_remote

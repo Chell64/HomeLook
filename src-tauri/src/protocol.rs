@@ -178,6 +178,31 @@ pub fn verify_handshake(passcode: &str, ts: u64, sig_hex: &str, now_unix: u64) -
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
+pub fn sign_host_action(passcode: &str, action: &str, ts: u64) -> String {
+    let key = passcode.trim().to_uppercase();
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+pub fn verify_host_action(passcode: &str, action: &str, ts: u64, sig_hex: &str, now_unix: u64) -> bool {
+    if action.is_empty()
+        || !action.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        || now_unix.abs_diff(ts) > 120
+    {
+        return false;
+    }
+    let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let key = passcode.trim().to_uppercase();
+    let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
+        return false;
+    };
+    mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
 #[allow(dead_code)]
 pub fn render_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
@@ -242,6 +267,26 @@ mod tests {
         assert!(!verify_handshake("WRONG1", ts, &sig, ts + 30));
         assert!(!verify_handshake("K9M4PQ", ts, &sig, ts + 180));
         assert!(!verify_handshake("K9M4PQ", ts, "not-hex", ts));
+    }
+
+    #[test]
+    fn test_hmac_host_action_verification() {
+        let ts = 1_700_000_000;
+        let sig = sign_host_action(" K9M4PQ ", "lock_screen", ts);
+        assert!(verify_host_action("k9m4pq", "lock_screen", ts, &sig, ts + 120));
+        assert!(!verify_host_action("K9M4PQ", "session_end", ts, &sig, ts));
+        assert!(!verify_host_action("K9M4PQ", "lock_screen", ts, &sig, ts + 121));
+        let handshake_sig = sign_handshake("K9M4PQ", ts);
+        assert!(!verify_host_action("K9M4PQ", "lock_screen", ts, &handshake_sig, ts));
+    }
+
+    #[test]
+    fn test_hmac_host_action_rejects_invalid_actions() {
+        let ts = 1_700_000_000;
+        for action in ["", "lock:screen", "lock screen", "锁屏"] {
+            let sig = sign_host_action("K9M4PQ", action, ts);
+            assert!(!verify_host_action("K9M4PQ", action, ts, &sig, ts));
+        }
     }
 
     #[test]

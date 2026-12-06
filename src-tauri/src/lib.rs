@@ -4,17 +4,65 @@ mod proxy;
 mod tray;
 
 use crate::host::{
-    spawn_monitor_loop, start_or_restart_host, sync_moonlightweb_local_core, HostManager,
-    StreamSettings, UiState, MOONLIGHT_HTTPS_PORT,
+    apply_stream_settings, prepare_focus_server, spawn_monitor_loop, start_focus_server,
+    start_handshake_server, start_or_restart_host, try_acquire_primary_or_focus_existing,
+    update_host, HostManager, SingleInstanceResult, StreamSettings, UiState,
 };
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tokio::sync::{Mutex, Notify};
 
+#[derive(Clone)]
 struct AppShared {
     host: Arc<Mutex<HostManager>>,
     sessions: Arc<Mutex<SessionManager>>,
+    exit: Arc<ExitCoordinator>,
+}
+
+const RUNNING: u8 = 0;
+const CLEANING_UP: u8 = 1;
+const EXIT_APPROVED: u8 = 2;
+
+#[derive(Default)]
+struct ExitCoordinator {
+    phase: AtomicU8,
+    connections: AtomicUsize,
+    connections_changed: Notify,
+}
+
+impl ExitCoordinator {
+    fn begin_connection(&self) -> Result<ConnectionGuard<'_>, String> {
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        let guard = ConnectionGuard(self);
+        if self.phase.load(Ordering::SeqCst) == RUNNING {
+            Ok(guard)
+        } else {
+            Err("HomeLook 正在退出".into())
+        }
+    }
+
+    async fn wait_for_connections(&self) {
+        loop {
+            let changed = self.connections_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.connections.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+struct ConnectionGuard<'a>(&'a ExitCoordinator);
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        self.0.connections_changed.notify_waiters();
+    }
 }
 
 #[tauri::command]
@@ -28,22 +76,18 @@ async fn set_host_enabled(
     shared: State<'_, AppShared>,
     enabled: bool,
 ) -> Result<UiState, String> {
-    {
-        let mut mgr = shared.host.lock().await;
+    update_host(&app, &shared.host, true, |mgr| {
         mgr.set_enabled_flag(enabled);
-    }
-    start_or_restart_host(&app, &shared.host).await;
-    Ok(shared.host.lock().await.ui_state())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
 async fn rotate_passcode(app: AppHandle, shared: State<'_, AppShared>) -> Result<UiState, String> {
-    {
-        let mut mgr = shared.host.lock().await;
+    update_host(&app, &shared.host, false, |mgr| {
         mgr.rotate_passcode();
-    }
-    start_or_restart_host(&app, &shared.host).await;
-    Ok(shared.host.lock().await.ui_state())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
@@ -52,12 +96,10 @@ async fn set_custom_passcode(
     shared: State<'_, AppShared>,
     passcode: String,
 ) -> Result<UiState, String> {
-    {
-        let mut mgr = shared.host.lock().await;
+    update_host(&app, &shared.host, false, |mgr| {
         mgr.set_custom_passcode(&passcode)?;
-    }
-    start_or_restart_host(&app, &shared.host).await;
-    Ok(shared.host.lock().await.ui_state())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
@@ -65,12 +107,7 @@ async fn save_stream_settings(
     shared: State<'_, AppShared>,
     settings: StreamSettings,
 ) -> Result<UiState, String> {
-    {
-        let mut mgr = shared.host.lock().await;
-        mgr.set_stream_settings(settings.clone());
-    }
-    let _ = sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&settings)).await;
-    Ok(shared.host.lock().await.ui_state())
+    apply_stream_settings(&shared.host, settings).await
 }
 
 #[tauri::command]
@@ -79,12 +116,10 @@ async fn save_bootstrap_peers(
     shared: State<'_, AppShared>,
     peers: Vec<String>,
 ) -> Result<UiState, String> {
-    {
-        let mut mgr = shared.host.lock().await;
+    update_host(&app, &shared.host, false, |mgr| {
         mgr.set_bootstrap_peers(peers);
-    }
-    start_or_restart_host(&app, &shared.host).await;
-    Ok(shared.host.lock().await.ui_state())
+        Ok(())
+    }).await
 }
 
 #[tauri::command]
@@ -104,25 +139,38 @@ async fn connect_remote(
     device_id: String,
     passcode: String,
 ) -> Result<ConnectResult, String> {
+    let _connection = shared.exit.begin_connection()?;
     connect_to_remote(&app, &shared.host, &shared.sessions, &device_id, &passcode).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _primary_lock = match try_acquire_primary_or_focus_existing() {
+        SingleInstanceResult::Acquired(lock) => lock,
+        SingleInstanceResult::FocusedExisting => return,
+        SingleInstanceResult::Unavailable(error) => {
+            eprintln!("{error}");
+            return;
+        }
+    };
     crate::protocol::install_crypto_provider();
 
+    let shared_slot = Arc::new(OnceLock::<AppShared>::new());
+    let setup_slot = shared_slot.clone();
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
-            let host_mgr = HostManager::load(&handle);
-            let session_mgr = SessionManager::new();
+            let (focus, handshake, token) = prepare_focus_server()?;
+            let host = HostManager::load(&handle, token, handshake.is_some());
+            let shared = AppShared {
+                host: host.clone(),
+                sessions: SessionManager::new(),
+                exit: Arc::new(ExitCoordinator::default()),
+            };
+            let _ = setup_slot.set(shared.clone());
+            app.manage(shared);
 
-            app.manage(AppShared {
-                host: Arc::clone(&host_mgr),
-                sessions: Arc::clone(&session_mgr),
-            });
-
-            tray::setup_tray(&handle, Arc::clone(&host_mgr), Arc::clone(&session_mgr))?;
+            tray::setup_tray(&handle)?;
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
@@ -134,13 +182,11 @@ pub fn run() {
                 });
             }
 
-            let startup_app = handle.clone();
-            let startup_host = Arc::clone(&host_mgr);
+            start_focus_server(handle.clone(), host.clone(), focus);
+            start_handshake_server(handle.clone(), host.clone(), handshake);
             tauri::async_runtime::spawn(async move {
-                start_or_restart_host(&startup_app, &startup_host).await;
-                let ui = startup_host.lock().await.ui_state();
-                let _ = startup_app.emit("homelook://state", ui);
-                spawn_monitor_loop(startup_app, startup_host);
+                start_or_restart_host(&handle, &host).await;
+                spawn_monitor_loop(handle, host);
             });
 
             Ok(())
@@ -158,16 +204,41 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building HomeLook");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            if let Some(shared) = app_handle.try_state::<AppShared>() {
-                if let Ok(mut mgr) = shared.host.try_lock() {
-                    mgr.stop_children_sync();
-                };
-                if let Ok(mut sm) = shared.sessions.try_lock() {
-                    sm.close_all_sync();
-                };
+    let handle = app.handle().clone();
+    let mut exit_code = app.run_return(|handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => tray::reveal_main_window(handle),
+        RunEvent::ExitRequested { api, .. } => {
+            if let Some(shared) = handle.try_state::<AppShared>() {
+                if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
+                    api.prevent_exit();
+                    tray::request_exit(handle);
+                }
             }
         }
+        RunEvent::Exit => {
+            if let Some(shared) = handle.try_state::<AppShared>() {
+                if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
+                    shared.exit.phase.store(CLEANING_UP, Ordering::SeqCst);
+                    if let Ok(mut host) = shared.host.try_lock() {
+                        host.request_shutdown();
+                    }
+                }
+            }
+        }
+        _ => {}
     });
+    if let Some(shared) = shared_slot.get().cloned()
+        .or_else(|| handle.try_state::<AppShared>().map(|state| state.inner().clone()))
+    {
+        if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
+            if let Err(error) = tauri::async_runtime::block_on(tray::cleanup_for_exit(&shared)) {
+                eprintln!("HomeLook 退出清理失败: {error}");
+                exit_code = exit_code.max(1);
+            }
+        }
+    }
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }

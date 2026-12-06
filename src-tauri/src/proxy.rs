@@ -1,7 +1,7 @@
 use crate::host::{
-    build_direct_http_client, configure_hidden_command, find_easytier_core, is_process_elevated,
-    resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager, HANDSHAKE_PORT,
-    MOONLIGHT_HTTPS_PORT,
+    build_direct_http_client, configure_hidden_command, fallback_cached_bootstrap_peers,
+    find_easytier_core, resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager,
+    HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake};
 use rand::Rng;
@@ -12,16 +12,19 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, TcpListener as StdTcpListener, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,33 +35,186 @@ pub struct ConnectResult {
     pub local_url: String,
 }
 
-pub struct SessionHandle {
-    pub easytier_child: Child,
-    pub proxy_task: JoinHandle<()>,
+const SESSION_POLL: Duration = Duration::from_millis(250);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTION_CANCELLED: &str = "远程连接已取消";
+
+enum SessionPhase {
+    Starting(oneshot::Sender<()>),
+    Active(WebviewWindow, JoinHandle<()>),
+    Stopping(Option<JoinHandle<()>>),
+}
+
+struct SessionHandle {
+    generation: u64,
+    easytier_child: Option<Child>,
+    kill_requested: bool,
+    phase: SessionPhase,
+}
+
+impl SessionHandle {
+    fn begin_stopping(&mut self) {
+        if matches!(self.phase, SessionPhase::Stopping(_)) {
+            return;
+        }
+        if let SessionPhase::Active(window, proxy_task) =
+            std::mem::replace(&mut self.phase, SessionPhase::Stopping(None))
+        {
+            proxy_task.abort();
+            self.phase = SessionPhase::Stopping(Some(proxy_task));
+            let _ = window.close();
+        }
+    }
+
+    fn start_kill(&mut self) -> io::Result<()> {
+        if self.kill_requested {
+            return Ok(());
+        }
+        if let Some(child) = &mut self.easytier_child {
+            if child.try_wait()?.is_none() {
+                child.start_kill()?;
+                self.kill_requested = true;
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_for_terminated_child(
+        &mut self,
+        deadline: tokio::time::Instant,
+        kill_error: Option<io::Error>,
+    ) -> Result<(), String> {
+        if let Some(child) = &mut self.easytier_child {
+            // On Windows the process may exit before the kill request reaches it.
+            match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(Ok(_)) => self.easytier_child = None,
+                Ok(Err(error)) => return Err(format!("等待 EasyTier 退出失败: {error}")),
+                Err(_) => {
+                    return Err(match kill_error {
+                        Some(error) => format!("等待 EasyTier 退出超时，终止进程失败: {error}"),
+                        None => "等待 EasyTier 退出超时".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_stopping(
+        &mut self,
+        deadline: tokio::time::Instant,
+        kill_error: Option<io::Error>,
+    ) -> Result<(), String> {
+        self.wait_for_terminated_child(deadline, kill_error).await?;
+        if let SessionPhase::Stopping(Some(proxy_task)) = &mut self.phase {
+            let _ = tokio::time::timeout_at(deadline, proxy_task)
+                .await
+                .map_err(|_| "等待本地代理退出超时".to_string())?;
+            self.phase = SessionPhase::Stopping(None);
+        }
+        Ok(())
+    }
 }
 
 pub struct SessionManager {
     sessions: HashMap<String, SessionHandle>,
+    next_generation: u64,
 }
 
 impl SessionManager {
     pub fn new() -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             sessions: HashMap::new(),
+            next_generation: 0,
         }))
     }
 
-    pub async fn close_session(&mut self, label: &str) {
-        if let Some(mut handle) = self.sessions.remove(label) {
-            handle.proxy_task.abort();
-            let _ = handle.easytier_child.start_kill();
-        }
+    async fn close_session(&mut self, device_id: &str) -> Result<(), String> {
+        let Some(session) = self.sessions.get_mut(device_id) else {
+            return Ok(());
+        };
+        session.begin_stopping();
+        let kill_error = session.start_kill().err();
+        session.finish_stopping(tokio::time::Instant::now() + STOP_TIMEOUT, kill_error).await?;
+        self.sessions.remove(device_id);
+        Ok(())
     }
 
+    fn session_mut(&mut self, device_id: &str, generation: u64) -> Option<&mut SessionHandle> {
+        self.sessions.get_mut(device_id).filter(|session| session.generation == generation)
+    }
+
+    #[allow(dead_code)]
     pub fn close_all_sync(&mut self) {
-        for (_, mut handle) in self.sessions.drain() {
-            handle.proxy_task.abort();
-            let _ = handle.easytier_child.start_kill();
+        for session in self.sessions.values_mut() {
+            session.begin_stopping();
+            let _ = session.start_kill();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            self.sessions.retain(|_, session| {
+                if let Some(child) = &mut session.easytier_child {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        session.easytier_child = None;
+                    }
+                }
+                let proxy_running = matches!(&session.phase,
+                    SessionPhase::Stopping(Some(task)) if !task.is_finished());
+                session.easytier_child.is_some() || proxy_running
+            });
+            if self.sessions.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+pub async fn shutdown_all_sessions(state: &Arc<Mutex<SessionManager>>) -> Result<(), String> {
+    let mut manager = state.lock().await;
+    let mut kill_errors = HashMap::new();
+    for (device_id, session) in &mut manager.sessions {
+        session.begin_stopping();
+        if let Err(error) = session.start_kill() {
+            kill_errors.insert(device_id.clone(), error);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
+    let mut failures = Vec::new();
+    let mut stopped = Vec::new();
+    for (device_id, session) in &mut manager.sessions {
+        match session.finish_stopping(deadline, kill_errors.remove(device_id)).await {
+            Ok(()) => stopped.push(device_id.clone()),
+            Err(error) => failures.push(format!("{device_id}: {error}")),
+        }
+    }
+    for device_id in stopped {
+        manager.sessions.remove(&device_id);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
+    }
+}
+
+async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, generation: u64) {
+    loop {
+        tokio::time::sleep(SESSION_POLL).await;
+        let mut manager = state.lock().await;
+        let Some(session) = manager.session_mut(&device_id, generation) else {
+            return;
+        };
+        let should_stop = match &session.phase {
+            SessionPhase::Starting(cancel_tx) => cancel_tx.is_closed(),
+            SessionPhase::Active(_, task) => {
+                task.is_finished()
+                    || !matches!(session.easytier_child.as_mut().map(Child::try_wait), Some(Ok(None)))
+            }
+            SessionPhase::Stopping(_) => true,
+        };
+        if should_stop && manager.close_session(&device_id).await.is_ok() {
+            return;
         }
     }
 }
@@ -124,27 +280,69 @@ impl ServerCertVerifier for PinnedSha256Verifier {
     }
 }
 
-fn free_loopback_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    listener.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+fn retry_port_bind(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
 }
 
-fn free_loopback_udp_port() -> Result<u16, String> {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    sock.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+fn ipv6_unavailable(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+        || matches!(error.raw_os_error(), Some(43 | 47 | 93 | 97 | 10043 | 10047))
 }
 
-async fn bind_preferred_loopback_listener(device_id: &str) -> Result<TcpListener, String> {
-    let preferred = 49200u16 + ((device_id.parse::<u64>().unwrap_or(0) % 10000) as u16);
-    if let Ok(l) = TcpListener::bind(("127.0.0.1", preferred)).await {
-        return Ok(l);
+fn bind_loopback_listeners(device_id: &str) -> io::Result<(TcpListener, Option<TcpListener>)> {
+    let preferred = 49200 + (device_id.parse::<u64>().unwrap_or(0) % 10000) as u16;
+    let mut bind_retries = 0;
+    for candidate in std::iter::once(preferred).chain(std::iter::repeat(0).take(64)) {
+        let pair = (|| {
+            let ipv4 = StdTcpListener::bind(("127.0.0.1", candidate))?;
+            let port = ipv4.local_addr()?.port();
+            let ipv6 = match StdTcpListener::bind(("::1", port)) {
+                Ok(listener) => Some(listener),
+                Err(error) if ipv6_unavailable(&error) => None,
+                // An ephemeral IPv4 port may already be in use on ::1.
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            ipv4.set_nonblocking(true)?;
+            if let Some(listener) = &ipv6 {
+                listener.set_nonblocking(true)?;
+            }
+            Ok(Some((
+                TcpListener::from_std(ipv4)?,
+                ipv6.map(TcpListener::from_std).transpose()?,
+            )))
+        })();
+        match pair {
+            Ok(Some(listeners)) => return Ok(listeners),
+            Ok(None) => continue,
+            Err(error) if retry_port_bind(&error) && bind_retries < 8 => bind_retries += 1,
+            Err(error) => return Err(error),
+        }
     }
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("绑定本地代理端口失败: {e}"))
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "没有可用的本地代理端口"))
 }
 
-async fn spawn_easytier_client(
+fn bind_mesh_listeners(addr: &str, excluded: &[u16]) -> io::Result<(StdTcpListener, UdpSocket)> {
+    for _ in 0..8 {
+        let tcp = match StdTcpListener::bind((addr, 0)) {
+            Ok(listener) => listener,
+            Err(error) if retry_port_bind(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let port = tcp.local_addr()?.port();
+        if excluded.contains(&port) {
+            continue;
+        }
+        match UdpSocket::bind((addr, port)) {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(error) if retry_port_bind(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "没有可用的 EasyTier 监听端口"))
+}
+
+fn spawn_easytier_client(
     et_bin: &Path,
     instance_name: &str,
     client_ip: &str,
@@ -153,109 +351,115 @@ async fn spawn_easytier_client(
     network_secret: &str,
     bootstrap_peers: &[String],
 ) -> Result<(Child, u16, u16, u16), String> {
-    let elevated = is_process_elevated().await;
-    if elevated {
-        if let Ok(child) = try_spawn_client(
-            et_bin,
-            instance_name,
-            client_ip,
-            target_ip,
-            network_name,
-            network_secret,
-            bootstrap_peers,
-            None,
-        )
-        .await
-        {
-            return Ok((child, 0, 0, 0));
+    let (rpc, fwd_hs, fwd_https, fwd_media_udp, v4_listen, v6_listen) = (|| -> io::Result<_> {
+        let rpc = StdTcpListener::bind("127.0.0.1:0")?;
+        let handshake = StdTcpListener::bind("127.0.0.1:0")?;
+        let https = StdTcpListener::bind("127.0.0.1:0")?;
+        let rpc_port = rpc.local_addr()?.port();
+        let hs_port = handshake.local_addr()?.port();
+        let https_port = https.local_addr()?.port();
+        let mut excluded = vec![HOST_RPC_PORT, rpc_port, hs_port, https_port];
+        let mut media = None;
+        for _ in 0..8 {
+            match UdpSocket::bind("127.0.0.1:0") {
+                Ok(socket) if !excluded.contains(&socket.local_addr()?.port()) => {
+                    media = Some(socket);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) if retry_port_bind(&error) => continue,
+                Err(_) => break,
+            }
+        }
+        let media_port = media.as_ref().map(UdpSocket::local_addr).transpose()?.map_or(0, |a| a.port());
+        excluded.push(media_port);
+        let (tcp4, _udp4) = bind_mesh_listeners("0.0.0.0", &excluded)?;
+        let v4_port = tcp4.local_addr()?.port();
+        excluded.push(v4_port);
+        // BSD may bind [::] as dual-stack. Give it a different port from 0.0.0.0.
+        let v6_port = bind_mesh_listeners("::", &excluded)
+            .ok()
+            .and_then(|(tcp, _)| tcp.local_addr().ok().map(|addr| addr.port()));
+        Ok((rpc_port, hs_port, https_port, media_port, v4_port, v6_port))
+    })()
+    .map_err(|e| format!("分配 EasyTier 客户端端口失败: {e}"))?;
+
+    let mut cmd = Command::new(et_bin);
+    configure_hidden_command(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "--instance-name", instance_name,
+        "--rpc-portal", &format!("127.0.0.1:{rpc}"),
+        "-i", &format!("{client_ip}/24"),
+        "--network-name", network_name,
+        "--network-secret", network_secret,
+        "--latency-first", "--multi-thread", "--enable-kcp-proxy",
+        "--bind-device", "false", "--no-tun", "--use-smoltcp",
+        "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
+        "--port-forward", &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
+    ]);
+    if fwd_media_udp != 0 {
+        cmd.arg("--port-forward")
+            .arg(format!("udp://127.0.0.1:{fwd_media_udp}/{target_ip}:48550"));
+    }
+    for scheme in ["tcp", "udp"] {
+        cmd.arg("-l").arg(format!("{scheme}://0.0.0.0:{v4_listen}"));
+        if let Some(port) = v6_listen {
+            cmd.arg("-l").arg(format!("{scheme}://[::]:{port}"));
         }
     }
-
-    let fwd_hs = free_loopback_port()?;
-    let fwd_https = free_loopback_port()?;
-    let fwd_media_udp = free_loopback_udp_port().unwrap_or(0);
-    let child = try_spawn_client(
-        et_bin,
-        instance_name,
-        client_ip,
-        target_ip,
-        network_name,
-        network_secret,
-        bootstrap_peers,
-        Some((fwd_hs, fwd_https, fwd_media_udp)),
-    )
-    .await?;
+    for peer in bootstrap_peers {
+        cmd.arg("-p").arg(peer);
+    }
+    let child = cmd.spawn().map_err(|e| format!("启动客户端 EasyTier 失败: {e}"))?;
     Ok((child, fwd_hs, fwd_https, fwd_media_udp))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_spawn_client(
-    et_bin: &Path,
-    instance_name: &str,
-    client_ip: &str,
-    target_ip: &str,
-    network_name: &str,
-    network_secret: &str,
-    bootstrap_peers: &[String],
-    no_tun_ports: Option<(u16, u16, u16)>,
-) -> Result<Child, String> {
-    let mut cmd = Command::new(et_bin);
-    configure_hidden_command(&mut cmd);
-    let rpc_port = free_loopback_port()?;
-    let rpc_addr = format!("127.0.0.1:{rpc_port}");
-    let cidr_ip = format!("{client_ip}/24");
-    cmd.args([
-        "--instance-name",
-        instance_name,
-        "--rpc-portal",
-        &rpc_addr,
-        "-i",
-        &cidr_ip,
-        "--network-name",
-        network_name,
-        "--network-secret",
-        network_secret,
-        "--latency-first",
-        "--multi-thread",
-        "--enable-kcp-proxy",
-        "--bind-device",
-        "true",
-        "-l",
-        "tcp://0.0.0.0:0",
-        "-l",
-        "udp://0.0.0.0:0",
-        "-l",
-        "tcp://[::]:0",
-        "-l",
-        "udp://[::]:0",
-    ]);
-    for p in bootstrap_peers {
-        cmd.arg("-p").arg(p);
-    }
-    if let Some((fwd_hs, fwd_https, fwd_media_udp)) = no_tun_ports {
-        cmd.args([
-            "--no-tun",
-            "--use-smoltcp",
-            "--port-forward",
-            &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
-            "--port-forward",
-            &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
-        ]);
-        if fwd_media_udp > 0 {
-            cmd.args([
-                "--port-forward",
-                &format!("udp://127.0.0.1:{fwd_media_udp}/{target_ip}:48550"),
-            ]);
+async fn wait_for_remote_handshake(
+    state: &Arc<Mutex<SessionManager>>,
+    device_id: &str,
+    generation: u64,
+    port: u16,
+    passcode: &str,
+) -> Result<HandshakeResponse, String> {
+    let http_client = build_direct_http_client(Duration::from_secs(10))?;
+    let handshake = async {
+        loop {
+            let ts = unix_now();
+            let sig = sign_handshake(passcode, ts);
+            let url = format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}");
+            if let Ok(resp) = http_client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(parsed) = resp.json::<HandshakeResponse>().await {
+                        return Ok(parsed);
+                    }
+                } else if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err("验证码错误".to_string());
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let check_child = async {
+        let mut poll = tokio::time::interval(SESSION_POLL);
+        loop {
+            poll.tick().await;
+            let mut manager = state.lock().await;
+            let child = manager.session_mut(device_id, generation)
+                .and_then(|session| session.easytier_child.as_mut())
+                .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
+            if let Some(status) = child.try_wait().map_err(|e| format!("检查 EasyTier 状态失败: {e}"))? {
+                return Err(format!("EasyTier 提前退出: {status}"));
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        error = check_child => error,
+        result = tokio::time::timeout(Duration::from_secs(25), handshake) => {
+            result.map_err(|_| "P2P 握手超时，请确认对方在线且验证码正确".to_string())?
         }
     }
-    let mut child = cmd.spawn().map_err(|e| format!("启动客户端 EasyTier 失败: {e}"))?;
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("EasyTier exited with {status}"));
-        }
-    }
-    Ok(child)
 }
 
 pub async fn connect_to_remote(
@@ -267,150 +471,148 @@ pub async fn connect_to_remote(
 ) -> Result<ConnectResult, String> {
     let creds = derive_mesh_credentials(device_id, passcode)?;
     let cfg = host_state.lock().await.config_snapshot();
-    if creds.device_id == cfg.device_id {
-        return Err("不能连接本机设备码".to_string());
+    let device_id = creds.device_id.as_str();
+    if device_id == cfg.device_id {
+        return Err("不能连接本机设备码".into());
     }
 
     let et_bin = find_easytier_core(app).ok_or_else(|| "未找到 EasyTier 核心程序".to_string())?;
-    let resolved_peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
-    let salt: u8 = rand::thread_rng().gen();
-    let client_ip = creds.controller_ip(salt);
-    let label = format!("session-{}", &creds.device_id);
-    let instance_name = format!("homelook-client-{}", &creds.device_id);
-
-    // Close any prior session with same target label
-    session_state.lock().await.close_session(&label).await;
-
-    let (mut et_child, fwd_hs, fwd_https, fwd_media_udp) = spawn_easytier_client(
-        &et_bin,
-        &instance_name,
-        &client_ip,
-        &creds.host_ip,
-        &creds.network_name,
-        &creds.network_secret,
-        &resolved_peers,
-    )
-    .await?;
-
-    let hs_host = if fwd_hs > 0 {
-        format!("127.0.0.1:{fwd_hs}")
-    } else {
-        format!("{}:{HANDSHAKE_PORT}", creds.host_ip)
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let generation = {
+        let mut manager = session_state.lock().await;
+        // Allow one session per remote device.
+        manager.close_session(device_id).await?;
+        manager.next_generation += 1;
+        let generation = manager.next_generation;
+        manager.sessions.insert(device_id.to_string(), SessionHandle {
+            generation,
+            easytier_child: None,
+            kill_requested: false,
+            phase: SessionPhase::Starting(cancel_tx),
+        });
+        generation
     };
+    tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
 
-    let http_client = build_direct_http_client(Duration::from_secs(3))?;
-
-    let mut hs_resp: Option<HandshakeResponse> = None;
-    for _ in 0..20 {
-        let ts = unix_now();
-        let sig = sign_handshake(passcode, ts);
-        let url = format!("http://{hs_host}/api/handshake?ts={ts}&sig={sig}");
-        if let Ok(resp) = http_client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(parsed) = resp.json::<HandshakeResponse>().await {
-                    hs_resp = Some(parsed);
-                    break;
-                }
-            } else if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-                let _ = et_child.start_kill();
-                return Err("验证码错误".to_string());
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-
-    let hs = match hs_resp {
-        Some(h) => h,
-        None => {
-            let _ = et_child.start_kill();
-            return Err("P2P 握手超时，请确认对方在线且验证码正确".to_string());
-        }
-    };
-
-    let cert_bytes = hex::decode(hs.cert_sha256.trim())
-        .map_err(|_| "远端证书指纹格式无效".to_string())?;
-    let expected_sha256: [u8; 32] = cert_bytes
-        .try_into()
-        .map_err(|_| "远端证书指纹长度无效".to_string())?;
-
-    let upstream_host = if fwd_https > 0 {
-        "127.0.0.1".to_string()
-    } else {
-        creds.host_ip.clone()
-    };
-    let upstream_port = if fwd_https > 0 {
-        fwd_https
-    } else {
-        hs.https_port
-    };
-
-    let (local_port, proxy_task) = start_tls_loopback_proxy(
-        app.clone(),
-        label.clone(),
-        &creds.device_id,
-        upstream_host,
-        upstream_port,
-        expected_sha256,
-    )
-    .await?;
-    let local_url = format!("http://127.0.0.1:{local_port}");
-
-    let raw_pin = hs.access_pin.trim();
-    let valid_pin = raw_pin.len() == 6 && raw_pin.chars().all(|c| c.is_ascii_digit());
-    let safe_pin = if valid_pin { raw_pin } else { "" };
-    let title = format!("HomeLook 远控 — {}", hs.hostname);
-    let stream_settings_json =
-        serde_json::to_string(&Value::Object(cfg.stream_settings.to_moonlight_json()))
-            .unwrap_or_else(|_| "{}".to_string());
-    let host_display_json =
-        serde_json::to_string(&hs.hostname).unwrap_or_else(|_| "\"远程桌面\"".to_string());
-
-    let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
-    let init_js = build_direct_stream_init_js(
-        safe_pin,
-        fwd_media_udp,
-        &stream_settings_json,
-        &host_display_json,
-    );
-    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
-        .title(&title)
-        .inner_size(1280.0, 800.0)
-        .resizable(true)
-        .initialization_script(&init_js)
-        .build()
-        .map_err(|e| format!("打开控屏窗口失败: {e}"))?;
-
-    let session_ref = Arc::clone(session_state);
-    let label_clone = label.clone();
-    win.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            let s = Arc::clone(&session_ref);
-            let l = label_clone.clone();
-            tauri::async_runtime::spawn(async move {
-                s.lock().await.close_session(&l).await;
-            });
-        }
-    });
-
-    session_state.lock().await.sessions.insert(
-        label.clone(),
-        SessionHandle {
-            easytier_child: et_child,
-            proxy_task,
-        },
-    );
-
-    host_state
-        .lock()
+    let open_session = async {
+        let resolved_peers = tokio::time::timeout(
+            Duration::from_secs(8),
+            resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
+        )
         .await
-        .record_recent_peer(&creds.device_id, passcode, &hs.hostname, &hs.os);
+        .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers));
+        if resolved_peers.is_empty() {
+            return Err("无法解析任何可信的 EasyTier 引导节点".into());
+        }
+        let (fwd_hs, fwd_https, fwd_media_udp) = {
+            let mut manager = session_state.lock().await;
+            let session = manager.session_mut(device_id, generation)
+                .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
+                .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
+            let salt: u8 = rand::thread_rng().gen();
+            let (child, hs, https, media) = spawn_easytier_client(
+                &et_bin,
+                &format!("homelook-client-{device_id}"),
+                &creds.controller_ip(salt),
+                &creds.host_ip,
+                &creds.network_name,
+                &creds.network_secret,
+                &resolved_peers,
+            )?;
+            session.easytier_child = Some(child);
+            (hs, https, media)
+        };
+        let hs = wait_for_remote_handshake(session_state, device_id, generation, fwd_hs, passcode).await?;
+        Ok((hs, fwd_https, fwd_media_udp))
+    };
 
-    Ok(ConnectResult {
-        label,
-        hostname: hs.hostname,
-        access_pin: hs.access_pin,
-        local_url,
-    })
+    let connect = async {
+        let (hs, fwd_https, fwd_media_udp) = tokio::select! {
+            biased;
+            _ = &mut cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
+            result = open_session => result,
+        }?;
+        let expected_sha256: [u8; 32] = hex::decode(hs.cert_sha256.trim())
+            .map_err(|_| "远端证书指纹格式无效".to_string())?
+            .try_into()
+            .map_err(|_| "远端证书指纹长度无效".to_string())?;
+
+        let mut manager = session_state.lock().await;
+        let session = manager.session_mut(device_id, generation)
+            .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
+            .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
+        let label = format!("session-{device_id}-{generation}");
+        let (local_port, proxy_task) = start_tls_loopback_proxy(
+            app.clone(),
+            label.clone(),
+            device_id,
+            fwd_https,
+            expected_sha256,
+        )?;
+        let local_url = format!("http://localhost:{local_port}");
+        let open_window = || {
+            let raw_pin = hs.access_pin.trim();
+            let safe_pin = if raw_pin.len() == 6 && raw_pin.bytes().all(|c| c.is_ascii_digit()) {
+                raw_pin
+            } else {
+                ""
+            };
+            let stream_settings_json = Value::Object(cfg.stream_settings.to_moonlight_json()).to_string();
+            let host_display_json = Value::String(hs.hostname.clone()).to_string();
+            let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
+            let init_js = build_direct_stream_init_js(
+                safe_pin, fwd_media_udp, &stream_settings_json, &host_display_json,
+            );
+            WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed_url))
+                .title(format!("HomeLook 远控 — {}", hs.hostname))
+                .inner_size(1280.0, 800.0)
+                .resizable(true)
+                .initialization_script(&init_js)
+                .build()
+                .map_err(|e| format!("打开控屏窗口失败: {e}"))
+        };
+
+        let win = match open_window() {
+            Ok(win) => win,
+            Err(error) => {
+                proxy_task.abort();
+                session.phase = SessionPhase::Stopping(Some(proxy_task));
+                return Err(error);
+            }
+        };
+        let session_ref = Arc::clone(session_state);
+        let device_ref = device_id.to_string();
+        win.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                let state = Arc::clone(&session_ref);
+                let device = device_ref.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut manager = state.lock().await;
+                    if manager.session_mut(&device, generation).is_some() {
+                        let _ = manager.close_session(&device).await;
+                    }
+                });
+            }
+        });
+        session.phase = SessionPhase::Active(win, proxy_task);
+        Ok((hs, label, local_url))
+    };
+
+    let (hs, label, local_url) = match connect.await {
+        Ok(result) => result,
+        Err(error) => {
+            let mut manager = session_state.lock().await;
+            if manager.session_mut(device_id, generation).is_some() {
+                if let Err(cleanup) = manager.close_session(device_id).await {
+                    return Err(format!("{error}；{cleanup}"));
+                }
+            }
+            return Err(error);
+        }
+    };
+
+    host_state.lock().await.record_recent_peer(device_id, passcode, &hs.hostname, &hs.os);
+    Ok(ConnectResult { label, hostname: hs.hostname, access_pin: hs.access_pin, local_url })
 }
 
 fn build_direct_stream_init_js(
@@ -420,7 +622,7 @@ fn build_direct_stream_init_js(
     host_display_json: &str,
 ) -> String {
     format!(
-        r#"(function() {{
+        r###"(function() {{
   window.__HOMELOOK_PROXY__ = true;
   try {{
     localStorage.setItem("mw_self_stream_warn", "off");
@@ -498,15 +700,34 @@ fn build_direct_stream_init_js(
     document.body.appendChild(zone);
     document.getElementById("hl-cap-host").textContent = hostName;
 
+
+    const nativeHostUuid = "moonlightweb-native-host";
+    const launchTimeout = 30000;
+    const connectTimeout = 25000;
+    const firstFrameWait = 30000;
+    const bootstrapDeadline = Date.now() + launchTimeout;
+    const triedDisplayIds = new Set();
     let pinSubmitted = false;
-    let launchedInitial = false;
     let launchAttemptAt = 0;
+    let fallbackAttemptAt = 0;
+    let displayListEnteredAt = 0;
     let everStreamed = false;
     let switchingScreen = false;
+    let stoppingStream = false;
     let closingSent = false;
     let currentDisplayIdx = 0;
     let cachedDisplays = [];
-    let hostListTicks = 0;
+    let queuedDisplayId = null;
+    let ignoredView = null;
+    let activeViewRef = null;
+    let streamViewEnteredAt = 0;
+    let viewConnectedAt = 0;
+    let viewGapStartedAt = 0;
+    let relaunchStartedAt = 0;
+    let reconnectViewCount = 0;
+    let launchEpoch = 0;
+    let lastLaunchEpoch = 0;
+    const guardedApps = new WeakSet();
 
     function showVeil(title, sub, showErrorActions) {{
       const t = document.getElementById("hl-veil-title");
@@ -524,16 +745,36 @@ fn build_direct_stream_init_js(
       veil.classList.add("is-hidden");
     }}
 
-    function queryDisplayCards() {{
-      let cards = Array.from(document.querySelectorAll('.host-card[data-uuid="moonlightweb-native-host"] .app-card:not(.app-card--off)'));
-      if (!cards.length) {{
-        cards = Array.from(document.querySelectorAll('.host-card .app-card:not(.app-card--off)'));
+    function queryDisplayCards(app) {{
+      const nativeSelector = '#view-hosts .host-card[data-uuid="moonlightweb-native-host"]';
+      const appHostUuid = app._nav?.mainState?.hostUuid;
+      if (app.state === "app_list" && appHostUuid && appHostUuid !== nativeHostUuid) return [];
+      const cardSelector = " .app-card:not(.app-card--off)";
+      const roots = app.state === "app_list"
+        ? ["#view-apps", "#main-content .apps-grid", nativeSelector]
+        : [nativeSelector];
+      const models = app.hostListView?.appsByHost?.[nativeHostUuid]?.apps;
+
+      for (const root of roots) {{
+        const displays = [];
+        for (const el of document.querySelectorAll(root + cardSelector)) {{
+          const hostCard = el.closest(".host-card");
+          if (hostCard && hostCard.getAttribute("data-uuid") !== nativeHostUuid) continue;
+          const id = el.getAttribute("data-app-id");
+          if (!id) continue;
+          if (Array.isArray(models) && models.length) {{
+            const model = models.find(a => String(a.id) === String(id));
+            if (model && (!model.device || model.isHostApp)) continue;
+          }}
+          const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
+          const virtual = /virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name);
+          if (el.querySelector(".app-card-image img")) continue;
+          if (!el.querySelector(".app-card-image--host") && !virtual) continue;
+          displays.push({{ id, label: name || "屏幕", virtual, el }});
+        }}
+        if (displays.length) return displays.sort((a, b) => Number(a.virtual) - Number(b.virtual));
       }}
-      return cards.map((el, idx) => {{
-        const nameEl = el.querySelector('.app-card-name');
-        const label = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : '') || ('屏幕 ' + (idx + 1));
-        return {{ id: el.getAttribute('data-app-id') || String(idx), label, el }};
-      }});
+      return [];
     }}
 
     function refreshScreenButton() {{
@@ -547,26 +788,120 @@ fn build_direct_stream_init_js(
       }}
     }}
 
-    document.getElementById("hl-cap-screen").onclick = async () => {{
-      const app = window.__HOMELOOK_APP__;
-      if (!app || cachedDisplays.length < 2) return;
-      const nextIdx = (currentDisplayIdx + 1) % cachedDisplays.length;
-      switchingScreen = true;
-      showVeil("正在切换屏幕", cachedDisplays[nextIdx].label, false);
+    function installLaunchGuards(app) {{
+      if (guardedApps.has(app)) return;
+      guardedApps.add(app);
+
+      // MoonlightWeb's async methods keep their receiver across awaits.
+      function guardedReceiver(isCurrent, epoch) {{
+        return new Proxy(app, {{
+          get(target, key, receiver) {{
+            if (key === "_homeLookMayQuitAbortedLaunch") return epoch === lastLaunchEpoch;
+            if (!isCurrent()) {{
+              if (key === "_startupAborted") return true;
+              if (key === "streamView" || key === "hostListView") return null;
+            }}
+            const value = Reflect.get(target, key, receiver);
+            if (typeof value !== "function") return value;
+            return (...args) => {{
+              if (isCurrent()) return value.apply(receiver, args);
+            }};
+          }},
+          set(target, key, value) {{
+            return !isCurrent() || Reflect.set(target, key, value);
+          }}
+        }});
+      }}
+
+      const launch = app.launchApp;
+      if (typeof launch === "function") {{
+        app.launchApp = function(...args) {{
+          if (app.state === "launching" || app.state === "streaming") {{
+            return launch.apply(this, args);
+          }}
+          const epoch = ++launchEpoch;
+          lastLaunchEpoch = epoch;
+          return launch.apply(guardedReceiver(() => epoch === launchEpoch, epoch), args);
+        }};
+      }}
+      const relaunch = app._doRelaunchTransport;
+      if (typeof relaunch === "function") {{
+        app._doRelaunchTransport = async function(...args) {{
+          const epoch = launchEpoch;
+          const isCurrent = () => epoch === launchEpoch;
+          if (isCurrent()) {{
+            relaunchStartedAt = Date.now();
+            viewGapStartedAt = Date.now();
+          }}
+          const result = await relaunch.apply(guardedReceiver(isCurrent, epoch), args);
+          return isCurrent() ? result : null;
+        }};
+      }}
+    }}
+
+    async function stopStream(app) {{
+      const view = app.streamView;
+      const wasIgnored = view === ignoredView;
+      ignoredView = view || ignoredView;
+      ++launchEpoch;
+      app._relaunching = false;
       try {{
-        if (app.streamView && typeof app.streamView.quit === "function") {{
-          await app.streamView.quit({{ silent: true }});
-        }}
+        if (view && !wasIgnored) await view.quit?.({{ silent: true }});
       }} catch (_) {{}}
-      setTimeout(() => {{
-        const fresh = queryDisplayCards();
-        if (fresh.length) {{
-          cachedDisplays = fresh;
-          currentDisplayIdx = nextIdx % fresh.length;
-          refreshScreenButton();
-          fresh[currentDisplayIdx].el.click();
-        }}
-      }}, 250);
+      if (!view || wasIgnored || app.state === "launching" || app.state === "streaming") {{
+        try {{
+          await app._abortStreamStartup?.();
+        }} catch (_) {{}}
+      }}
+    }}
+
+    function stopForRecovery(app) {{
+      if (stoppingStream) return;
+      stoppingStream = true;
+      void stopStream(app).finally(() => {{ stoppingStream = false; }});
+    }}
+
+    function launchDisplay(cards, display, now, isFallback = false) {{
+      cachedDisplays = cards;
+      currentDisplayIdx = cards.indexOf(display);
+      refreshScreenButton();
+      triedDisplayIds.add(display.id);
+      queuedDisplayId = null;
+      launchAttemptAt = now;
+      fallbackAttemptAt = isFallback ? now : 0;
+      activeViewRef = null;
+      streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
+      reconnectViewCount = 0;
+      showVeil("正在开启桌面画面", display.label, false);
+      display.el.click();
+    }}
+
+    function recoverDisplay(app, now) {{
+      const cards = queryDisplayCards(app);
+      const next = (cards.length ? cards : cachedDisplays)
+        .find(card => card.virtual && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
+      if (next) {{
+        fallbackAttemptAt = now;
+        queuedDisplayId = next.id;
+        showVeil("正在开启虚拟桌面", next.label, false);
+      }} else {{
+        clearInterval(loop);
+        showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+      }}
+      stopForRecovery(app);
+    }}
+
+    document.getElementById("hl-cap-screen").onclick = () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (app?.state !== "streaming" || cachedDisplays.length < 2 || switchingScreen) return;
+      const next = cachedDisplays[(currentDisplayIdx + 1) % cachedDisplays.length];
+      switchingScreen = true;
+      launchAttemptAt = Date.now();
+      fallbackAttemptAt = 0;
+      triedDisplayIds.clear();
+      queuedDisplayId = next.id;
+      showVeil("正在切换屏幕", next.label, false);
+      stopForRecovery(app);
     }};
 
     document.getElementById("hl-cap-sound").onclick = () => {{
@@ -617,6 +952,7 @@ fn build_direct_stream_init_js(
       switchingScreen = false;
       everStreamed = true;
       closingSent = true;
+      clearInterval(loop);
       showVeil("正在断开连接", "", false);
       const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
       try {{
@@ -627,61 +963,114 @@ fn build_direct_stream_init_js(
       await postWindowAction("close");
     }};
 
-    const loop = setInterval(() => {{
-      if (safePin && !pinSubmitted) {{
-        const input = document.getElementById("login-pin-input");
-        const btn = document.getElementById("btn-login-unlock");
-        if (input && btn && !input.disabled) {{
-          pinSubmitted = true;
-          input.value = safePin;
-          input.dispatchEvent(new Event("input", {{ bubbles: true }}));
-          input.dispatchEvent(new Event("change", {{ bubbles: true }}));
-          setTimeout(() => {{ if (!btn.disabled) btn.click(); }}, 100);
-        }}
-      }}
-
+const loop = setInterval(() => {{
+      const now = Date.now();
       const app = window.__HOMELOOK_APP__;
-      if (!app) return;
-
-      if (app.state === "streaming") {{
+      const isStreaming = app?.state === "streaming";
+      const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
+      const view = app?.streamView;
+      const video = view?.videoEl;
+      const hasLiveFrame = isStreaming && queuedDisplayId === null && view && view !== ignoredView
+        && (view._firstFrameRendered === true
+          || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0));
+      if (hasLiveFrame) {{
         everStreamed = true;
         switchingScreen = false;
+        fallbackAttemptAt = 0;
+        ignoredView = null;
+        activeViewRef = view;
+        streamViewEnteredAt = now;
+        viewConnectedAt = viewGapStartedAt = relaunchStartedAt = reconnectViewCount = 0;
         hideVeil();
         return;
       }}
 
-      if (everStreamed && app.state === "host_list" && !switchingScreen) {{
-        if (!closingSent) {{
-          closingSent = true;
-          clearInterval(loop);
-          showVeil("远控已结束", "", false);
-          void postWindowAction("close");
+      const input = document.getElementById("login-pin-input");
+      const btn = document.getElementById("btn-login-unlock");
+      if (safePin && !pinSubmitted && input && btn && !input.disabled) {{
+        input.value = safePin;
+        input.dispatchEvent(new Event("input", {{ bubbles: true }}));
+        input.dispatchEvent(new Event("change", {{ bubbles: true }}));
+        if (!btn.disabled) {{
+          btn.click();
+          pinSubmitted = true;
+        }}
+      }}
+      if (app) installLaunchGuards(app);
+
+      if (queuedDisplayId !== null) {{
+        if (inDisplayList && !stoppingStream) {{
+          const cards = queryDisplayCards(app);
+          const display = cards.find(card => card.id === queuedDisplayId);
+          if (display) {{
+            launchDisplay(cards, display, now, fallbackAttemptAt !== 0);
+            return;
+          }}
+        }}
+        if (now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout) recoverDisplay(app, now);
+        return;
+      }}
+
+      if (isStreaming) {{
+        if (view !== activeViewRef) {{
+          activeViewRef = view;
+          streamViewEnteredAt = view ? now : 0;
+          viewConnectedAt = 0;
+          if (view && view !== ignoredView) {{
+            reconnectViewCount += 1;
+            viewGapStartedAt = 0;
+          }} else if (!view) {{
+            viewGapStartedAt = now;
+          }}
+        }}
+        if (view?.connected === true) {{
+          if (!viewConnectedAt) viewConnectedAt = now;
+          if (reconnectViewCount > 7 || now - viewConnectedAt >= firstFrameWait) recoverDisplay(app, now);
+        }} else if (view) {{
+          if (reconnectViewCount > 7 || now - streamViewEnteredAt >= connectTimeout) recoverDisplay(app, now);
+        }} else {{
+          if (!viewGapStartedAt) viewGapStartedAt = now;
+          const gapStart = Math.max(viewGapStartedAt || now, relaunchStartedAt || 0);
+          if (reconnectViewCount > 6 || now - gapStart >= connectTimeout) recoverDisplay(app, now);
         }}
         return;
       }}
 
-      if (app.state === "host_list" && !launchedInitial) {{
-        const cards = queryDisplayCards();
-        if (cards.length > 0) {{
-          cachedDisplays = cards;
-          currentDisplayIdx = 0;
-          refreshScreenButton();
-          launchedInitial = true;
-          launchAttemptAt = Date.now();
-          showVeil("正在开启桌面画面", cards[0].label, false);
-          cards[0].el.click();
-        }} else {{
-          hostListTicks += 1;
-          if (hostListTicks > 100) {{
+      if (inDisplayList) {{
+        if (everStreamed && !switchingScreen && !fallbackAttemptAt) {{
+          if (!closingSent) {{
+            closingSent = true;
             clearInterval(loop);
-            showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
+            showVeil("远控已结束", "", false);
+            void postWindowAction("close");
           }}
+          return;
         }}
-      }} else if (launchedInitial && !everStreamed && app.state === "host_list" && Date.now() - launchAttemptAt > 6000) {{
+        if (launchAttemptAt) {{
+          const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
+          if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
+          return;
+        }}
+        if (!displayListEnteredAt) displayListEnteredAt = now;
+        const cards = queryDisplayCards(app);
+        if (cards.length) {{
+          launchDisplay(cards, cards[0], now);
+        }} else if (now - displayListEnteredAt >= 15000) {{
+          clearInterval(loop);
+          showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
+        }}
+        return;
+      }}
+
+      const attemptExpired = launchAttemptAt > 0 && now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout;
+      if (app?.state === "launching" && attemptExpired) {{
+        recoverDisplay(app, now);
+      }} else if (!launchAttemptAt && now >= bootstrapDeadline && !input?.disabled) {{
         clearInterval(loop);
-        showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+        showVeil("连接远程桌面超时", "请检查被控端的连接状态后重试", true);
       }}
     }}, 180);
+
   }}
 
   if (document.readyState === "loading") {{
@@ -689,15 +1078,14 @@ fn build_direct_stream_init_js(
   }} else {{
     initShell();
   }}
-}})();"#,
+}})();"###,
     )
 }
 
-async fn start_tls_loopback_proxy(
+fn start_tls_loopback_proxy(
     app: AppHandle,
     win_label: String,
     device_id: &str,
-    upstream_host: String,
     upstream_port: u16,
     expected_sha256: [u8; 32],
 ) -> Result<(u16, JoinHandle<()>), String> {
@@ -718,31 +1106,43 @@ async fn start_tls_loopback_proxy(
         .http1_only()
         .pool_max_idle_per_host(8)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(35))
         .build()
         .map_err(|e| format!("初始化本地 HTTP 连接池失败: {e}"))?;
 
-    let listener = bind_preferred_loopback_listener(device_id).await?;
-    let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let (ipv4, ipv6) = bind_loopback_listeners(device_id)
+        .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
+    let local_port = ipv4.local_addr().map_err(|e| e.to_string())?.port();
 
     let handle = tokio::spawn(async move {
         let connector = TlsConnector::from(tls_cfg_ws);
+        let mut clients = JoinSet::new();
         loop {
-            let Ok((client_sock, _)) = listener.accept().await else {
-                break;
+            let accepted = tokio::select! {
+                result = ipv4.accept() => result,
+                result = async {
+                    match &ipv6 {
+                        Some(listener) => listener.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => result,
+                _ = clients.join_next(), if !clients.is_empty() => continue,
+            };
+            let Ok((client_sock, _)) = accepted else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             };
             let _ = client_sock.set_nodelay(true);
             let hc = http_client.clone();
             let conn = connector.clone();
-            let host = upstream_host.clone();
             let app_c = app.clone();
             let lbl_c = win_label.clone();
-            tokio::spawn(async move {
+            clients.spawn(async move {
                 let _ = handle_proxy_client(
                     client_sock,
                     hc,
                     conn,
-                    &host,
+                    "127.0.0.1",
                     upstream_port,
                     app_c,
                     lbl_c,
@@ -908,7 +1308,7 @@ async fn handle_proxy_client(
 
         let is_rewritten_asset = matches!(
             path_only,
-            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js"
+            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js" | "/js/ui/StreamView.js"
         );
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
@@ -941,6 +1341,9 @@ async fn handle_proxy_client(
                 val
             };
             req_builder = req_builder.header(name, out_val);
+        }
+        if is_rewritten_asset {
+            req_builder = req_builder.header(reqwest::header::ACCEPT_ENCODING, "identity");
         }
         if !req_body.is_empty() {
             req_builder = req_builder.body(req_body);
@@ -1259,11 +1662,25 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 "if (window.location.protocol === 'http:' && !window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())) return;",
             )
             .replace(
+                "await BackendClient.quitApp(host.uuid, { session_slot: 0 });",
+                "if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: 0 }); }",
+            )
+            .replace(
                 "MoonlightApp.init();",
                 "window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();",
             )
             .into_bytes(),
         ),
+        "/js/ui/StreamView.js" => {
+            let timer = "this._noVideoTimer = setTimeout(";
+            let (before, after) = text.split_once(timer)?;
+            let (body, rest) = after.split_once("15000);")?;
+            if !body.contains("No video 15s after connect") {
+                return None;
+            }
+            let body = body.replace("No video 15s after connect", "No video 25s after connect");
+            Some(format!("{before}{timer}{body}25000);{rest}").into_bytes())
+        }
         _ => None,
     }
 }
@@ -1275,6 +1692,324 @@ fn find_double_crlf(data: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DISPLAY_SIMULATION: &str = r###"const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const ordinaryApps = [
+  { id: "10", name: "Desktop Manager", art: "none" },
+  { id: "11", name: "Desktop Manager", art: "image" },
+  { id: "12", name: "Another App", art: "loading" },
+  { id: "13", name: "Virtual Desktop Utility", art: "host" }
+];
+const physical = { id: "1", name: "Primary Monitor", art: "host" };
+const virtual = { id: "2", name: "VirtualDisplay", art: "host" };
+const cards = [...ordinaryApps, virtual, physical];
+const models = [
+  { id: 13, device: true, isHostApp: true },
+  { id: 1, device: true },
+  { id: 2, device: true }
+];
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function setup({
+  state = "app_list", hostUuid, appCards = cards, hostCards = cards,
+  apps = models, launch
+} = {}) {
+  const nativeHost = "moonlightweb-native-host";
+  const launches = [], actions = [], stopped = [];
+  let now = 1;
+  let nextTick = now + 180;
+  let interval;
+  const elements = new Map();
+  function element() {
+    return {
+      style: {}, disabled: false, value: "",
+      dispatchEvent() {},
+      classList: {
+        names: new Set(),
+        add(name) { this.names.add(name); },
+        remove(name) { this.names.delete(name); }
+      }
+    };
+  }
+  function select(list) {
+    return list.map(card => ({
+      closest: () => card.host ? { getAttribute: () => card.host } : null,
+      getAttribute: key => key === "data-app-id" ? card.id : null,
+      querySelector(selector) {
+        if (selector === ".app-card-name") return { textContent: card.name };
+        if (selector === ".app-card-image img" && ["image", "loading"].includes(card.art)) return {};
+        if (selector === ".app-card-image--host" && ["host", "loading"].includes(card.art)) return {};
+        return null;
+      },
+      click() {
+        launches.push(card.id);
+        void app.launchApp(card.id);
+      }
+    }));
+  }
+  const app = {
+    state, streamView: null, _nav: { mainState: { hostUuid } },
+    hostListView: {
+      appsByHost: { [nativeHost]: { apps } },
+      clearLaunching() { stopped.push("clear"); }
+    },
+    transition(state) { this.state = state; },
+    async launchApp(id) {
+      this.transition("launching");
+      this._startupAborted = false;
+      try {
+        if (launch) await launch(this, id);
+      } catch (_) {
+        this.hostListView?.clearLaunching();
+        this.transition("app_list");
+        this.streamView = null;
+      }
+    },
+    async _doRelaunchTransport(next) {
+      this.streamView = null;
+      const view = await next;
+      if (!this._startupAborted) this._startStreamView(view);
+    },
+    _startStreamView(view) {
+      this.streamView = view;
+      this.transition("streaming");
+    },
+    async _abortStreamStartup() {
+      stopped.push("abort");
+      this._startupAborted = true;
+      this.streamView = null;
+      this.state = "app_list";
+    }
+  };
+  vm.runInNewContext(initScript, {
+    window: { __HOMELOOK_APP__: app },
+    document: {
+      getElementById: id => elements.get(id) || null,
+      readyState: "complete",
+      createElement: element,
+      body: {
+        appendChild(node) {
+          elements.set(node.id, node);
+          for (const match of node.innerHTML.matchAll(/id="([^"]+)"/g)) {
+            elements.set(match[1], element());
+          }
+        }
+      },
+      querySelectorAll(selector) {
+        assert.ok(selector.endsWith(" .app-card:not(.app-card--off)"));
+        if (selector.startsWith("#view-apps ")) return select(appCards);
+        if (selector.startsWith("#main-content .apps-grid ")) return [];
+        if (selector.startsWith('#view-hosts .host-card[data-uuid="moonlightweb-native-host"] ')) {
+          return select(hostCards);
+        }
+        throw new Error("unscoped display query: " + selector);
+      }
+    },
+    Date: { now: () => now },
+    Event: class {},
+    setInterval(fn, ms) { assert.equal(ms, 180); interval = fn; return 1; },
+    clearInterval() { interval = undefined; },
+    fetch(url, { body }) {
+      assert.equal(url, "/__homelook__/window");
+      actions.push(JSON.parse(body).action);
+      return Promise.resolve({ json: async () => ({ ok: true }) });
+    }
+  });
+
+  return {
+    app, launches, actions, elements, element, stopped,
+    view(transport, connected = false) {
+      return { transport, connected, async quit() { stopped.push("quit"); } };
+    },
+    hidden() { return elements.get("homelook-veil").classList.names.has("is-hidden"); },
+    runTo: async time => {
+      while (nextTick <= time) {
+        now = nextTick;
+        nextTick += 180;
+        interval?.();
+        // Flush asynchronous quit/abort and relaunch callbacks between polls.
+        for (let flush = 0; flush < 6; flush++) await Promise.resolve();
+      }
+      now = time;
+    }
+  };
+}
+
+async function run() {
+  const foreignCard = { id: "14", name: "Foreign display", art: "host", host: "another-host" };
+  const sim = setup({
+    appCards: [foreignCard, ...cards],
+    hostCards: [{ id: "9", name: "Hidden display", art: "host" }]
+  });
+  await sim.runTo(300);
+  assert.deepEqual(sim.launches, ["1"]);
+
+  // Rung zero connects at 2s and its 25s no-video watchdog fires at 27s.
+  const first = sim.view("webrtc-dc-udp");
+  sim.app._startStreamView(first);
+  await sim.runTo(2000);
+  first.connected = true;
+  await sim.runTo(27000);
+  const firstGap = deferred();
+  const retry = sim.app._doRelaunchTransport(firstGap.promise);
+  assert.equal(sim.app.streamView, null);
+  await sim.runTo(29000);
+  firstGap.resolve(sim.view("webrtc-dc-udp"));
+  await retry;
+  // Leave time for the poll to observe each failed view, including rung zero's retry.
+  for (const [time, transport] of [
+    [30500, "webrtc-dc-tcp"],
+    [32000, "webrtc-media-udp"],
+    [33500, "webrtc-media-tcp"],
+    [35000, "wss"]
+  ]) {
+    await sim.runTo(time);
+    await sim.app._doRelaunchTransport(sim.view(transport));
+  }
+  const wss = sim.app.streamView;
+  assert.equal(wss.connected, false);
+  await sim.runTo(54000);
+  wss.connected = true;
+  await sim.runTo(76000);
+  assert.equal(sim.hidden(), false);
+  wss._firstFrameRendered = true;
+  await sim.runTo(76200);
+  assert.equal(sim.hidden(), true);
+  assert.deepEqual(sim.stopped, []);
+  assert.deepEqual(sim.launches, ["1"]);
+  sim.app.state = "app_list";
+  await sim.runTo(76600);
+  assert.deepEqual(sim.actions, ["close"]);
+
+  const noModels = setup({ state: "host_list", apps: [], hostCards: [...ordinaryApps.slice(0, 3), virtual, physical] });
+  await noModels.runTo(300);
+  assert.deepEqual(noModels.launches, ["1"]);
+  const otherHost = setup({ hostUuid: "another-host" });
+  await otherHost.runTo(300);
+  assert.deepEqual(otherHost.launches, []);
+
+  // A stale catch cannot clear the new view after a timed-out /start.
+  const late = deferred();
+  const fallback = setup({ launch: (app, id) => id === "1"
+    ? late.promise
+    : app._startStreamView({ connected: true }) });
+  await fallback.runTo(25000);
+  assert.deepEqual(fallback.launches, ["1"]);
+  assert.equal(fallback.app.pendingDisplayId, undefined);
+  await fallback.runTo(31000);
+  assert.deepEqual(fallback.launches, ["1", "2"]);
+  late.reject(new Error("late /start rejection"));
+  await fallback.runTo(33000);
+  assert.equal(fallback.app.state, "streaming");
+  assert.deepEqual(fallback.stopped, ["abort"]);
+  fallback.app.streamView.videoEl = { readyState: 2, videoWidth: 1920, paused: false };
+  await fallback.runTo(33200);
+  assert.equal(fallback.hidden(), true);
+
+  // An active transport gap may stall after a frame was already rendered.
+  const afterLive = setup();
+  await afterLive.runTo(300);
+  afterLive.app._startStreamView({ _firstFrameRendered: true });
+  await afterLive.runTo(700);
+  const lateTransport = deferred();
+  const stalled = afterLive.app._doRelaunchTransport(lateTransport.promise);
+  await afterLive.runTo(25000);
+  assert.deepEqual(afterLive.launches, ["1"]);
+  await afterLive.runTo(26300);
+  assert.deepEqual(afterLive.launches, ["1", "2"]);
+  assert.deepEqual(afterLive.stopped, ["abort"]);
+  lateTransport.resolve(afterLive.view("wss", true));
+  await stalled;
+  assert.equal(afterLive.app.streamView, null);
+
+  const switchScreen = setup();
+  await switchScreen.runTo(300);
+  const live = switchScreen.view("wss");
+  live._firstFrameRendered = true;
+  switchScreen.app._startStreamView(live);
+  await switchScreen.runTo(600);
+  switchScreen.elements.get("hl-cap-screen").onclick();
+  await switchScreen.runTo(1300);
+  assert.deepEqual(switchScreen.launches, ["1", "2"]);
+  assert.deepEqual(switchScreen.stopped, ["quit", "abort"]);
+  await switchScreen.runTo(25100);
+  assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "none");
+  await switchScreen.runTo(31500);
+  assert.equal(switchScreen.elements.get("hl-veil-actions").style.display, "flex");
+
+  const pin = setup({ state: "login" });
+  const input = pin.element();
+  const unlock = pin.element();
+  let submissions = 0;
+  unlock.click = () => { submissions++; input.disabled = true; };
+  pin.elements.set("login-pin-input", input);
+  pin.elements.set("btn-login-unlock", unlock);
+  unlock.disabled = true;
+  await pin.runTo(400);
+  assert.equal(submissions, 0);
+  unlock.disabled = false;
+  await pin.runTo(32000);
+  assert.equal(submissions, 1);
+  assert.equal(input.value, "123456");
+  assert.equal(pin.elements.get("hl-veil-actions").style.display, undefined);
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });
+"###;
+
+    #[test]
+    fn display_launch_and_transport_recovery() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut node = match Command::new("node")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => panic!("could not start Node: {error}"),
+        };
+        let init = serde_json::to_string(&build_direct_stream_init_js(
+            "123456", 0, "{}", "\"Test host\"",
+        )).unwrap();
+        node.stdin.take().unwrap()
+            .write_all(format!("const initScript = {init};\n{DISPLAY_SIMULATION}").as_bytes())
+            .unwrap();
+        let output = node.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_sessions_and_allows_a_retry() {
+        let state = SessionManager::new();
+        for synchronous in [false, true] {
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            state.lock().await.sessions.insert("target".into(), SessionHandle {
+                generation: 1,
+                easytier_child: None,
+                kill_requested: false,
+                phase: SessionPhase::Starting(cancel_tx),
+            });
+            if synchronous {
+                state.lock().await.close_all_sync();
+            } else {
+                shutdown_all_sessions(&state).await.unwrap();
+            }
+            assert!(cancel_rx.await.is_err());
+            assert!(state.lock().await.sessions.is_empty());
+        }
+        shutdown_all_sessions(&state).await.unwrap();
+    }
 
     #[test]
     fn test_rewrite_moonlight_asset_bypasses_gate_and_injects_direct_shell() {
@@ -1291,11 +2026,19 @@ mod tests {
         .unwrap();
         assert!(out_pc.contains("if (globalThis.__HOMELOOK_PROXY__) return false;"));
 
-        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }\nMoonlightApp.init();";
+        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }\nawait BackendClient.quitApp(host.uuid, { session_slot: 0 });\nMoonlightApp.init();";
         let out_app =
             String::from_utf8(rewrite_moonlight_asset("/js/app.js", app_js).unwrap()).unwrap();
         assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
         assert!(out_app.contains("!this._plainHttpTv && !window.__HOMELOOK_PROXY__"));
         assert!(out_app.contains("window.__HOMELOOK_APP__ = MoonlightApp; MoonlightApp.init();"));
+        assert!(out_app.contains("if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: 0 }); }"));
+    }
+
+    #[test]
+    fn rewrites_only_the_stream_first_frame_timer() {
+        let script = b"setTimeout(before, 15000);\nthis._noVideoTimer = setTimeout(() => {\n    console.error('No video 15s after connect');\n  }, 15000);\nsetTimeout(after, 15000);";
+        let rewritten = rewrite_moonlight_asset("/js/ui/StreamView.js", script).unwrap();
+        assert_eq!(rewritten, b"setTimeout(before, 15000);\nthis._noVideoTimer = setTimeout(() => {\n    console.error('No video 25s after connect');\n  }, 25000);\nsetTimeout(after, 15000);".to_vec());
     }
 }

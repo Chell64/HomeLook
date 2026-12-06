@@ -9,16 +9,19 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::net::IpAddr;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 
 pub const HANDSHAKE_PORT: u16 = 48444;
@@ -27,6 +30,13 @@ pub const MOONLIGHT_HTTPS_PORT: u16 = 48443;
 pub const MOONLIGHT_HTTP_PORT: u16 = 48080;
 pub const MOONLIGHT_WS_PORT: u16 = 48001;
 pub const HOST_RPC_PORT: u16 = 15888;
+const MOONLIGHT_PORTS: [u16; 3] = [MOONLIGHT_HTTPS_PORT, MOONLIGHT_HTTP_PORT, MOONLIGHT_WS_PORT];
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_DELAY: Duration = Duration::from_secs(15);
+const ISSUED_PIN_TTL: Duration = Duration::from_secs(30);
+const APP_IDENTIFIER: &str = "io.homelook.app";
 
 fn local_hostname() -> String {
     std::env::var("COMPUTERNAME")
@@ -78,10 +88,10 @@ impl StreamSettings {
             _ => 25,
         };
         let (res_mode, cw, ch) = match self.resolution.as_str() {
-            "source" => ("source", 1920u32, 1080u32),
-            "1080p" => ("custom", 1920u32, 1080u32),
-            "1440p" => ("custom", 2560u32, 1440u32),
-            "2160p" => ("custom", 3840u32, 2160u32),
+            "source" => ("auto", 1920u32, 1080u32),
+            "1080p" => ("fixed", 1920u32, 1080u32),
+            "1440p" => ("fixed", 2560u32, 1440u32),
+            "2160p" => ("fixed", 3840u32, 2160u32),
             _ => ("device", 1920u32, 1080u32),
         };
         let codec = match self.video_codec.as_str() {
@@ -91,7 +101,7 @@ impl StreamSettings {
         let audio_src = if self.audio_source == "focused" {
             "focused"
         } else {
-            "system"
+            "all"
         };
         let mut map = Map::new();
         map.insert("stream_bitrate".to_string(), json!(effective_mbps * 1000));
@@ -187,26 +197,37 @@ pub struct HostManager {
     config: PersistedConfig,
     config_path: PathBuf,
     app_data_dir: PathBuf,
-    easytier_child: Option<Child>,
-    moonlight_child: Option<Child>,
+    easytier_child: Option<Arc<ManagedChild>>,
+    moonlight_child: Option<Arc<ManagedChild>>,
     host_status: String,
     tun_mode: String,
-    rpc_port: u16,
+    easytier_ports: Option<EasyTierPorts>,
     p2p_active: bool,
     relay_online: bool,
     access_pin: String,
     web_url: String,
     cert_sha256: String,
     last_error: Option<String>,
-    handshake_started: bool,
+    handshake_bound: bool,
+    focus_token: String,
+    last_issued_pin: Option<(String, Instant)>,
+    lifecycle_lock: Arc<Mutex<()>>,
+    lifecycle_generation: u64,
+    generation_changed: watch::Sender<u64>,
+    shutting_down: bool,
+    pending_settings: bool,
+    retry_after: Option<Instant>,
+    #[cfg(windows)]
+    recovery: windows_process::Recovery,
+    #[cfg(windows)]
+    recover_on_shutdown: bool,
+    #[cfg(windows)]
+    sweep_when_disabled: bool,
 }
 
 impl HostManager {
-    pub fn load(app: &AppHandle) -> Arc<Mutex<Self>> {
-        let base_dir = app
-            .path()
-            .app_config_dir()
-            .unwrap_or_else(|_| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("HomeLook"));
+    pub fn load(_app: &AppHandle, focus_token: String, handshake_bound: bool) -> Arc<Mutex<Self>> {
+        let base_dir = instance_dir();
         let _ = std::fs::create_dir_all(&base_dir);
         let config_path = base_dir.join("state.json");
 
@@ -223,23 +244,39 @@ impl HostManager {
         }
         config.bootstrap_peers = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
 
+        #[cfg(windows)]
+        let recovery = windows_process::Recovery::new(_app, &base_dir, &config.device_id);
         let mgr = Self {
             hostname: local_hostname(),
             config,
             config_path,
+            #[cfg(windows)]
+            recovery,
+            #[cfg(windows)]
+            recover_on_shutdown: true,
+            #[cfg(windows)]
+            sweep_when_disabled: false,
             app_data_dir: base_dir,
             easytier_child: None,
             moonlight_child: None,
             host_status: "stopped".to_string(),
-            tun_mode: "tun".to_string(),
-            rpc_port: HOST_RPC_PORT,
+            tun_mode: "no-tun".to_string(),
+            easytier_ports: None,
             p2p_active: false,
             relay_online: false,
             access_pin: String::new(),
             web_url: String::new(),
             cert_sha256: String::new(),
             last_error: None,
-            handshake_started: false,
+            handshake_bound,
+            focus_token,
+            last_issued_pin: None,
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            lifecycle_generation: 0,
+            generation_changed: watch::channel(0).0,
+            shutting_down: false,
+            pending_settings: true,
+            retry_after: None,
         };
         mgr.save_sync();
         Arc::new(Mutex::new(mgr))
@@ -317,19 +354,6 @@ impl HostManager {
         Ok(cleaned)
     }
 
-    pub fn set_stream_settings(&mut self, settings: StreamSettings) {
-        self.config.stream_settings = settings;
-        self.save_sync();
-        self.sync_moonlight_config_file();
-    }
-
-    pub fn sync_moonlight_config_file(&self) {
-        let mw_dir = self.app_data_dir.join("moonlightweb");
-        let _ = std::fs::create_dir_all(&mw_dir);
-        let mw_cfg = mw_dir.join("settings.json");
-        prepare_moonlightweb_config(&mw_cfg, &self.config.stream_settings);
-    }
-
     pub fn set_enabled_flag(&mut self, enabled: bool) {
         self.config.host_enabled = enabled;
         self.save_sync();
@@ -339,23 +363,48 @@ impl HostManager {
         self.config.clone()
     }
 
-    pub fn stop_moonlight_only_sync(&mut self) {
-        if let Some(mut c) = self.moonlight_child.take() {
-            let _ = c.start_kill();
-        }
+    fn invalidate_startup(&mut self) {
+        self.lifecycle_generation += 1;
+        self.generation_changed.send_replace(self.lifecycle_generation);
     }
 
-    pub fn stop_children_sync(&mut self) {
-        if let Some(mut c) = self.easytier_child.take() {
-            let _ = c.start_kill();
-        }
-        if let Some(mut c) = self.moonlight_child.take() {
-            let _ = c.start_kill();
-        }
-        self.host_status = "stopped".to_string();
+    fn reset_status(&mut self, status: &str) {
+        self.host_status = status.to_string();
         self.p2p_active = false;
         self.relay_online = false;
         self.web_url.clear();
+        self.cert_sha256.clear();
+        self.access_pin.clear();
+        self.last_issued_pin = None;
+        self.last_error = None;
+    }
+
+    pub fn stop_children_sync(&mut self) {
+        self.request_shutdown();
+        let mut stopped = true;
+        for slot in [&mut self.moonlight_child, &mut self.easytier_child] {
+            if let Some(managed) = slot {
+                let result = managed.child.try_lock().is_ok_and(|mut child| child.stop_sync().is_ok());
+                if result {
+                    *slot = None;
+                } else {
+                    stopped = false;
+                }
+            }
+        }
+        if stopped {
+            self.easytier_ports = None;
+            self.reset_status("stopped");
+        }
+    }
+
+    pub fn has_running_children(&self) -> bool {
+        self.moonlight_child.is_some() || self.easytier_child.is_some()
+    }
+
+    pub fn request_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.invalidate_startup();
     }
 }
 
@@ -406,173 +455,175 @@ pub fn build_direct_http_client(timeout: Duration) -> Result<reqwest::Client, St
         .map_err(|e| e.to_string())
 }
 
-fn pick_rpc_port(preferred: u16) -> u16 {
-    if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
-        preferred
-    } else if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", 0)) {
-        l.local_addr().map(|a| a.port()).unwrap_or(preferred)
-    } else {
-        preferred
-    }
+const BOOTSTRAP_CACHE_TTL: Duration = Duration::from_secs(300);
+type BootstrapCache = HashMap<String, (Instant, Vec<IpAddr>)>;
+static BOOTSTRAP_CACHE: OnceLock<std::sync::Mutex<BootstrapCache>> = OnceLock::new();
+
+fn bootstrap_cache() -> &'static std::sync::Mutex<BootstrapCache> {
+    BOOTSTRAP_CACHE.get_or_init(Default::default)
 }
 
-pub async fn is_process_elevated() -> bool {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("fltMC.exe");
-        configure_hidden_command(&mut cmd);
-        cmd.output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        let mut cmd = Command::new("id");
-        cmd.arg("-u");
-        configure_hidden_command(&mut cmd);
-        cmd.output()
-            .await
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
-            .unwrap_or(false)
-    }
+fn cached_ips(cache: &BootstrapCache, host: &str, now: Instant) -> Vec<IpAddr> {
+    cache
+        .get(host)
+        .filter(|(expiry, _)| *expiry > now)
+        .map(|(_, ips)| ips.clone())
+        .unwrap_or_default()
 }
 
-async fn doh_resolve_ips(client: &reqwest::Client, host: &str) -> Option<Vec<IpAddr>> {
-    let mut ips = Vec::new();
-    let mut saw_response = false;
-
-    for (qtype, expected_rr) in [("A", 1u64), ("AAAA", 28u64)] {
-        for endpoint in ["https://223.5.5.5/resolve", "https://223.6.6.6/resolve"] {
-            let url = format!("{endpoint}?name={host}&type={qtype}");
-            let Ok(resp) = client.get(&url).send().await else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(val) = resp.json::<Value>().await else {
-                continue;
-            };
-            saw_response = true;
-            let status = val.get("Status").and_then(|s| s.as_u64()).unwrap_or(1);
-            if status == 0 {
-                if let Some(answers) = val.get("Answer").and_then(|a| a.as_array()) {
-                    for ans in answers {
-                        if ans.get("type").and_then(|t| t.as_u64()) != Some(expected_rr) {
-                            continue;
-                        }
-                        if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
-                            if let Ok(ip) = data.parse::<IpAddr>() {
-                                if is_usable_public_ip(ip) && !ips.contains(&ip) {
-                                    ips.push(ip);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            break;
+fn update_bootstrap_cache(
+    cache: &mut BootstrapCache,
+    host: &str,
+    v4: Option<Vec<IpAddr>>,
+    v6: Option<Vec<IpAddr>>,
+    now: Instant,
+) {
+    let mut ips = v4.iter().chain(&v6).flatten().copied().collect::<Vec<_>>();
+    if v4.is_none() || v6.is_none() {
+        if ips.is_empty() {
+            return;
+        }
+        let prior = cached_ips(cache, host, now);
+        ips.extend(prior.into_iter().filter(|ip| {
+            (ip.is_ipv4() && v4.is_none()) || (ip.is_ipv6() && v6.is_none())
+        }));
+        // A failed lookup cannot extend the lifetime of addresses we did not verify.
+        if let Some((expiry, _)) = cache.get(host).filter(|(expiry, _)| *expiry > now) {
+            cache.insert(host.to_string(), (*expiry, ips));
+            return;
         }
     }
+    cache.insert(host.to_string(), (now + BOOTSTRAP_CACHE_TTL, ips));
+}
 
-    if saw_response {
-        Some(ips)
-    } else {
-        None
+async fn doh_family(client: &reqwest::Client, host: &str, rr: u64) -> Option<Vec<IpAddr>> {
+    for endpoint in [
+        "https://223.5.5.5/resolve",
+        "https://223.6.6.6/resolve",
+        "https://1.1.1.1/dns-query",
+    ] {
+        let Ok(resp) = client
+            .get(endpoint)
+            .header("Accept", "application/dns-json")
+            .query(&[("name", host), ("type", if rr == 1 { "A" } else { "AAAA" })])
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<Value>().await else {
+            continue;
+        };
+        match body.get("Status").and_then(Value::as_u64) {
+            Some(0) => {
+                let ips = body["Answer"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|answer| answer["type"].as_u64() == Some(rr))
+                    .filter_map(|answer| answer["data"].as_str()?.parse::<IpAddr>().ok())
+                    .filter(|ip| ip.is_ipv4() == (rr == 1) && is_usable_public_ip(*ip))
+                    .collect();
+                return Some(ips);
+            }
+            Some(3) => return Some(Vec::new()),
+            _ => continue,
+        }
     }
+    None
+}
+
+fn socket_peer(url: &url::Url) -> bool {
+    matches!(url.scheme(), "tcp" | "udp" | "quic" | "wg" | "faketcp")
+}
+
+pub fn fallback_cached_bootstrap_peers(peers: &[String]) -> Vec<String> {
+    let cache = bootstrap_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+
+    for peer in peers.iter().map(|s| s.trim()) {
+        let Ok(url) = url::Url::parse(peer) else {
+            continue;
+        };
+        let Some(host) = url.host_str() else {
+            continue;
+        };
+        if matches!(url.scheme(), "ws" | "wss") {
+            if seen.insert(peer.to_string()) {
+                resolved.push(peer.to_string());
+            }
+            continue;
+        }
+        if !socket_peer(&url) {
+            continue;
+        }
+        let Some(port) = url.port() else {
+            continue;
+        };
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            if !is_fake_ip(ip) && !ip.is_unspecified() && !ip.is_loopback()
+                && seen.insert(peer.to_string())
+            {
+                resolved.push(peer.to_string());
+            }
+            continue;
+        }
+
+        let ips = cached_ips(&cache, host, now);
+        let mut unique = HashSet::new();
+        let ips: Vec<_> = ips.into_iter().filter(|ip| unique.insert(*ip)).collect();
+        let v4 = ips.iter().filter(|ip| ip.is_ipv4()).take(2);
+        let v6 = ips.iter().filter(|ip| ip.is_ipv6()).take(1);
+        for ip in v4.chain(v6) {
+            let uri = format!("{}://{}", url.scheme(), SocketAddr::new(*ip, port));
+            if seen.insert(uri.clone()) {
+                resolved.push(uri);
+            }
+        }
+    }
+    resolved
 }
 
 pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
-    let doh_client = build_direct_http_client(Duration::from_millis(2500)).ok();
-    let mut resolved = Vec::new();
-    let mut seen = HashSet::new();
-
-    let mut push_unique = |uri: String| {
-        if seen.insert(uri.clone()) {
-            resolved.push(uri);
-        }
-    };
-
-    for raw in peers {
-        let peer = raw.trim();
-        if peer.is_empty() {
-            continue;
-        }
-        let Ok(parsed) = url::Url::parse(peer) else {
-            push_unique(peer.to_string());
-            continue;
-        };
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        let Some(host_str) = parsed.host_str() else {
-            push_unique(peer.to_string());
-            continue;
-        };
-        let raw_socket_scheme = matches!(scheme.as_str(), "tcp" | "udp" | "quic" | "wg" | "faketcp");
-        if !raw_socket_scheme {
-            push_unique(peer.to_string());
-            continue;
-        }
-        let Some(port) = parsed.port() else {
-            push_unique(peer.to_string());
-            continue;
-        };
-
-        let clean_host = host_str.trim_matches(|c| c == '[' || c == ']');
-        if let Ok(ip) = clean_host.parse::<IpAddr>() {
-            if !is_fake_ip(ip) && !ip.is_unspecified() && !ip.is_loopback() {
-                push_unique(peer.to_string());
+    if let Ok(client) = build_direct_http_client(PROBE_TIMEOUT) {
+        let mut lookups = tokio::task::JoinSet::new();
+        let mut seen = HashSet::new();
+        for peer in peers {
+            let Ok(url) = url::Url::parse(peer.trim()) else {
+                continue;
+            };
+            if !socket_peer(&url) {
+                continue;
             }
-            continue;
-        }
-
-        let mut resolved_for_host = false;
-        if let Some(ref client) = doh_client {
-            if let Some(ips) = doh_resolve_ips(client, clean_host).await {
-                let mut v4_count = 0usize;
-                let mut v6_count = 0usize;
-                for ip in ips {
-                    match ip {
-                        IpAddr::V4(v4) if v4_count < 2 => {
-                            v4_count += 1;
-                            push_unique(format!("{scheme}://{v4}:{port}"));
-                        }
-                        IpAddr::V6(v6) if v6_count < 1 => {
-                            v6_count += 1;
-                            push_unique(format!("{scheme}://[{v6}]:{port}"));
-                        }
-                        _ => {}
-                    }
+            if let Some(url::Host::Domain(host)) = url.host() {
+                if !seen.insert(host.to_string()) {
+                    continue;
                 }
-                resolved_for_host = true;
+                let (host, client) = (host.to_string(), client.clone());
+                lookups.spawn(async move {
+                    let (v4, v6) = tokio::join!(doh_family(&client, &host, 1), doh_family(&client, &host, 28));
+                    (host, v4, v6)
+                });
             }
         }
-
-        if !resolved_for_host {
-            if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
-                for addr in addrs {
-                    let ip = addr.ip();
-                    if !is_fake_ip(ip) && !ip.is_unspecified() && !ip.is_loopback() {
-                        match ip {
-                            IpAddr::V4(v4) => push_unique(format!("{scheme}://{v4}:{port}")),
-                            IpAddr::V6(v6) => push_unique(format!("{scheme}://[{v6}]:{port}")),
-                        }
-                        break;
-                    }
-                }
+        while let Some(result) = lookups.join_next().await {
+            if let Ok((host, v4, v6)) = result {
+                let mut cache = bootstrap_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                cache.retain(|_, (expiry, _)| *expiry > now);
+                update_bootstrap_cache(&mut cache, &host, v4, v6, now);
             }
         }
     }
-
-    if resolved.is_empty() {
-        peers.to_vec()
-    } else {
-        resolved
-    }
+    fallback_cached_bootstrap_peers(peers)
 }
 
-pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettings) {
+pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettings) -> io::Result<()> {
     let mut map: Map<String, Value> = std::fs::read_to_string(mw_cfg)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -590,20 +641,21 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     map.insert("session_metrics_enabled".to_string(), json!(false));
     map.insert("update_relay_enabled".to_string(), json!(false));
     map.insert("ice_tcp_passive".to_string(), json!(true));
+    map.insert("upnp_enabled".to_string(), json!(false));
     map.remove("public_ip");
+    map.retain(|key, _| !key.starts_with("rendezvous_"));
 
     for (k, v) in stream_settings.to_moonlight_json() {
         map.insert(k, v);
     }
 
-    if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
-        let _ = std::fs::write(mw_cfg, pretty);
-    }
+    fs::write(mw_cfg, serde_json::to_vec_pretty(&Value::Object(map))?)
 }
 
 fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Result<Child, String> {
     let mut cmd = Command::new(mw_bin);
     configure_hidden_command(&mut cmd);
+    cmd.kill_on_drop(true);
     // MW_SERVICE=1 suppresses MoonlightWeb's own TrayManager, desktop shortcuts & browser auto-open
     // while keeping native capture/encode active in the current desktop session.
     cmd.env("MW_SERVICE", "1");
@@ -624,181 +676,142 @@ fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Resul
     cmd.spawn().map_err(|e| format!("启动 MoonlightWeb 失败: {e}"))
 }
 
-fn build_local_mw_https_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| e.to_string())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeHealth {
+    Ready,
+    Missing,
+    Unavailable,
 }
 
-async fn mw_admin_post(
-    client: &reqwest::Client,
-    url: &str,
-    admin_token: Option<&str>,
-    body: Value,
-) -> Option<Value> {
-    let mut req = client.post(url).json(&body);
-    if let Some(tok) = admin_token {
-        req = req.header("X-MW-Admin-Key", tok);
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json::<Value>().await.ok()
+struct MoonlightApi {
+    client: reqwest::Client,
+    base: String,
+    admin_key: Option<String>,
 }
 
-async fn mw_admin_delete(client: &reqwest::Client, url: &str, admin_token: Option<&str>) {
-    let mut req = client.delete(url);
-    if let Some(tok) = admin_token {
-        req = req.header("X-MW-Admin-Key", tok);
+impl MoonlightApi {
+    async fn local(port: u16) -> Option<Self> {
+        let mut api = Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .timeout(PROBE_TIMEOUT)
+                .build()
+                .ok()?,
+            base: format!("https://127.0.0.1:{port}"),
+            admin_key: None,
+        };
+        api.admin_key = api.get("/api/admin/token").await
+            .and_then(|value| value["token"].as_str().filter(|key| !key.is_empty()).map(str::to_owned));
+        Some(api)
     }
-    let _ = req.send().await;
+
+    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.admin_key {
+            Some(key) => request.header("X-MW-Admin-Key", key),
+            None => request,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Option<Value> {
+        self.authenticate(self.client.get(format!("{}{path}", self.base)))
+            .send().await.ok()?.error_for_status().ok()?.json().await.ok()
+    }
+
+    async fn post(&self, path: &str, value: Value) -> Option<reqwest::Response> {
+        self.authenticate(self.client.post(format!("{}{path}", self.base)))
+            .json(&value).send().await.ok()?.error_for_status().ok()
+    }
+
+    async fn native_health(&self) -> NativeHealth {
+        // The local admin key also authorizes GET /api/hosts before the first PIN login.
+        let Some(body) = self.get("/api/hosts").await else {
+            return NativeHealth::Unavailable;
+        };
+        let Some(hosts) = body["hosts"].as_array() else {
+            return NativeHealth::Unavailable;
+        };
+        if hosts.iter().any(|host| {
+            host["uuid"].as_str() == Some("moonlightweb-native-host")
+                || host["backendType"].as_str() == Some("native")
+                || host["backend_type"].as_str() == Some("native")
+        }) {
+            NativeHealth::Ready
+        } else {
+            NativeHealth::Missing
+        }
+    }
+
+    async fn fresh_pin(&self, prior: Option<&str>) -> Option<String> {
+        let response = self.post("/api/admin/pin/generate", json!({})).await?;
+        if let Ok(body) = response.json::<Value>().await {
+            if let Some(pin) = pin_value(&body) {
+                return (Some(pin) != prior && body["pin_consumed"].as_bool() != Some(true))
+                    .then(|| pin.to_string());
+            }
+        }
+
+        // Some versions omit the PIN in the successful generation response.
+        let status = self.get("/api/auth/status").await?;
+        let pin = pin_value(&status)?;
+        (Some(pin) != prior && status["pin_consumed"].as_bool() != Some(true))
+            .then(|| pin.to_string())
+    }
+
+    async fn ensure_pin(&self) -> Option<String> {
+        let auth = self.get("/api/auth/status").await;
+        if let Some(pin) = auth.as_ref().and_then(unconsumed_pin) {
+            return Some(pin.to_string());
+        }
+        self.fresh_pin(auth.as_ref().and_then(pin_value)).await
+    }
+
+    async fn apply_settings(&self, settings: &StreamSettings) -> bool {
+        self.post("/api/settings/streaming", Value::Object(settings.to_moonlight_json()))
+            .await.is_some()
+    }
 }
 
-fn is_valid_6_digit_pin(s: &str) -> bool {
-    s.len() == 6 && s.chars().all(|c| c.is_ascii_digit())
+fn pin_value(status: &Value) -> Option<&str> {
+    status["pin"].as_str().map(str::trim)
+        .filter(|pin| pin.len() == 6 && pin.bytes().all(|digit| digit.is_ascii_digit()))
+}
+
+fn unconsumed_pin(status: &Value) -> Option<&str> {
+    if status["pin_consumed"].as_bool() == Some(false) {
+        pin_value(status)
+    } else {
+        None
+    }
+}
+
+fn issued_pin_is_protected(prior: &str, elapsed: Duration, status: Option<&Value>) -> bool {
+    if elapsed >= ISSUED_PIN_TTL {
+        return false;
+    }
+    let Some(status) = status else {
+        return true;
+    };
+    if status["pin_consumed"].as_bool() == Some(true) {
+        return false;
+    }
+    pin_value(status).is_none_or(|pin| pin == prior)
 }
 
 pub async fn sync_moonlightweb_local_core(
     https_port: u16,
     stream_settings: Option<&StreamSettings>,
 ) -> (Option<String>, bool) {
-    let Ok(client) = build_local_mw_https_client() else {
-        return (None, true);
+    let Some(api) = MoonlightApi::local(https_port).await else {
+        return (None, false);
     };
-    let base = format!("https://127.0.0.1:{https_port}");
-
-    let admin_token = match client.get(format!("{base}/api/admin/token")).send().await {
-        Ok(r) if r.status().is_success() => r
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(str::to_string))
-            .filter(|s| !s.is_empty()),
-        _ => None,
-    };
-
-    if let Ok(resp) = client.get(format!("{base}/api/setup/status")).send().await {
-        if let Ok(setup) = resp.json::<Value>().await {
-            if setup.get("setup_completed").and_then(|v| v.as_bool()) == Some(false) {
-                let _ = mw_admin_post(
-                    &client,
-                    &format!("{base}/api/setup/apply"),
-                    admin_token.as_deref(),
-                    json!({"internet_access": false, "autostart": false}),
-                )
-                .await;
-            }
-        }
+    if api.native_health().await != NativeHealth::Ready {
+        return (None, false);
     }
-
-    if let Some(ss) = stream_settings {
-        let _ = mw_admin_post(
-            &client,
-            &format!("{base}/api/settings/streaming"),
-            admin_token.as_deref(),
-            Value::Object(ss.to_moonlight_json()),
-        )
-        .await;
-        let _ = mw_admin_post(
-            &client,
-            &format!("{base}/api/admin/settings"),
-            admin_token.as_deref(),
-            json!({"stream_notifications": false}),
-        )
-        .await;
+    if let Some(settings) = stream_settings {
+        api.apply_settings(settings).await;
     }
-
-    // Purge stale Sunshine/GameStream entries and detect whether moonlightweb-native-host is alive.
-    let mut native_host_healthy = true;
-    if let Ok(resp) = client.get(format!("{base}/api/hosts")).send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                let hosts = val
-                    .get("hosts")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut has_native = false;
-                for h in &hosts {
-                    let uuid = h.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
-                    let backend = h.get("backendType").and_then(|v| v.as_str()).unwrap_or("");
-                    if uuid == "moonlightweb-native-host" || backend == "native" {
-                        has_native = true;
-                    } else if !uuid.is_empty() {
-                        mw_admin_delete(
-                            &client,
-                            &format!("{base}/api/hosts/{uuid}"),
-                            admin_token.as_deref(),
-                        )
-                        .await;
-                    }
-                }
-                if !has_native {
-                    if let Ok(nresp) = client.get(format!("{base}/api/native/status")).send().await {
-                        if let Ok(nval) = nresp.json::<Value>().await {
-                            if nval.get("enabled").and_then(|v| v.as_bool()) != Some(false) {
-                                native_host_healthy = false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut access_pin: Option<String> = None;
-    if let Ok(resp) = client.get(format!("{base}/api/auth/status")).send().await {
-        if let Ok(auth) = resp.json::<Value>().await {
-            let cur_pin = auth
-                .get("pin")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let consumed = auth
-                .get("pin_consumed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_valid_6_digit_pin(cur_pin) && !consumed {
-                access_pin = Some(cur_pin.to_string());
-            } else {
-                if let Some(gen_val) = mw_admin_post(
-                    &client,
-                    &format!("{base}/api/admin/pin/generate"),
-                    admin_token.as_deref(),
-                    json!({}),
-                )
-                .await
-                {
-                    if let Some(p) = gen_val
-                        .get("pin")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|p| is_valid_6_digit_pin(p))
-                    {
-                        access_pin = Some(p.to_string());
-                    }
-                }
-                if access_pin.is_none() {
-                    if let Ok(r2) = client.get(format!("{base}/api/auth/status")).send().await {
-                        if let Ok(a2) = r2.json::<Value>().await {
-                            access_pin = a2
-                                .get("pin")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|p| is_valid_6_digit_pin(p))
-                                .map(str::to_string);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    (access_pin, native_host_healthy)
+    (api.ensure_pin().await, true)
 }
 
 fn resource_candidates(app: &AppHandle, rel: &str) -> Vec<PathBuf> {
@@ -904,345 +917,853 @@ fn which_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
-    let (enabled, cfg, app_data_dir, need_handshake) = {
-        let mut mgr = state.lock().await;
-        mgr.stop_children_sync();
-        if !mgr.config.host_enabled {
-            let ui = mgr.ui_state();
-            let _ = app.emit("homelook://state", ui);
-            return;
-        }
-        mgr.host_status = "starting".to_string();
-        mgr.last_error = None;
-        let need_hs = !mgr.handshake_started;
-        mgr.handshake_started = true;
-        let ui = mgr.ui_state();
-        let _ = app.emit("homelook://state", ui);
-        (
-            mgr.config.host_enabled,
-            mgr.config.clone(),
-            mgr.app_data_dir.clone(),
-            need_hs,
-        )
-    };
+// Windows process verification and orphan recovery.
+#[cfg(windows)]
+mod windows_process {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
-    if !enabled {
-        return;
+    const QUERY: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const TERMINATE: u32 = 1;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
     }
 
-    if need_handshake {
-        let app_clone = app.clone();
-        let state_clone = Arc::clone(state);
-        tokio::spawn(async move {
-            run_handshake_server(app_clone, state_clone).await;
+    impl FileTime {
+        fn ticks(&self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+
+    #[repr(C)]
+    struct ProcessEntry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        capacity: u16,
+        buffer: *const u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn QueryFullProcessImageNameW(handle: RawHandle, flags: u32, buffer: *mut u16, len: *mut u32) -> i32;
+        fn GetProcessTimes(handle: RawHandle, born: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn GetSystemTimeAsFileTime(time: *mut FileTime);
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> RawHandle;
+        fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
+        fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
+        fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+        fn TerminateProcess(handle: RawHandle, code: u32) -> i32;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(handle: RawHandle, class: u32, data: *mut c_void, len: u32, needed: *mut u32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn CommandLineToArgvW(command: *const u16, argc: *mut i32) -> *mut *const u16;
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(buffer: *mut c_void, size: *mut u32, ordered: i32, family: u32, class: u32, reserved: u32) -> u32;
+        fn GetExtendedUdpTable(buffer: *mut c_void, size: *mut u32, ordered: i32, family: u32, class: u32, reserved: u32) -> u32;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Identity {
+        pid: u32,
+        birth_time: u64,
+    }
+
+    struct PinnedProcess {
+        identity: Identity,
+        handle: OwnedHandle,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct Record {
+        root: Identity,
+        exe: String,
+        marker: (String, String),
+        fixed_ports: Vec<u16>,
+    }
+
+    pub(super) struct TrackedProcess {
+        root: PinnedProcess,
+        record: Record,
+        descendants: HashMap<u32, PinnedProcess>,
+    }
+
+    fn normalize(path: &str) -> String {
+        let path = path.replace('/', "\\").to_lowercase();
+        if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+            return format!(r"\\{unc}");
+        }
+        path.trim_start_matches(r"\\?\").to_string()
+    }
+
+    fn path_name(path: &Path) -> String {
+        normalize(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy())
+    }
+
+    fn open(pid: u32, access: u32) -> io::Result<PinnedProcess> {
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // OpenProcess transfers ownership, and the handle pins the PID until dropped.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let (mut born, mut exit, mut kernel, mut user) = unsafe { (zeroed(), zeroed(), zeroed(), zeroed()) };
+        if unsafe { GetProcessTimes(raw, &mut born, &mut exit, &mut kernel, &mut user) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PinnedProcess { identity: Identity { pid, birth_time: born.ticks() }, handle })
+    }
+
+    fn image(process: &PinnedProcess) -> io::Result<String> {
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(process.handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(normalize(&String::from_utf16_lossy(&path[..len as usize])))
+    }
+
+    fn parent_pid(process: &PinnedProcess) -> Option<u32> {
+        // PROCESS_BASIC_INFORMATION ends with UniqueProcessId and InheritedFromUniqueProcessId.
+        let mut info = [0usize; 6];
+        let status = unsafe {
+            NtQueryInformationProcess(process.handle.as_raw_handle(), 0, info.as_mut_ptr().cast(),
+                size_of::<[usize; 6]>() as u32, std::ptr::null_mut())
+        };
+        (status == 0).then_some(info[5] as u32)
+    }
+
+    fn command_line(process: &PinnedProcess) -> io::Result<Vec<String>> {
+        const PROCESS_COMMAND_LINE: u32 = 60;
+        const ACCESS_DENIED: i32 = 0xc000_0022u32 as i32;
+        let raw = process.handle.as_raw_handle();
+        let mut needed = 0u32;
+        unsafe { NtQueryInformationProcess(raw, PROCESS_COMMAND_LINE, std::ptr::null_mut(), 0, &mut needed) };
+        let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>()).max(32)];
+        let size = (data.len() * size_of::<usize>()) as u32;
+        let status = unsafe {
+            NtQueryInformationProcess(raw, PROCESS_COMMAND_LINE, data.as_mut_ptr().cast(), size, &mut needed)
+        };
+        if status == ACCESS_DENIED {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        if status < 0 {
+            return Err(io::Error::other(format!("读取进程命令行失败 ({status:#x})")));
+        }
+        // The returned UNICODE_STRING points inside the aligned output buffer.
+        let line = unsafe { &*data.as_ptr().cast::<UnicodeString>() };
+        let offset = (line.buffer as usize).checked_sub(data.as_ptr() as usize);
+        let len = usize::from(line.length);
+        if len % 2 != 0 || !offset.is_some_and(|start| {
+            start % 2 == 0 && start <= size as usize && len <= size as usize - start
+        }) {
+            return Err(io::Error::other("进程命令行长度无效"));
+        }
+        let mut command = unsafe { std::slice::from_raw_parts(line.buffer, len / 2) }.to_vec();
+        command.push(0);
+        let mut count = 0;
+        let argv = unsafe { CommandLineToArgvW(command.as_ptr(), &mut count) };
+        if argv.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut args = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            let arg = unsafe { *argv.add(index) };
+            let mut len = 0;
+            while unsafe { *arg.add(len) } != 0 {
+                len += 1;
+            }
+            args.push(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(arg, len) }));
+        }
+        unsafe { LocalFree(argv.cast()) };
+        Ok(args)
+    }
+
+    fn marker_matches(args: &[String], marker: &(String, String)) -> bool {
+        args.windows(2).any(|pair| {
+            pair[0] == marker.0 && if marker.0 == "--config" {
+                normalize(&pair[1]) == marker.1
+            } else {
+                pair[1] == marker.1
+            }
+        })
+    }
+
+    fn snapshot() -> io::Result<(Vec<ProcessEntry>, u64)> {
+        let handle = unsafe { CreateToolhelp32Snapshot(2, 0) };
+        if handle as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut entry: ProcessEntry = unsafe { zeroed() };
+        entry.size = size_of::<ProcessEntry>() as u32;
+        if unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entries = Vec::new();
+        loop {
+            let mut next: ProcessEntry = unsafe { zeroed() };
+            next.size = size_of::<ProcessEntry>() as u32;
+            entries.push(entry);
+            if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut next) } == 0 {
+                break;
+            }
+            entry = next;
+        }
+        let mut captured = unsafe { zeroed::<FileTime>() };
+        unsafe { GetSystemTimeAsFileTime(&mut captured) };
+        Ok((entries, captured.ticks()))
+    }
+
+    fn exe_name(entry: &ProcessEntry) -> String {
+        let end = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
+        String::from_utf16_lossy(&entry.exe[..end]).to_lowercase()
+    }
+
+    pub(super) fn track(pid: u32, exe: &Path, flag: &str, value: &str, fixed_ports: Vec<u16>) -> io::Result<TrackedProcess> {
+        let root = open(pid, QUERY | SYNCHRONIZE)?;
+        let marker = (flag.to_string(), if flag == "--config" { normalize(value) } else { value.to_string() });
+        let record = Record { root: root.identity, exe: path_name(exe), marker, fixed_ports };
+        Ok(TrackedProcess { root, record, descendants: HashMap::new() })
+    }
+
+    impl TrackedProcess {
+        pub(super) fn record(&self) -> Record {
+            self.record.clone()
+        }
+
+        pub(super) fn refresh(&mut self) -> io::Result<()> {
+            let root_exited = exited(&self.root, 0)?;
+            descendants(self, root_exited)
+        }
+    }
+
+    fn descendants(process: &mut TrackedProcess, root_exited: bool) -> io::Result<()> {
+        let (entries, captured) = snapshot()?;
+        let root = process.root.identity;
+        let expected_name = process.record.exe.rsplit('\\').next().unwrap_or_default();
+        loop {
+            let previous = process.descendants.len();
+            for entry in &entries {
+                if entry.pid == root.pid || process.descendants.contains_key(&entry.pid) {
+                    continue;
+                }
+                let parent_born = if entry.parent == root.pid {
+                    Some(root.birth_time)
+                } else {
+                    process.descendants.get(&entry.parent).map(|p| p.identity.birth_time)
+                };
+                let marker_candidate = root_exited && exe_name(entry) == expected_name;
+                if parent_born.is_none() && !marker_candidate {
+                    continue;
+                }
+                let Ok(child) = open(entry.pid, QUERY | SYNCHRONIZE) else {
+                    continue;
+                };
+                let born = child.identity.birth_time;
+                if !(root.birth_time..=captured).contains(&born) {
+                    continue;
+                }
+                let linked = parent_born.is_some_and(|parent| born >= parent)
+                    && parent_pid(&child) == Some(entry.parent);
+                let marked = marker_candidate
+                    && image(&child).is_ok_and(|exe| exe == process.record.exe)
+                    && command_line(&child).is_ok_and(|args| marker_matches(&args, &process.record.marker));
+                if linked || marked {
+                    process.descendants.insert(entry.pid, child);
+                }
+            }
+            if previous == process.descendants.len() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn exited(process: &PinnedProcess, millis: u32) -> io::Result<bool> {
+        match unsafe { WaitForSingleObject(process.handle.as_raw_handle(), millis) } {
+            0 => Ok(true),
+            258 => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn terminate(process: &PinnedProcess, deadline: Instant) -> io::Result<()> {
+        if exited(process, 0)? {
+            return Ok(());
+        }
+        let result = open(process.identity.pid, TERMINATE | QUERY | SYNCHRONIZE).and_then(|kill| {
+            if kill.identity != process.identity {
+                return Err(io::Error::other("进程身份已变化"));
+            }
+            if unsafe { TerminateProcess(kill.handle.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         });
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if exited(process, remaining)? {
+            return Ok(());
+        }
+        result?;
+        Err(io::Error::new(io::ErrorKind::TimedOut, format!("进程 {} 未退出", process.identity.pid)))
     }
 
-    let creds = match derive_mesh_credentials(&cfg.device_id, &cfg.passcode) {
-        Ok(c) => c,
-        Err(e) => {
-            let mut mgr = state.lock().await;
-            mgr.host_status = "error".to_string();
-            mgr.last_error = Some(e);
-            let _ = app.emit("homelook://state", mgr.ui_state());
-            return;
+    pub(super) fn taskkill(pid: u32, duration: Duration) -> io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32").join("taskkill.exe");
+        let mut kill = std::process::Command::new(exe)
+            .creation_flags(0x0800_0000)
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + duration;
+        loop {
+            if let Some(status) = kill.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                kill.kill()?;
+                kill.wait()?;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "taskkill 超时"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    pub(super) fn kill_verified(process: &mut TrackedProcess, duration: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + duration;
+        process.refresh()?;
+        let root_result = if exited(&process.root, 0)? {
+            Ok(())
+        } else {
+            let result = taskkill(process.root.identity.pid, duration / 2);
+            if exited(&process.root, 0)? {
+                Ok(())
+            } else {
+                // The root is still pinned. Fall back to its verified native handle.
+                terminate(&process.root, deadline).and_then(|()| match result {
+                    Ok(status) if status.success() => Ok(()),
+                    Ok(status) => Err(io::Error::other(format!("taskkill 未完成进程树清理 ({status})"))),
+                    Err(error) => Err(error),
+                })
+            }
+        };
+        process.refresh()?;
+        let mut workers = Ok(());
+        for child in process.descendants.values() {
+            if let Err(error) = terminate(child, deadline) {
+                workers = Err(error);
+            }
+        }
+        root_result.and(workers)
+    }
+
+    fn port_owners(ports: &[u16]) -> io::Result<HashSet<u32>> {
+        let mut owners = HashSet::new();
+        if ports.is_empty() {
+            return Ok(owners);
+        }
+        for (family, tcp, width, port_at, pid_at, state_at) in [
+            (2, true, 6, 2, 5, Some(0)),
+            (23, true, 14, 5, 13, Some(12)),
+            (2, false, 3, 1, 2, None),
+            (23, false, 7, 5, 6, None),
+        ] {
+            if !tcp && !ports.contains(&EASYTIER_LISTEN_PORT) {
+                continue;
+            }
+            let mut size = 0u32;
+            let query = |buf, size| unsafe {
+                if tcp {
+                    GetExtendedTcpTable(buf, size, 0, family, 3, 0)
+                } else {
+                    GetExtendedUdpTable(buf, size, 0, family, 1, 0)
+                }
+            };
+            query(std::ptr::null_mut(), &mut size);
+            let mut retries = 0;
+            loop {
+                let mut data = vec![0u32; (size as usize).div_ceil(4).max(1)];
+                match query(data.as_mut_ptr().cast(), &mut size) {
+                    0 => {
+                        const MIB_TCP_STATE_LISTEN: u32 = 2;
+                        for row in data[1..].chunks_exact(width).take(data[0] as usize) {
+                            if state_at.is_some_and(|state| row[state] != MIB_TCP_STATE_LISTEN) {
+                                continue;
+                            }
+                            let port = u16::from_be(row[port_at] as u16);
+                            if ports.contains(&port) && (tcp || port == EASYTIER_LISTEN_PORT) {
+                                owners.insert(row[pid_at]);
+                            }
+                        }
+                        break;
+                    }
+                    122 if retries < 3 => retries += 1,
+                    // IPv6 tables are optional on systems with IPv6 disabled.
+                    50 | 87 if family == 23 => break,
+                    code => return Err(io::Error::from_raw_os_error(code as i32)),
+                }
+            }
+        }
+        Ok(owners)
+    }
+
+    fn terminate_verified_pid(
+        pid: u32,
+        expected_exe: &str,
+        marker: &(String, String),
+        expected_identity: Option<Identity>,
+        owns_port: bool,
+    ) -> io::Result<()> {
+        let root = match open(pid, QUERY | SYNCHRONIZE) {
+            Ok(root) => root,
+            Err(error) if error.raw_os_error() == Some(87) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !owns_port => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if expected_identity.is_some_and(|expected| expected != root.identity) || exited(&root, 0)? {
+            return Ok(());
+        }
+        let verified = (|| -> io::Result<bool> {
+            Ok(image(&root)? == expected_exe && marker_matches(&command_line(&root)?, marker))
+        })();
+        match verified {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(_) if exited(&root, 0)? => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !owns_port => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let record = Record {
+            root: root.identity,
+            exe: expected_exe.to_string(),
+            marker: marker.clone(),
+            fixed_ports: Vec::new(),
+        };
+        kill_verified(&mut TrackedProcess { root, record, descendants: HashMap::new() }, STOP_TIMEOUT)
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Recovery {
+        records: PathBuf,
+        moonlight: Option<String>,
+        easytier: Option<String>,
+        config_marker: (String, String),
+        easytier_marker: (String, String),
+    }
+
+    impl Recovery {
+        pub(super) fn new(app: &AppHandle, base: &Path, device_id: &str) -> Self {
+            let moonlight_config = base.join("moonlightweb").join("settings.json");
+            Self {
+                records: base.join("host.pids"),
+                moonlight: find_moonlightweb(app).as_deref().map(path_name),
+                easytier: find_easytier_core(app).as_deref().map(path_name),
+                config_marker: ("--config".into(), normalize(&moonlight_config.to_string_lossy())),
+                easytier_marker: ("--instance-name".into(), format!("homelook-host-{device_id}")),
+            }
+        }
+
+        pub(super) fn save(&self, records: &[Record]) -> io::Result<()> {
+            if records.is_empty() {
+                return match fs::remove_file(&self.records) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                };
+            }
+            let temp = self.records.with_extension("pids.tmp");
+            fs::write(&temp, serde_json::to_vec(records)?)?;
+            fs::rename(temp, &self.records)
+        }
+
+        fn read(&self) -> io::Result<Vec<Record>> {
+            match fs::read(&self.records) {
+                Ok(raw) => match serde_json::from_slice(&raw) {
+                    Ok(records) => Ok(records),
+                    Err(_) => {
+                        self.save(&[])?;
+                        Ok(Vec::new())
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn recover_moonlight_ports(&self, exe: &str) -> io::Result<()> {
+            let owners = port_owners(&MOONLIGHT_PORTS)?;
+            let (entries, _) = snapshot()?;
+            let name = exe.rsplit('\\').next().unwrap_or_default();
+            for entry in entries {
+                if owners.contains(&entry.pid) && exe_name(&entry) == name {
+                    terminate_verified_pid(entry.pid, exe, &self.config_marker, None, true)?;
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn recover(&self, moonlight: bool, easytier: bool) -> io::Result<()> {
+            let records = self.read()?;
+            if !records.is_empty() {
+                let moonlight_owners = if moonlight && self.moonlight.is_some() {
+                    port_owners(&MOONLIGHT_PORTS)?
+                } else {
+                    HashSet::new()
+                };
+                let (entries, _) = snapshot()?;
+                for record in records {
+                    let moonlight_match = moonlight && record.marker == self.config_marker
+                        && Some(record.exe.as_str()) == self.moonlight.as_deref();
+                    let easytier_match = easytier && record.marker == self.easytier_marker
+                        && Some(record.exe.as_str()) == self.easytier.as_deref();
+                    if !moonlight_match && !easytier_match {
+                        continue;
+                    }
+                    let name = record.exe.rsplit('\\').next().unwrap_or_default();
+                    if entries.iter().any(|entry| entry.pid == record.root.pid && exe_name(entry) == name) {
+                        let owns_port = moonlight_match && moonlight_owners.contains(&record.root.pid);
+                        terminate_verified_pid(record.root.pid, &record.exe, &record.marker, Some(record.root), owns_port)?;
+                    }
+                }
+            }
+            if let Some(exe) = self.moonlight.as_deref().filter(|_| moonlight) {
+                self.recover_moonlight_ports(exe)?;
+            }
+            if let Some(exe) = self.easytier.as_deref().filter(|_| easytier) {
+                let (entries, _) = snapshot()?;
+                let name = exe.rsplit('\\').next().unwrap_or_default();
+                let legacy_marker = ("--instance-name".into(), "homelook-host".into());
+                for entry in entries.iter().filter(|entry| exe_name(entry) == name) {
+                    for marker in [&self.easytier_marker, &legacy_marker] {
+                        terminate_verified_pid(entry.pid, exe, marker, None, false)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EasyTierPorts {
+    rpc: u16,
+    v4: u16,
+    v6: Option<u16>,
+}
+
+impl EasyTierPorts {
+    #[cfg(windows)]
+    fn fixed(self) -> Vec<u16> {
+        let mut fixed = Vec::new();
+        if self.rpc == HOST_RPC_PORT {
+            fixed.push(HOST_RPC_PORT);
+        }
+        if self.v4 == EASYTIER_LISTEN_PORT || self.v6 == Some(EASYTIER_LISTEN_PORT) {
+            fixed.push(EASYTIER_LISTEN_PORT);
+        }
+        fixed
+    }
+}
+
+fn ipv6_unavailable(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported)
+        || matches!(error.raw_os_error(), Some(43 | 47 | 93 | 97 | 10043 | 10047))
+}
+
+fn retry_port_bind(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
+}
+
+fn tcp_port_released(port: u16) -> bool {
+    let v4_free = StdListener::bind(("0.0.0.0", port)).is_ok();
+    if !v4_free {
+        return false;
+    }
+    match StdListener::bind(("::", port)) {
+        Ok(_) => true,
+        Err(error) => ipv6_unavailable(&error),
+    }
+}
+
+async fn wait_for_ports(probe: impl Fn() -> bool) -> Result<(), String> {
+    let start = Instant::now();
+    while !probe() {
+        if start.elapsed() >= STOP_TIMEOUT {
+            return Err("子进程端口未释放".into());
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+async fn wait_for_fixed_easytier_ports(ports: EasyTierPorts) -> Result<(), String> {
+    wait_for_ports(|| {
+        let rpc_free = ports.rpc != HOST_RPC_PORT || StdListener::bind(("127.0.0.1", ports.rpc)).is_ok();
+        let v4_free = ports.v4 != EASYTIER_LISTEN_PORT
+            || (StdListener::bind(("0.0.0.0", ports.v4)).is_ok() && UdpSocket::bind(("0.0.0.0", ports.v4)).is_ok());
+        let v6_free = ports.v6 != Some(EASYTIER_LISTEN_PORT)
+            || (StdListener::bind(("::", EASYTIER_LISTEN_PORT)).is_ok()
+                && UdpSocket::bind(("::", EASYTIER_LISTEN_PORT)).is_ok());
+        rpc_free && v4_free && v6_free
+    }).await
+}
+
+fn pick_listen_port(addr: &str, preferred: u16) -> io::Result<(StdListener, UdpSocket)> {
+    for candidate in std::iter::once(preferred).chain(std::iter::repeat_n(0, 12)) {
+        let listener = match StdListener::bind((addr, candidate)) {
+            Ok(listener) => listener,
+            Err(error) if retry_port_bind(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let port = listener.local_addr()?.port();
+        if matches!(port, HOST_RPC_PORT | HANDSHAKE_PORT) {
+            continue;
+        }
+        match UdpSocket::bind((addr, port)) {
+            Ok(socket) => return Ok((listener, socket)),
+            Err(error) if retry_port_bind(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "没有可用的 EasyTier 监听端口"))
+}
+
+fn pick_dual_stack_listen_ports() -> io::Result<EasyTierPorts> {
+    let (v4, _udp4) = pick_listen_port("0.0.0.0", EASYTIER_LISTEN_PORT)?;
+    let v6_pair = match pick_listen_port("::", EASYTIER_LISTEN_PORT) {
+        Ok(pair) => Some(pair),
+        Err(error) if ipv6_unavailable(&error) || retry_port_bind(&error) => None,
+        Err(error) => return Err(error),
     };
+    let v6 = v6_pair.as_ref().map(|(tcp, _)| tcp.local_addr().map(|addr| addr.port())).transpose()?;
+    let rpc = match StdListener::bind(("127.0.0.1", HOST_RPC_PORT)) {
+        Err(error) if retry_port_bind(&error) => StdListener::bind(("127.0.0.1", 0))?,
+        result => result?,
+    };
+    Ok(EasyTierPorts { rpc: rpc.local_addr()?.port(), v4: v4.local_addr()?.port(), v6 })
+}
 
-    // 1. Start MoonlightWeb (headless core only: MW_SERVICE=1 suppresses upstream tray/shortcuts/browser)
-    let mw_dir = app_data_dir.join("moonlightweb");
-    let _ = std::fs::create_dir_all(&mw_dir);
-    let mw_cfg = mw_dir.join("settings.json");
-    let mw_log = mw_dir.join("server.log");
-    prepare_moonlightweb_config(&mw_cfg, &cfg.stream_settings);
+struct ManagedChild {
+    #[cfg(windows)]
+    record: Option<windows_process::Record>,
+    child: Mutex<HostChild>,
+}
 
-    let mut mw_ok = false;
-    if let Some(mw_bin) = find_moonlightweb(app) {
-        match spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log) {
-            Ok(child) => {
-                let mut mgr = state.lock().await;
-                mgr.moonlight_child = Some(child);
-                mw_ok = true;
-            }
-            Err(e) => {
-                let mut mgr = state.lock().await;
-                mgr.last_error = Some(e);
-            }
-        }
-    } else {
-        let mut mgr = state.lock().await;
-        mgr.last_error = Some("未找到 MoonlightWeb 核心程序".to_string());
+struct HostChild {
+    process: Child,
+    #[cfg(windows)]
+    tree: Option<Arc<std::sync::Mutex<windows_process::TrackedProcess>>>,
+}
+
+impl ManagedChild {
+    fn new(process: Child, exe: &Path, flag: &str, marker: &str, ports: Vec<u16>) -> Arc<Self> {
+        #[cfg(windows)]
+        let tracked = process.id().and_then(|pid| {
+            windows_process::track(pid, exe, flag, marker, ports).map_err(|error| {
+                eprintln!("记录子进程身份失败 ({pid}): {error}");
+            }).ok()
+        });
+        #[cfg(not(windows))]
+        let _ = (exe, flag, marker, ports);
+        Arc::new(Self {
+            #[cfg(windows)]
+            record: tracked.as_ref().map(windows_process::TrackedProcess::record),
+            child: Mutex::new(HostChild {
+                process,
+                #[cfg(windows)]
+                tree: tracked.map(|tree| Arc::new(std::sync::Mutex::new(tree))),
+            }),
+        })
+    }
+}
+
+impl HostChild {
+    fn running(&mut self) -> io::Result<bool> {
+        self.process.try_wait().map(|status| status.is_none())
     }
 
-    // 2. Resolve bootstrap peers via Direct DoH (bypassing Fake-IP DNS) and start EasyTier Host
-    let resolved_peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
-    let elevated = is_process_elevated().await;
-    let rpc_port = pick_rpc_port(HOST_RPC_PORT);
-    let mut et_mode = if elevated { "tun" } else { "no-tun" }.to_string();
-    let mut et_child_opt = None;
-
-    if let Some(et_bin) = find_easytier_core(app) {
-        if elevated {
-            match spawn_easytier_host(
-                &et_bin,
-                rpc_port,
-                &creds.host_ip,
-                &creds.network_name,
-                &creds.network_secret,
-                &resolved_peers,
-                false,
-            )
-            .await
-            {
-                Ok(child) => et_child_opt = Some(child),
-                Err(_) => {
-                    et_mode = "no-tun".to_string();
-                    match spawn_easytier_host(
-                        &et_bin,
-                        rpc_port,
-                        &creds.host_ip,
-                        &creds.network_name,
-                        &creds.network_secret,
-                        &resolved_peers,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(child) => et_child_opt = Some(child),
-                        Err(e) => {
-                            let mut mgr = state.lock().await;
-                            mgr.last_error = Some(format!("启动 EasyTier 失败: {e}"));
+    async fn kill_and_wait(&mut self) -> Result<(), String> {
+        let running = self.running().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        {
+            if let Some(tree) = self.tree.clone() {
+                tokio::task::spawn_blocking(move || {
+                    let mut tree = tree.lock().map_err(|e| e.to_string())?;
+                    windows_process::kill_verified(&mut tree, STOP_TIMEOUT).map_err(|e| e.to_string())
+                }).await.map_err(|e| e.to_string())??;
+            } else if running {
+                if let Some(pid) = self.process.id() {
+                    let kill = tokio::task::spawn_blocking(move || windows_process::taskkill(pid, STOP_TIMEOUT / 2))
+                        .await.map_err(|e| e.to_string())?;
+                    if self.running().map_err(|e| e.to_string())? {
+                        let status = kill.map_err(|e| e.to_string())?;
+                        if !status.success() {
+                            return Err(format!("taskkill 未完成进程树清理 ({status})"));
                         }
                     }
                 }
             }
-        } else {
-            match spawn_easytier_host(
-                &et_bin,
-                rpc_port,
-                &creds.host_ip,
-                &creds.network_name,
-                &creds.network_secret,
-                &resolved_peers,
-                true,
-            )
-            .await
-            {
-                Ok(child) => et_child_opt = Some(child),
-                Err(e) => {
-                    let mut mgr = state.lock().await;
-                    mgr.last_error = Some(format!("启动 EasyTier 失败: {e}"));
+        }
+        if running && self.running().map_err(|e| e.to_string())? {
+            self.process.start_kill().map_err(|e| e.to_string())?;
+        }
+        timeout(STOP_TIMEOUT, self.process.wait()).await
+            .map_err(|_| "等待子进程退出超时".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn stop_sync(&mut self) -> io::Result<()> {
+        let running = self.running()?;
+        #[cfg(windows)]
+        {
+            if let Some(tree) = &self.tree {
+                let mut tree = tree.try_lock().map_err(|e| io::Error::other(e.to_string()))?;
+                windows_process::kill_verified(&mut tree, Duration::from_millis(800))?;
+            } else if running {
+                if let Some(pid) = self.process.id() {
+                    let result = windows_process::taskkill(pid, Duration::from_millis(400));
+                    if self.running()? && !result?.success() {
+                        return Err(io::Error::other("taskkill 未完成进程树清理"));
+                    }
                 }
             }
         }
-    } else {
-        let mut mgr = state.lock().await;
-        mgr.last_error = Some("未找到 EasyTier 核心程序".to_string());
+        if running && self.running()? {
+            self.process.start_kill()?;
+        }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while self.running()? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "等待子进程退出超时"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
+}
 
-    if et_child_opt.is_some() {
-        let mut mgr = state.lock().await;
-        mgr.easytier_child = et_child_opt;
-        mgr.tun_mode = et_mode;
-        mgr.rpc_port = rpc_port;
+#[cfg(windows)]
+fn save_process_records(mgr: &HostManager) -> Result<(), String> {
+    let records: Vec<_> = [&mgr.moonlight_child, &mgr.easytier_child]
+        .into_iter().flatten()
+        .filter_map(|child| child.record.clone())
+        .collect();
+    mgr.recovery.save(&records).map_err(|e| format!("保存 host.pids 失败: {e}"))
+}
+
+async fn child_running(child: &Option<Arc<ManagedChild>>) -> bool {
+    let Some(child) = child else {
+        return false;
+    };
+    let mut child = child.child.lock().await;
+    let running = child.running().unwrap_or(false);
+    #[cfg(windows)]
+    if let Some(tree) = child.tree.clone() {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut tree) = tree.lock() {
+                let _ = tree.refresh();
+            }
+        }).await;
     }
+    running
+}
 
-    // 3. Probe MoonlightWeb TLS cert SHA-256, sync settings & active PIN, purge stale hosts
-    if mw_ok {
-        for _ in 0..12 {
-            if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
+async fn stop_children(state: &Arc<Mutex<HostManager>>, moonlight_only: bool) -> Result<(), String> {
+    let (mw, et) = {
+        let mgr = state.lock().await;
+        (mgr.moonlight_child.clone(), mgr.easytier_child.clone().filter(|_| !moonlight_only))
+    };
+    let mut errors = Vec::new();
+    for (moonlight, child) in [(true, mw), (false, et)] {
+        let Some(child) = child else { continue };
+        let result = child.child.lock().await.kill_and_wait().await;
+        match result {
+            Ok(()) => {
                 let mut mgr = state.lock().await;
-                mgr.cert_sha256 = fp;
-                break;
+                if moonlight {
+                    mgr.moonlight_child = None;
+                } else {
+                    mgr.easytier_child = None;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-        let (pin_opt, _) =
-            sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&cfg.stream_settings)).await;
-        if let Some(pin) = pin_opt {
-            state.lock().await.access_pin = pin;
-        } else if let Some(mw_bin) = find_moonlightweb(app) {
-            if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
-                state.lock().await.access_pin = pin;
+            Err(error) => {
+                let name = if moonlight { "MoonlightWeb" } else { "EasyTier" };
+                errors.push(format!("{name}: {error}"));
             }
         }
     }
-
-    let mut mgr = state.lock().await;
-    if mgr.easytier_child.is_some() {
-        mgr.host_status = "ready".to_string();
+    if errors.is_empty() {
+        Ok(())
     } else {
-        mgr.host_status = "error".to_string();
-    }
-    let _ = app.emit("homelook://state", mgr.ui_state());
-}
-
-pub async fn bounce_moonlight_only(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
-    let (enabled, app_data_dir, stream_settings) = {
-        let mut mgr = state.lock().await;
-        if !mgr.config.host_enabled {
-            return;
-        }
-        mgr.stop_moonlight_only_sync();
-        mgr.cert_sha256.clear();
-        (
-            mgr.config.host_enabled,
-            mgr.app_data_dir.clone(),
-            mgr.config.stream_settings.clone(),
-        )
-    };
-    if !enabled {
-        return;
-    }
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let mw_dir = app_data_dir.join("moonlightweb");
-    let _ = std::fs::create_dir_all(&mw_dir);
-    let mw_cfg = mw_dir.join("settings.json");
-    let mw_log = mw_dir.join("server.log");
-    prepare_moonlightweb_config(&mw_cfg, &stream_settings);
-
-    let Some(mw_bin) = find_moonlightweb(app) else {
-        return;
-    };
-    match spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log) {
-        Ok(child) => {
-            state.lock().await.moonlight_child = Some(child);
-        }
-        Err(e) => {
-            state.lock().await.last_error = Some(e);
-            return;
-        }
-    }
-
-    for _ in 0..10 {
-        if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
-            state.lock().await.cert_sha256 = fp;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-    let (pin_opt, _) =
-        sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, Some(&stream_settings)).await;
-    if let Some(pin) = pin_opt {
-        state.lock().await.access_pin = pin;
-    } else if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
-        state.lock().await.access_pin = pin;
+        Err(errors.join("，"))
     }
 }
 
-fn pick_easytier_listen_port() -> u16 {
-    let v4_tcp = std::net::TcpListener::bind(("0.0.0.0", EASYTIER_LISTEN_PORT)).is_ok();
-    let v4_udp = std::net::UdpSocket::bind(("0.0.0.0", EASYTIER_LISTEN_PORT)).is_ok();
-    let v6_tcp = std::net::TcpListener::bind(("::", EASYTIER_LISTEN_PORT)).is_ok();
-    let v6_udp = std::net::UdpSocket::bind(("::", EASYTIER_LISTEN_PORT)).is_ok();
-    if v4_tcp && v4_udp && v6_tcp && v6_udp {
-        EASYTIER_LISTEN_PORT
-    } else {
-        0
-    }
-}
-
-async fn spawn_easytier_host(
+fn spawn_easytier_host(
     et_bin: &Path,
-    rpc_port: u16,
-    host_ip: &str,
-    network_name: &str,
-    network_secret: &str,
+    instance: &str,
+    ports: EasyTierPorts,
+    creds: &crate::protocol::MeshCredentials,
     bootstrap_peers: &[String],
-    no_tun: bool,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
-    let cidr_ip = format!("{host_ip}/24");
-    let rpc_addr = format!("127.0.0.1:{rpc_port}");
-    let listen_port = pick_easytier_listen_port();
-    let l_v4_tcp = format!("tcp://0.0.0.0:{listen_port}");
-    let l_v4_udp = format!("udp://0.0.0.0:{listen_port}");
-    let l_v6_tcp = format!("tcp://[::]:{listen_port}");
-    let l_v6_udp = format!("udp://[::]:{listen_port}");
+    cmd.kill_on_drop(true);
     cmd.args([
-        "--instance-name",
-        "homelook-host",
-        "--rpc-portal",
-        &rpc_addr,
-        "-i",
-        &cidr_ip,
-        "--network-name",
-        network_name,
-        "--network-secret",
-        network_secret,
-        "--latency-first",
-        "--multi-thread",
-        "--enable-kcp-proxy",
-        "--bind-device",
-        "true",
-        "-l",
-        &l_v4_tcp,
-        "-l",
-        &l_v4_udp,
-        "-l",
-        &l_v6_tcp,
-        "-l",
-        &l_v6_udp,
+        "--instance-name", instance,
+        "--rpc-portal", &format!("127.0.0.1:{}", ports.rpc),
+        "-i", &format!("{}/24", creds.host_ip),
+        "--network-name", &creds.network_name,
+        "--network-secret", &creds.network_secret,
+        "--latency-first", "--multi-thread", "--enable-kcp-proxy",
+        "--bind-device", "false",
+        // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
+        "--no-tun", "--use-smoltcp",
     ]);
+    for scheme in ["tcp", "udp"] {
+        cmd.arg("-l").arg(format!("{scheme}://0.0.0.0:{}", ports.v4));
+        if let Some(port) = ports.v6 {
+            cmd.arg("-l").arg(format!("{scheme}://[::]:{port}"));
+        }
+    }
     for peer in bootstrap_peers {
         cmd.arg("-p").arg(peer);
     }
-    if no_tun {
-        // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding
-        cmd.args(["--no-tun", "--use-smoltcp"]);
-    }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    for _ in 0..8 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("easytier-core exited early with {status}"));
-        }
-    }
-    Ok(child)
-}
-
-async fn query_moonlightweb_pin(mw_bin: &Path, mw_cfg: &Path) -> Option<String> {
-    for flag in ["--status", "--new-pin"] {
-        let mut cmd = Command::new(mw_bin);
-        configure_hidden_command(&mut cmd);
-        cmd.args(["--https-port", &MOONLIGHT_HTTPS_PORT.to_string()])
-            .arg("--config")
-            .arg(mw_cfg)
-            .arg(flag);
-        if let Ok(out) = cmd.output().await {
-            let text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if let Some(pin) = extract_6_digit_pin(&text) {
-                return Some(pin);
-            }
-        }
-    }
-    None
-}
-
-fn extract_6_digit_pin(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("pin") || line.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
-            let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() == 6 {
-                return Some(digits);
-            }
-            for tok in line.split(|c: char| !c.is_ascii_digit()) {
-                if tok.len() == 6 {
-                    return Some(tok.to_string());
-                }
-            }
-        }
-    }
-    None
+    cmd.spawn().map_err(|e| format!("启动 EasyTier 失败: {e}"))
 }
 
 #[derive(Debug)]
@@ -1329,243 +1850,735 @@ pub async fn probe_local_cert_sha256(port: u16) -> Result<String, String> {
     Ok(fp)
 }
 
+pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
+    let generation = state.lock().await.lifecycle_generation;
+    restart_generation(app, state, generation, false, false).await;
+}
+
+pub async fn update_host(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    sweep_disabled: bool,
+    update: impl FnOnce(&mut HostManager) -> Result<(), String>,
+) -> Result<UiState, String> {
+    let generation = {
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down {
+            return Err("HomeLook 正在退出".into());
+        }
+        update(&mut mgr)?;
+        mgr.invalidate_startup();
+        let enabled = mgr.config.host_enabled;
+        #[cfg(windows)]
+        if sweep_disabled && !enabled {
+            mgr.sweep_when_disabled = true;
+        }
+        mgr.reset_status(if enabled { "starting" } else { "stopped" });
+        let _ = app.emit("homelook://state", mgr.ui_state());
+        mgr.lifecycle_generation
+    };
+    restart_generation(app, state, generation, false, sweep_disabled).await;
+    Ok(state.lock().await.ui_state())
+}
+
+async fn restart_generation(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    generation: u64,
+    moonlight_only: bool,
+    sweep_disabled: bool,
+) {
+    let lifecycle = state.lock().await.lifecycle_lock.clone();
+    let _operation = lifecycle.lock().await;
+    {
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return;
+        }
+        let enabled = mgr.config.host_enabled;
+        mgr.reset_status(if enabled { "starting" } else { "stopped" });
+        let _ = app.emit("homelook://state", mgr.ui_state());
+    }
+    let result = restart_processes(app, state, generation, moonlight_only, sweep_disabled).await;
+    let mut mgr = state.lock().await;
+    if mgr.shutting_down || mgr.lifecycle_generation != generation {
+        return;
+    }
+    mgr.retry_after = Some(Instant::now() + RETRY_DELAY);
+    if let Err(error) = result {
+        mgr.reset_status("error");
+        mgr.last_error = Some(error);
+    }
+    let _ = app.emit("homelook://state", mgr.ui_state());
+}
+
+async fn restart_processes(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    generation: u64,
+    moonlight_only: bool,
+    sweep_disabled: bool,
+) -> Result<(), String> {
+    let (cfg, old_ports, mut changes) = {
+        let mgr = state.lock().await;
+        (mgr.config_snapshot(), mgr.easytier_ports, mgr.generation_changed.subscribe())
+    };
+    stop_children(state, moonlight_only).await?;
+
+    #[cfg(windows)]
+    if cfg.host_enabled || sweep_disabled || state.lock().await.sweep_when_disabled {
+        let recover_easytier = !moonlight_only;
+        let recovery = {
+            let mut mgr = state.lock().await;
+            mgr.recover_on_shutdown = true;
+            mgr.recovery.clone()
+        };
+        tokio::task::spawn_blocking(move || recovery.recover(true, recover_easytier))
+            .await.map_err(|e| e.to_string())?
+            .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+        let mut mgr = state.lock().await;
+        save_process_records(&mgr)?;
+        mgr.recover_on_shutdown = cfg.host_enabled;
+        if mgr.lifecycle_generation == generation {
+            mgr.sweep_when_disabled = false;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = sweep_disabled;
+
+    if !cfg.host_enabled || *changes.borrow_and_update() != generation {
+        if !moonlight_only && !cfg.host_enabled {
+            state.lock().await.easytier_ports = None;
+        }
+        return Ok(());
+    }
+    let start = async {
+        if !moonlight_only {
+            if let Some(ports) = old_ports {
+                wait_for_fixed_easytier_ports(ports).await.map_err(|e| format!("EasyTier: {e}"))?;
+                state.lock().await.easytier_ports = None;
+            }
+        }
+        wait_for_ports(|| MOONLIGHT_PORTS.into_iter().all(tcp_port_released))
+            .await.map_err(|e| format!("MoonlightWeb: {e}"))?;
+        start_children(app, state, &cfg, generation, moonlight_only).await
+    };
+    let result = tokio::select! {
+        biased;
+        _ = changes.changed() => return Ok(()),
+        result = start => result,
+    };
+    if let Err(error) = result {
+        return match stop_children(state, moonlight_only).await {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!("{error}；清理失败: {cleanup}")),
+        };
+    }
+    apply_pending_settings(state).await;
+    Ok(())
+}
+
+async fn start_children(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    cfg: &PersistedConfig,
+    generation: u64,
+    moonlight_only: bool,
+) -> Result<(), String> {
+    let mw_bin = find_moonlightweb(app).ok_or("未找到 MoonlightWeb 核心程序")?;
+    let easytier = if moonlight_only {
+        None
+    } else {
+        let bin = find_easytier_core(app).ok_or("未找到 EasyTier 核心程序")?;
+        let creds = derive_mesh_credentials(&cfg.device_id, &cfg.passcode)?;
+        let peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
+        if peers.is_empty() {
+            return Err("没有可用的 EasyTier 引导节点".into());
+        }
+        Some((bin, creds, peers))
+    };
+
+    let (mw, et, ports) = {
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return Ok(());
+        }
+        if !mgr.handshake_bound {
+            return Err(format!("握手端口 {HANDSHAKE_PORT} 尚未就绪"));
+        }
+        // Start MoonlightWeb as a headless core, using the latest persisted stream settings.
+        let mw_dir = mgr.app_data_dir.join("moonlightweb");
+        fs::create_dir_all(&mw_dir).map_err(|e| e.to_string())?;
+        let mw_cfg = mw_dir.join("settings.json");
+        let mw_log = mw_dir.join("server.log");
+        prepare_moonlightweb_config(&mw_cfg, &mgr.config.stream_settings)
+            .map_err(|e| format!("保存 MoonlightWeb 设置失败: {e}"))?;
+        let child = spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log)?;
+        mgr.moonlight_child = Some(ManagedChild::new(
+            child, &mw_bin, "--config", &mw_cfg.to_string_lossy(), MOONLIGHT_PORTS.to_vec(),
+        ));
+        mgr.pending_settings = true;
+        #[cfg(windows)]
+        save_process_records(&mgr)?;
+
+        if let Some((et_bin, creds, peers)) = easytier {
+            let ports = pick_dual_stack_listen_ports().map_err(|e| format!("选择 EasyTier 端口失败: {e}"))?;
+            let instance = format!("homelook-host-{}", cfg.device_id);
+            let child = spawn_easytier_host(&et_bin, &instance, ports, &creds, &peers)?;
+            #[cfg(windows)]
+            let fixed = ports.fixed();
+            #[cfg(not(windows))]
+            let fixed = Vec::new();
+            mgr.easytier_child = Some(ManagedChild::new(child, &et_bin, "--instance-name", &instance, fixed));
+            mgr.easytier_ports = Some(ports);
+            #[cfg(windows)]
+            save_process_records(&mgr)?;
+        }
+        (mgr.moonlight_child.clone(), mgr.easytier_child.clone(), mgr.easytier_ports)
+    };
+    let ports = ports.ok_or("EasyTier 端口未就绪")?;
+    if !moonlight_only {
+        timeout(STARTUP_TIMEOUT, wait_for_easytier(&et, ports.rpc)).await
+            .map_err(|_| "等待 EasyTier 启动超时".to_string())??;
+    }
+    let (pin, cert) = timeout(STARTUP_TIMEOUT, wait_for_moonlight(&mw, &et)).await
+        .map_err(|_| "等待 MoonlightWeb 原生主机、证书和 PIN 就绪超时".to_string())??;
+
+    let mut mgr = state.lock().await;
+    if mgr.lifecycle_generation == generation && !mgr.shutting_down && mgr.handshake_bound {
+        mgr.access_pin = pin;
+        mgr.cert_sha256 = cert;
+        mgr.web_url = format!("https://127.0.0.1:{MOONLIGHT_HTTPS_PORT}");
+        mgr.host_status = "ready".into();
+    }
+    Ok(())
+}
+
+async fn wait_for_easytier(child: &Option<Arc<ManagedChild>>, rpc: u16) -> Result<(), String> {
+    loop {
+        if !child_running(child).await {
+            return Err("EasyTier 启动时退出".into());
+        }
+        if matches!(timeout(Duration::from_millis(250), TcpStream::connect(("127.0.0.1", rpc))).await, Ok(Ok(_))) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_for_moonlight(
+    mw: &Option<Arc<ManagedChild>>,
+    et: &Option<Arc<ManagedChild>>,
+) -> Result<(String, String), String> {
+    loop {
+        let (mw_running, et_running) = tokio::join!(child_running(mw), child_running(et));
+        if !mw_running {
+            return Err("MoonlightWeb 启动时退出".into());
+        }
+        if !et_running {
+            return Err("EasyTier 启动时退出".into());
+        }
+        let (api, cert) = tokio::join!(
+            MoonlightApi::local(MOONLIGHT_HTTPS_PORT),
+            timeout(PROBE_TIMEOUT, probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT)),
+        );
+        if let (Some(api), Ok(Ok(cert))) = (api, cert) {
+            if !cert.is_empty() && api.native_health().await == NativeHealth::Ready {
+                if let Some(pin) = api.ensure_pin().await {
+                    if child_running(mw).await && child_running(et).await {
+                        return Ok((pin, cert));
+                    }
+                }
+            }
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+pub async fn apply_stream_settings(
+    state: &Arc<Mutex<HostManager>>,
+    settings: StreamSettings,
+) -> Result<UiState, String> {
+    let lifecycle = {
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down {
+            return Err("HomeLook 正在退出".into());
+        }
+        mgr.config.stream_settings = settings;
+        mgr.pending_settings = true;
+        mgr.save_sync();
+        mgr.lifecycle_lock.clone()
+    };
+    {
+        let _operation = lifecycle.lock().await;
+        apply_pending_settings(state).await;
+    }
+    Ok(state.lock().await.ui_state())
+}
+
+async fn apply_pending_settings(state: &Arc<Mutex<HostManager>>) {
+    let (settings, generation, mut changes) = {
+        let mgr = state.lock().await;
+        if !mgr.pending_settings || mgr.shutting_down {
+            return;
+        }
+        if !mgr.config.host_enabled {
+            let dir = mgr.app_data_dir.join("moonlightweb");
+            if fs::create_dir_all(&dir).is_ok() {
+                let _ = prepare_moonlightweb_config(&dir.join("settings.json"), &mgr.config.stream_settings);
+            }
+            return;
+        }
+        if mgr.host_status != "ready" {
+            return;
+        }
+        (mgr.config.stream_settings.clone(), mgr.lifecycle_generation, mgr.generation_changed.subscribe())
+    };
+    let apply = async {
+        match MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await {
+            Some(api) => api.apply_settings(&settings).await,
+            None => false,
+        }
+    };
+    let applied = tokio::select! {
+        biased;
+        _ = changes.changed() => false,
+        applied = apply => applied,
+    };
+    if applied {
+        let mut mgr = state.lock().await;
+        if mgr.lifecycle_generation == generation && mgr.config.stream_settings == settings {
+            mgr.pending_settings = false;
+        }
+    }
+}
+
+pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String> {
+    let lifecycle = {
+        let mut mgr = state.lock().await;
+        mgr.request_shutdown();
+        mgr.lifecycle_lock.clone()
+    };
+    let _operation = lifecycle.lock().await;
+    stop_children(state, false).await?;
+    #[cfg(windows)]
+    {
+        let recovery = {
+            let mgr = state.lock().await;
+            mgr.recover_on_shutdown.then(|| mgr.recovery.clone())
+        };
+        if let Some(recovery) = recovery {
+            tokio::task::spawn_blocking(move || recovery.recover(true, true))
+                .await.map_err(|e| e.to_string())?
+                .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+        }
+    }
+    let mut mgr = state.lock().await;
+    #[cfg(windows)]
+    {
+        save_process_records(&mgr)?;
+        mgr.recover_on_shutdown = false;
+    }
+    mgr.easytier_ports = None;
+    mgr.reset_status("stopped");
+    Ok(())
+}
+
+pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, message: &str) {
+    let mut mgr = state.lock().await;
+    mgr.shutting_down = false;
+    mgr.host_status = "error".into();
+    mgr.last_error = Some(message.to_string());
+    mgr.retry_after = Some(Instant::now() + Duration::from_secs(30));
+}
+
 pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        let mut restart_cooldown: u8 = 0;
-        let mut mw_bounce_cooldown: u8 = 0;
+        let period = Duration::from_secs(5);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut unhealthy_ticks = 0u8;
+        let mut observed_generation = None;
+        let cli = find_easytier_cli(&app);
+
         loop {
             interval.tick().await;
-            if restart_cooldown > 0 {
-                restart_cooldown -= 1;
-            }
-            if mw_bounce_cooldown > 0 {
-                mw_bounce_cooldown -= 1;
-            }
-
-            let (enabled, rpc_port, subnet_dot, dead_et, dead_mw) = {
-                let mut mgr = state.lock().await;
-                let dead = if mgr.config.host_enabled {
-                    match mgr.easytier_child.as_mut() {
-                        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-                        None => true,
-                    }
-                } else {
-                    false
-                };
-                let mw_dead = if mgr.config.host_enabled {
-                    match mgr.moonlight_child.as_mut() {
-                        Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-                        None => true,
-                    }
-                } else {
-                    false
-                };
-                let prefix = derive_mesh_credentials(&mgr.config.device_id, &mgr.config.passcode)
-                    .map(|c| format!("{}.", c.subnet_prefix))
-                    .unwrap_or_default();
-                (mgr.config.host_enabled, mgr.rpc_port, prefix, dead, mw_dead)
-            };
-
-            if enabled && dead_et && restart_cooldown == 0 {
-                restart_cooldown = 3;
-                start_or_restart_host(&app, &state).await;
-                continue;
-            }
-
-            if enabled && dead_mw && mw_bounce_cooldown == 0 {
-                mw_bounce_cooldown = 4;
-                bounce_moonlight_only(&app, &state).await;
-                let ui = state.lock().await.ui_state();
-                let _ = app.emit("homelook://state", ui);
-                continue;
-            }
-
-            let mut changed = false;
-            let mut p2p = false;
-            let mut relay_online = false;
-            if enabled {
-                if let Some(cli) = find_easytier_cli(&app) {
-                    let mut cmd = Command::new(cli);
-                    configure_hidden_command(&mut cmd);
-                    cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc_port}"), "peer"]);
-                    if let Ok(out) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await {
-                        if let Ok(res) = out {
-                            let txt = String::from_utf8_lossy(&res.stdout).to_ascii_lowercase();
-                            for line in txt.lines() {
-                                let has_tunnel = line.contains("p2p") || line.contains("relay");
-                                if !has_tunnel {
-                                    continue;
-                                }
-                                relay_online = true;
-                                if !subnet_dot.is_empty()
-                                    && line.contains(&subnet_dot)
-                                    && !line.contains("local")
-                                    && line.contains("p2p")
-                                {
-                                    p2p = true;
-                                }
-                            }
-                        }
-                    }
+            let (generation, mw, et, ports, subnet) = {
+                let mgr = state.lock().await;
+                if !mgr.config.host_enabled || mgr.shutting_down || mgr.host_status == "starting" {
+                    unhealthy_ticks = 0;
+                    continue;
                 }
-            }
-            let (mw_pin_opt, native_healthy) = if enabled {
-                sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, None).await
-            } else {
-                (None, true)
+                let subnet = derive_mesh_credentials(&mgr.config.device_id, &mgr.config.passcode)
+                    .map(|creds| format!("{}.", creds.subnet_prefix)).unwrap_or_default();
+                (mgr.lifecycle_generation, mgr.moonlight_child.clone(), mgr.easytier_child.clone(),
+                    mgr.easytier_ports, subnet)
             };
-
-            if enabled && !native_healthy && mw_bounce_cooldown == 0 {
-                mw_bounce_cooldown = 4;
-                bounce_moonlight_only(&app, &state).await;
-                let ui = state.lock().await.ui_state();
-                let _ = app.emit("homelook://state", ui);
-                continue;
+            if observed_generation != Some(generation) {
+                observed_generation = Some(generation);
+                unhealthy_ticks = 0;
             }
 
-            {
+            let (mw_running, et_running) = tokio::join!(child_running(&mw), child_running(&et));
+            let health_probe = async {
+                if !mw_running {
+                    return NativeHealth::Unavailable;
+                }
+                match MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await {
+                    Some(api) => api.native_health().await,
+                    None => NativeHealth::Unavailable,
+                }
+            };
+            let relay_probe = async {
+                if let (true, Some(cli), Some(ports)) = (et_running, cli.as_deref(), ports) {
+                    return easytier_status(cli, ports.rpc, &subnet).await;
+                }
+                (false, false)
+            };
+            let (health, (p2p, relay)) = tokio::join!(health_probe, relay_probe);
+            let (restart, moonlight_only, pending) = {
                 let mut mgr = state.lock().await;
-                if mgr.p2p_active != p2p {
+                if mgr.shutting_down || mgr.lifecycle_generation != generation || mgr.host_status == "starting"
+                    || !same_child(&mgr.moonlight_child, &mw) || !same_child(&mgr.easytier_child, &et)
+                {
+                    unhealthy_ticks = 0;
+                    continue;
+                }
+                if !mw_running || health == NativeHealth::Ready {
+                    unhealthy_ticks = 0;
+                } else {
+                    unhealthy_ticks = unhealthy_ticks.saturating_add(1);
+                }
+                let cooled_down = mgr.retry_after.is_none_or(|after| Instant::now() >= after);
+                let child_dead = !mw_running || !et_running;
+                let restart = cooled_down && (child_dead || unhealthy_ticks >= 3
+                    || (mgr.host_status == "error" && health == NativeHealth::Ready));
+                let status_changed = child_dead && mgr.host_status == "ready";
+                if status_changed {
+                    mgr.host_status = "error".into();
+                    mgr.last_error = Some(if !et_running { "EasyTier 已退出" } else { "MoonlightWeb 已退出" }.into());
+                }
+                if mgr.p2p_active != p2p || mgr.relay_online != relay || status_changed {
                     mgr.p2p_active = p2p;
-                    changed = true;
+                    mgr.relay_online = relay;
+                    let _ = app.emit("homelook://state", mgr.ui_state());
                 }
-                if mgr.relay_online != relay_online {
-                    mgr.relay_online = relay_online;
-                    changed = true;
-                }
-                if let Some(pin) = mw_pin_opt {
-                    if mgr.access_pin != pin {
-                        mgr.access_pin = pin;
-                        changed = true;
-                    }
-                }
-                if mgr.cert_sha256.is_empty() && mgr.moonlight_child.is_some() {
-                    drop(mgr);
-                    if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
-                        let mut mgr2 = state.lock().await;
-                        mgr2.cert_sha256 = fp;
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                let ui = state.lock().await.ui_state();
-                let _ = app.emit("homelook://state", ui);
+                let moonlight_only = et_running && (!mw_running || unhealthy_ticks >= 3);
+                (restart, moonlight_only, mgr.pending_settings && health == NativeHealth::Ready)
+            };
+            if restart {
+                unhealthy_ticks = 0;
+                restart_generation(&app, &state, generation, moonlight_only, false).await;
+            } else if pending {
+                let lifecycle = state.lock().await.lifecycle_lock.clone();
+                if let Ok(_operation) = lifecycle.try_lock() {
+                    apply_pending_settings(&state).await;
+                };
             }
         }
     });
 }
 
-async fn run_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>) {
-    let Ok(listener) = TcpListener::bind(("0.0.0.0", HANDSHAKE_PORT)).await else {
-        return;
-    };
-    let hostname = local_hostname();
-
-    loop {
-        let Ok((mut sock, _)) = listener.accept().await else {
-            break;
-        };
-        let state_ref = Arc::clone(&state);
-        let app_ref = app.clone();
-        let host_label = hostname.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let Ok(n) = sock.read(&mut buf).await else {
-                return;
-            };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("");
-            if !path.starts_with("/api/handshake") {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                return;
-            }
-
-            let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let mut ts = None;
-            let mut sig = None;
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    match k {
-                        "ts" => ts = v.parse::<u64>().ok(),
-                        "sig" => sig = Some(v),
-                        _ => {}
-                    }
-                }
-            }
-
-            let (passcode, mut access_pin, mut cert_sha256) = {
-                let mgr = state_ref.lock().await;
-                (
-                    mgr.config.passcode.clone(),
-                    mgr.access_pin.clone(),
-                    mgr.cert_sha256.clone(),
-                )
-            };
-
-            let valid = match (ts, sig) {
-                (Some(t), Some(s)) => verify_handshake(&passcode, t, s, unix_now()),
-                _ => false,
-            };
-
-            if !valid {
-                let _ = sock
-                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                return;
-            }
-
-            let (fresh_pin, native_healthy) =
-                sync_moonlightweb_local_core(MOONLIGHT_HTTPS_PORT, None).await;
-            if !native_healthy {
-                bounce_moonlight_only(&app_ref, &state_ref).await;
-                let mgr = state_ref.lock().await;
-                access_pin = mgr.access_pin.clone();
-                cert_sha256 = mgr.cert_sha256.clone();
-            } else if let Some(pin) = fresh_pin {
-                access_pin = pin.clone();
-                state_ref.lock().await.access_pin = pin;
-            }
-
-            if cert_sha256.is_empty() {
-                if let Ok(fp) = probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT).await {
-                    cert_sha256 = fp.clone();
-                    state_ref.lock().await.cert_sha256 = fp;
-                }
-            }
-            if !is_valid_6_digit_pin(&access_pin) {
-                access_pin.clear();
-            }
-            if access_pin.is_empty() {
-                if let Some(mw_bin) = find_moonlightweb(&app_ref) {
-                    let mw_cfg = state_ref.lock().await.app_data_dir.join("moonlightweb").join("settings.json");
-                    if let Some(pin) = query_moonlightweb_pin(&mw_bin, &mw_cfg).await {
-                        access_pin = pin.clone();
-                        state_ref.lock().await.access_pin = pin;
-                    }
-                }
-            }
-
-            let payload = HandshakeResponse {
-                hostname: host_label,
-                os: std::env::consts::OS.to_string(),
-                https_port: MOONLIGHT_HTTPS_PORT,
-                access_pin,
-                cert_sha256,
-            };
-            let body = serde_json::to_string(&payload).unwrap_or_default();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-        });
+fn same_child(current: &Option<Arc<ManagedChild>>, observed: &Option<Arc<ManagedChild>>) -> bool {
+    match (current, observed) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
+}
+
+async fn easytier_status(cli: &Path, rpc: u16, subnet: &str) -> (bool, bool) {
+    let mut cmd = Command::new(cli);
+    configure_hidden_command(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd.args(["--rpc-portal", &format!("127.0.0.1:{rpc}"), "peer"]);
+    let Ok(Ok(result)) = timeout(PROBE_TIMEOUT, cmd.output()).await else {
+        return (false, false);
+    };
+    let text = String::from_utf8_lossy(&result.stdout).to_ascii_lowercase();
+    let mut p2p = false;
+    let mut relay = false;
+    for line in text.lines().filter(|line| !line.contains("local")) {
+        let direct = line.contains("p2p");
+        relay |= direct || line.contains("relay");
+        p2p |= direct && !subnet.is_empty() && line.contains(subnet);
+    }
+    (p2p, relay)
+}
+
+fn instance_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_IDENTIFIER)
+}
+
+pub enum SingleInstanceResult {
+    Acquired(File),
+    FocusedExisting,
+    Unavailable(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct InstancePort {
+    port: u16,
+    token: String,
+}
+
+pub fn try_acquire_primary_or_focus_existing() -> SingleInstanceResult {
+    use SingleInstanceResult::*;
+
+    let dir = instance_dir();
+    let lock = match fs::create_dir_all(&dir).and_then(|()| {
+        File::options().read(true).write(true).create(true).truncate(false).open(dir.join("instance.lock"))
+    }) {
+        Ok(lock) => lock,
+        Err(error) => return Unavailable(format!("无法打开 HomeLook 实例锁: {error}")),
+    };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        match lock.try_lock() {
+            Ok(()) => return Acquired(lock),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Unavailable(format!("无法锁定 HomeLook 实例: {error}")),
+        }
+        if let Some(endpoint) = fs::read(dir.join("instance.port")).ok()
+            .and_then(|raw| serde_json::from_slice::<InstancePort>(&raw).ok())
+            .filter(|endpoint| endpoint.token.len() == 64 && endpoint.token.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            // Try the dedicated loopback sentinel before the fixed handshake port.
+            for port in [endpoint.port, HANDSHAKE_PORT] {
+                let budget = Duration::from_secs(3).saturating_sub(start.elapsed())
+                    .min(Duration::from_millis(150));
+                if !budget.is_zero() && wake_existing(port, &endpoint.token, budget) {
+                    return FocusedExisting;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Unavailable("HomeLook 实例锁在 3 秒内未释放，且未收到有效的窗口唤醒响应".into())
+}
+
+fn wake_existing(port: u16, token: &str, budget: Duration) -> bool {
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), budget) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(budget)).is_err() || stream.set_write_timeout(Some(budget)).is_err() {
+        return false;
+    }
+    let request = format!("GET /api/focus?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    let _ = stream.take(2048).read_to_string(&mut response);
+    focus_confirmed(&response)
+}
+
+fn focus_confirmed(response: &str) -> bool {
+    let Some((headers, _)) = response.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let mut lines = headers.lines();
+    let mut status = lines.next().unwrap_or_default().split_ascii_whitespace();
+    matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        && status.next() == Some("204")
+        && lines.filter_map(|line| line.split_once(':'))
+            .any(|(name, value)| name.eq_ignore_ascii_case("X-HomeLook-Focus") && value.trim() == "1")
+}
+
+pub fn prepare_focus_server() -> io::Result<(StdListener, Option<StdListener>, String)> {
+    let sentinel = StdListener::bind(("127.0.0.1", 0))?;
+    sentinel.set_nonblocking(true)?;
+    let endpoint = InstancePort {
+        port: sentinel.local_addr()?.port(),
+        token: hex::encode(rand::random::<[u8; 32]>()),
+    };
+    let dir = instance_dir();
+    let temp = dir.join("instance.port.tmp");
+    fs::write(&temp, serde_json::to_vec(&endpoint)?)?;
+    fs::rename(temp, dir.join("instance.port"))?;
+    let handshake = bind_handshake().ok();
+    Ok((sentinel, handshake, endpoint.token))
+}
+
+fn bind_handshake() -> io::Result<StdListener> {
+    let listener = StdListener::bind(("0.0.0.0", HANDSHAKE_PORT))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+pub fn start_focus_server(app: AppHandle, state: Arc<Mutex<HostManager>>, listener: StdListener) {
+    tauri::async_runtime::spawn(async move {
+        match TcpListener::from_std(listener) {
+            Ok(listener) => serve_listener(app, state, listener, false).await,
+            Err(error) => eprintln!("无法启动 HomeLook 唤醒服务: {error}"),
+        }
+    });
+}
+
+pub fn start_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>, prebound: Option<StdListener>) {
+    tauri::async_runtime::spawn(async move {
+        let mut candidate = prebound;
+        loop {
+            let listener = candidate.take().map_or_else(bind_handshake, Ok).and_then(TcpListener::from_std);
+            state.lock().await.handshake_bound = listener.is_ok();
+            match listener {
+                Ok(listener) => {
+                    serve_listener(app.clone(), state.clone(), listener, true).await;
+                    state.lock().await.handshake_bound = false;
+                }
+                Err(_) => sleep(Duration::from_secs(1)).await,
+            }
+        }
+    });
+}
+
+async fn serve_listener(app: AppHandle, state: Arc<Mutex<HostManager>>, listener: TcpListener, handshake: bool) {
+    loop {
+        match listener.accept().await {
+            Ok((mut socket, peer)) => {
+                let (app, state) = (app.clone(), state.clone());
+                tokio::spawn(async move {
+                    let _ = timeout(Duration::from_secs(5), serve_request(&app, &state, &mut socket, peer, handshake)).await;
+                });
+            }
+            Err(_) => sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+async fn serve_request(
+    app: &AppHandle,
+    state: &Arc<Mutex<HostManager>>,
+    socket: &mut TcpStream,
+    peer: SocketAddr,
+    handshake: bool,
+) -> io::Result<()> {
+    let mut request = Vec::new();
+    let mut chunk = [0; 1024];
+    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = socket.read(&mut chunk).await?;
+        if read == 0 || request.len() + read > 8192 {
+            return Ok(());
+        }
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let request = String::from_utf8_lossy(&request);
+    let mut first = request.lines().next().unwrap_or_default().split_whitespace();
+    let method = first.next();
+    let uri = first.next().unwrap_or_default();
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    if method != Some("GET") {
+        return respond(socket, "405 Method Not Allowed", "", "").await;
+    }
+    match path {
+        "/api/focus" => {
+            let focus = timeout(Duration::from_millis(220), serve_focus(app, state, peer, query)).await.unwrap_or(false);
+            if focus {
+                respond(socket, "204 No Content", "X-HomeLook-Focus: 1\r\n", "").await
+            } else {
+                respond(socket, "503 Service Unavailable", "", "").await
+            }
+        }
+        "/api/handshake" if handshake => {
+            match timeout(Duration::from_millis(3750), serve_handshake(state, query)).await {
+                Ok(Ok(payload)) => {
+                    let body = serde_json::to_string(&payload)?;
+                    respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
+                }
+                Ok(Err(status)) => respond(socket, status, "", "").await,
+                Err(_) => respond(socket, "503 Service Unavailable", "", "").await,
+            }
+        }
+        _ => respond(socket, "404 Not Found", "", "").await,
+    }
+}
+
+async fn respond(socket: &mut TcpStream, status: &str, headers: &str, body: &str) -> io::Result<()> {
+    let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    socket.write_all(response.as_bytes()).await
+}
+
+async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: SocketAddr, query: &str) -> bool {
+    let authorized = {
+        let mgr = state.lock().await;
+        !mgr.shutting_down && peer.ip().is_loopback() && query.strip_prefix("token=") == Some(mgr.focus_token.as_str())
+    };
+    if !authorized {
+        return false;
+    }
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    if app.run_on_main_thread(move || {
+        let _ = sent.send(crate::tray::focus_main_window(&handle));
+    }).is_err() {
+        return false;
+    }
+    received.await.unwrap_or(false)
+}
+
+async fn serve_handshake(
+    state: &Arc<Mutex<HostManager>>,
+    query: &str,
+) -> Result<HandshakeResponse, &'static str> {
+    const UNAVAILABLE: &str = "503 Service Unavailable";
+    let mut ts = None;
+    let mut sig = None;
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match key {
+            "ts" => ts = value.parse::<u64>().ok(),
+            "sig" => sig = Some(value),
+            _ => {}
+        }
+    }
+    let lifecycle = state.lock().await.lifecycle_lock.clone();
+    let _operation = lifecycle.try_lock().map_err(|_| UNAVAILABLE)?;
+    let (mut response, previous, current_pin, generation) = {
+        let mgr = state.lock().await;
+        if !mgr.config.host_enabled || mgr.shutting_down || !mgr.handshake_bound {
+            return Err(UNAVAILABLE);
+        }
+        if !ts.zip(sig).is_some_and(|(ts, sig)| verify_handshake(&mgr.config.passcode, ts, sig, unix_now())) {
+            return Err("401 Unauthorized");
+        }
+        if mgr.host_status != "ready" {
+            return Err(UNAVAILABLE);
+        }
+        let response = HandshakeResponse {
+            hostname: mgr.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
+            https_port: MOONLIGHT_HTTPS_PORT,
+            access_pin: String::new(),
+            cert_sha256: mgr.cert_sha256.clone(),
+        };
+        (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
+    };
+    if response.cert_sha256.is_empty() {
+        response.cert_sha256 = timeout(PROBE_TIMEOUT, probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT))
+            .await.map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+        if response.cert_sha256.is_empty() {
+            return Err(UNAVAILABLE);
+        }
+    }
+    let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await.ok_or(UNAVAILABLE)?;
+    if let Some((pin, issued)) = &previous {
+        if issued.elapsed() < ISSUED_PIN_TTL {
+            let status = api.get("/api/auth/status").await;
+            if issued_pin_is_protected(pin, issued.elapsed(), status.as_ref()) {
+                return Err(UNAVAILABLE);
+            }
+        }
+    }
+    let prior_pin = previous.as_ref().map_or(current_pin.as_str(), |(pin, _)| pin.as_str());
+    response.access_pin = api.fresh_pin(Some(prior_pin)).await.ok_or(UNAVAILABLE)?;
+
+    let mut mgr = state.lock().await;
+    if mgr.shutting_down || !mgr.config.host_enabled || mgr.lifecycle_generation != generation {
+        return Err(UNAVAILABLE);
+    }
+    mgr.last_issued_pin = Some((response.access_pin.clone(), Instant::now()));
+    mgr.access_pin.clone_from(&response.access_pin);
+    mgr.cert_sha256.clone_from(&response.cert_sha256);
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -1586,23 +2599,34 @@ mod tests {
         assert_eq!(map.get("stream_bitrate"), Some(&json!(50000)));
         assert_eq!(map.get("stream_bitrate_auto"), Some(&json!(false)));
         assert_eq!(map.get("stream_fps"), Some(&json!(120)));
-        assert_eq!(map.get("stream_resolution"), Some(&json!("custom")));
+        assert_eq!(map.get("stream_resolution"), Some(&json!("fixed")));
         assert_eq!(map.get("stream_custom_width"), Some(&json!(2560)));
         assert_eq!(map.get("stream_custom_height"), Some(&json!(1440)));
+        assert_eq!(map.get("stream_height"), Some(&json!(1440)));
         assert_eq!(map.get("video_codec"), Some(&json!("hevc")));
         assert_eq!(map.get("video_enhancement"), Some(&json!("on")));
         assert_eq!(map.get("audio_source"), Some(&json!("focused")));
+        assert!(!map.contains_key("upnp_enabled"));
+    }
+
+    #[test]
+    fn test_adaptive_resolutions_and_system_audio() {
+        let mut settings = StreamSettings::default();
+        assert_eq!(settings.to_moonlight_json()["stream_resolution"], "device");
+        assert_eq!(settings.to_moonlight_json()["audio_source"], "all");
+        settings.resolution = "source".into();
+        assert_eq!(settings.to_moonlight_json()["stream_resolution"], "auto");
     }
 
     #[test]
     fn test_prepare_moonlightweb_config_disables_internet_and_notices() {
         let tmp_path = std::env::temp_dir().join(format!(
             "homelook-test-mw-{}.json",
-            unix_now()
+            rand::random::<u64>()
         ));
-        let _ = std::fs::write(&tmp_path, r#"{"internet_access_enabled":true,"stream_notifications":true}"#);
+        fs::write(&tmp_path, r#"{"internet_access_enabled":true,"stream_notifications":true,"upnp_enabled":true,"rendezvous_server":"stale"}"#).unwrap();
         let ss = StreamSettings::default();
-        prepare_moonlightweb_config(&tmp_path, &ss);
+        prepare_moonlightweb_config(&tmp_path, &ss).unwrap();
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tmp_path).unwrap()).unwrap();
         let _ = std::fs::remove_file(&tmp_path);
 
@@ -1610,6 +2634,44 @@ mod tests {
         assert_eq!(parsed.get("stream_notifications"), Some(&json!(false)));
         assert_eq!(parsed.get("native_host_enabled"), Some(&json!(true)));
         assert_eq!(parsed.get("setup_completed"), Some(&json!(true)));
+        assert_eq!(parsed.get("upnp_enabled"), Some(&json!(false)));
+        assert!(parsed.get("rendezvous_server").is_none());
+    }
+
+    #[test]
+    fn partial_doh_failure_preserves_cached_ipv4_peers() {
+        let now = Instant::now();
+        let host = "relay.example";
+        let ipv4 = "203.0.113.1".parse().unwrap();
+        let ipv6 = "2001:db8::1".parse().unwrap();
+        let mut cache = BootstrapCache::new();
+        update_bootstrap_cache(&mut cache, host, Some(vec![ipv4]), Some(vec![]), now);
+        update_bootstrap_cache(&mut cache, host, None, Some(vec![]), now);
+        assert_eq!(cached_ips(&cache, host, now), vec![ipv4]);
+        update_bootstrap_cache(&mut cache, host, None, Some(vec![ipv6]), now);
+        assert_eq!(cached_ips(&cache, host, now), vec![ipv6, ipv4]);
+        update_bootstrap_cache(&mut cache, host, Some(vec![]), Some(vec![]), now);
+        assert!(cached_ips(&cache, host, now).is_empty());
+    }
+
+    #[test]
+    fn protects_an_issued_pin_until_consumed_or_expired() {
+        let pending = json!({"pin": "123456", "pin_consumed": false});
+        let consumed = json!({"pin": "123456", "pin_consumed": true});
+        let replaced = json!({"pin": "345678", "pin_consumed": false});
+        let elapsed = Duration::from_secs(29);
+        assert!(issued_pin_is_protected("123456", elapsed, Some(&pending)));
+        assert!(issued_pin_is_protected("123456", elapsed, None));
+        assert!(!issued_pin_is_protected("123456", Duration::from_secs(1), Some(&consumed)));
+        assert!(!issued_pin_is_protected("123456", elapsed, Some(&replaced)));
+        assert!(!issued_pin_is_protected("123456", Duration::from_secs(30), Some(&pending)));
+    }
+
+    #[test]
+    fn focus_requires_status_and_header() {
+        assert!(focus_confirmed("HTTP/1.1 204 No Content\r\nX-HomeLook-Focus: 1\r\n\r\n"));
+        assert!(!focus_confirmed("HTTP/1.1 204 No Content\r\n\r\n"));
+        assert!(!focus_confirmed("HTTP/1.1 200 OK\r\nX-HomeLook-Focus: 1\r\n\r\n"));
     }
 
     #[test]

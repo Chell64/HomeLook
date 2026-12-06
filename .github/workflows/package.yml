@@ -51,7 +51,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/resources/bin
-          key: upstream-win-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v1
+          key: upstream-win-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v2
 
       - name: Fetch EasyTier and MoonlightWeb (Windows x64)
         if: steps.cache-up-win.outputs.cache-hit != 'true'
@@ -115,44 +115,87 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src-tauri/resources/bin
-          key: upstream-mac-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v1
+          key: upstream-mac-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v2
 
       - name: Fetch EasyTier and MoonlightWeb (macOS arm64)
         if: steps.cache-up-mac.outputs.cache-hit != 'true'
+        shell: bash
         run: |
           mkdir -p src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
 
           curl -fsSL --retry 4 "https://github.com/EasyTier/EasyTier/releases/download/${{ env.EASYTIER_VERSION }}/easytier-macos-aarch64-${{ env.EASYTIER_VERSION }}.zip" -o "$RUNNER_TEMP/easytier-mac.zip"
           mkdir -p "$RUNNER_TEMP/et-mac"
           unzip -q -o "$RUNNER_TEMP/easytier-mac.zip" -d "$RUNNER_TEMP/et-mac"
-          find "$RUNNER_TEMP/et-mac" -type f \( -name "easytier-core" -o -name "easytier-cli" \) -exec cp {} src-tauri/resources/bin/easytier/ \;
-          chmod +x src-tauri/resources/bin/easytier/*
+          for binary in easytier-core easytier-cli; do
+            source=$(find "$RUNNER_TEMP/et-mac" -type f -name "$binary" -print)
+            install -m 755 "$source" "src-tauri/resources/bin/easytier/$binary"
+          done
 
           curl -fsSL --retry 4 "https://github.com/linckosz/moonlight-web/releases/download/v${{ env.MOONLIGHTWEB_VERSION }}/moonlightweb-${{ env.MOONLIGHTWEB_VERSION }}-macos-arm64.pkg" -o "$RUNNER_TEMP/moonlightweb.pkg"
           rm -rf "$RUNNER_TEMP/mw-pkg"
           pkgutil --expand-full "$RUNNER_TEMP/moonlightweb.pkg" "$RUNNER_TEMP/mw-pkg"
-          MW_APP=$(find "$RUNNER_TEMP/mw-pkg" -maxdepth 5 -name "MoonlightWeb.app" -type d | head -n 1)
+          MW_APP=$(find "$RUNNER_TEMP/mw-pkg" -maxdepth 5 -name "MoonlightWeb.app" -type d -prune -print)
           if [ -z "$MW_APP" ]; then
             echo "MoonlightWeb.app not found in expanded pkg"
             exit 1
           fi
           ditto "$MW_APP" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app"
           /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/Info.plist" 2>/dev/null || \
-            /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/Info.plist"
           chmod -R +x "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/MacOS"
 
           ls -la src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
 
-      - name: Build macOS DMG and App bundle
-        run: cargo tauri build --target aarch64-apple-darwin --bundles dmg,app
+      - name: Build macOS App bundle
+        run: cargo tauri build --target aarch64-apple-darwin --bundles app
+
+      - name: Restore nested app, sign and create macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          APP_PATH="$BUNDLE_DIR/macos/HomeLook.app"
+          BIN_DIR="$APP_PATH/Contents/Resources/resources/bin"
+          MW_SOURCE="src-tauri/resources/bin/moonlightweb/MoonlightWeb.app"
+          MW_DEST="$BIN_DIR/moonlightweb/MoonlightWeb.app"
+
+          if [[ ! -d "$BIN_DIR" || ! -x "$MW_SOURCE/Contents/MacOS/MoonlightWeb" ]]; then
+            echo "::error::HomeLook.app resources or the MoonlightWeb executable are missing"
+            exit 1
+          fi
+
+          # Replace Tauri's copy so Qt framework symlinks are preserved.
+          rm -rf "$MW_DEST"
+          mkdir -p "$BIN_DIR/moonlightweb"
+          ditto "$MW_SOURCE" "$MW_DEST"
+
+          # Sign the executables under Resources explicitly before sealing HomeLook.app.
+          xattr -cr "$APP_PATH"
+          codesign --force --deep --sign - "$MW_DEST"
+          codesign --verify --deep --strict "$MW_DEST"
+          for binary in easytier-core easytier-cli; do
+            codesign --force --sign - "$BIN_DIR/easytier/$binary"
+            codesign --verify --strict "$BIN_DIR/easytier/$binary"
+          done
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          VERSION=$(node -p 'require("./package.json").version')
+          DMG_ROOT=$(mktemp -d "$RUNNER_TEMP/homelook-dmg.XXXXXX")
+          trap 'rm -rf "$DMG_ROOT"' EXIT
+          ditto "$APP_PATH" "$DMG_ROOT/HomeLook.app"
+          ln -s /Applications "$DMG_ROOT/Applications"
+          mkdir -p "$BUNDLE_DIR/dmg"
+          hdiutil create -ov -format UDZO -volname HomeLook -srcfolder "$DMG_ROOT" \
+            "$BUNDLE_DIR/dmg/HomeLook_${VERSION}_aarch64.dmg"
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: HomeLook-macos-arm64
-          path: |
-            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/dmg/*.dmg
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
 
   release:
     needs: [package-windows, package-macos]
@@ -167,8 +210,8 @@ jobs:
       - name: Create Draft Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.0-ci-{0}', github.run_number) }}
-          name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.0-ci-{0}', github.run_number) }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.1-ci-{0}', github.run_number) }}
+          name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.1-ci-{0}', github.run_number) }}
           draft: true
           files: |
             artifacts/HomeLook-windows-x64/**/*.exe

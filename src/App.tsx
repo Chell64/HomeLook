@@ -77,10 +77,12 @@ function Switch({
   checked,
   onChange,
   ariaLabel,
+  disabled,
 }: {
   checked: boolean;
   onChange: () => void;
   ariaLabel?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -88,8 +90,9 @@ function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={ariaLabel}
+      disabled={disabled}
       onClick={onChange}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:cursor-default ${
         checked ? "bg-sky-500" : "bg-slate-300 dark:bg-slate-600"
       }`}
     >
@@ -137,6 +140,9 @@ function SegmentedGroup<T extends string | number>({
 export default function App() {
   const [tab, setTab] = useState<NavTab>("remote");
   const [state, setState] = useState<UiState | null>(null);
+  const [pendingHostAction, setPendingHostAction] = useState<
+    "starting" | "stopping" | null
+  >(null);
 
   const [showPass, setShowPass] = useState(false);
   const [editingPass, setEditingPass] = useState(false);
@@ -227,15 +233,17 @@ export default function App() {
   };
 
   const handleToggleHost = async () => {
-    if (!state) return;
+    if (!state || pendingHostAction) return;
+    const enabled = !state.host_enabled;
+    setPendingHostAction(enabled ? "starting" : "stopping");
     try {
-      const next = await invoke<UiState>("set_host_enabled", {
-        enabled: !state.host_enabled,
-      });
+      const next = await invoke<UiState>("set_host_enabled", { enabled });
       setState(next);
     } catch (err) {
       showToast(String(err));
       void refreshState();
+    } finally {
+      setPendingHostAction(null);
     }
   };
 
@@ -340,12 +348,36 @@ export default function App() {
     }
   };
 
-  const statusDotClass = useMemo(() => {
-    if (!state || !state.host_enabled) return "bg-slate-400";
-    if (state.host_status === "ready") return "bg-emerald-500";
-    if (state.host_status === "error") return "bg-rose-500";
-    return "bg-amber-400";
-  }, [state]);
+  const hostStatus = useMemo(() => {
+    if (!pendingHostAction) {
+      if (state?.host_status === "error") {
+        return {
+          label: "被控异常",
+          dot: "bg-rose-500",
+          pill: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+        };
+      }
+      if (!state?.host_enabled) {
+        return {
+          label: "被控已关闭",
+          dot: "bg-slate-400",
+          pill: "bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300",
+        };
+      }
+      if (state.host_status === "ready") {
+        return {
+          label: "被控就绪",
+          dot: "bg-emerald-500",
+          pill: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+        };
+      }
+    }
+    return {
+      label: pendingHostAction === "stopping" ? "正在关闭..." : "正在启动...",
+      dot: "bg-amber-400",
+      pill: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+    };
+  }, [pendingHostAction, state]);
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode }[] = [
     { id: "remote", label: "远程控制", icon: <Monitor className="w-4 h-4" /> },
@@ -363,7 +395,7 @@ export default function App() {
       <aside className="sidebar-surface w-44 shrink-0 border-r border-black/[0.06] dark:border-white/[0.08] flex flex-col justify-between p-3">
         <div className="flex flex-col gap-5">
           <div className="flex items-center gap-2.5 px-2 pt-1">
-            <span className={`w-2.5 h-2.5 rounded-full ${statusDotClass}`} />
+            <span className={`w-2.5 h-2.5 rounded-full ${hostStatus.dot}`} />
             <span className="text-[15px] font-bold tracking-tight">
               HomeLook
             </span>
@@ -427,7 +459,12 @@ export default function App() {
                         允许被控
                       </span>
                       <Switch
-                        checked={Boolean(state?.host_enabled)}
+                        checked={
+                          pendingHostAction
+                            ? pendingHostAction === "starting"
+                            : Boolean(state?.host_enabled)
+                        }
+                        disabled={!state || pendingHostAction !== null}
                         onChange={() => void handleToggleHost()}
                         ariaLabel="允许被控"
                       />
@@ -558,6 +595,12 @@ export default function App() {
 
                 {/* Status Pills */}
                 <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-black/[0.05] dark:border-white/[0.06]">
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${hostStatus.pill}`}
+                    role="status"
+                  >
+                    {hostStatus.label}
+                  </span>
                   <span className="mono text-[11px] px-2 py-0.5 rounded-md bg-black/[0.04] dark:bg-white/[0.08] text-slate-600 dark:text-slate-300">
                     {state?.host_ip || "--"}
                   </span>
@@ -572,11 +615,6 @@ export default function App() {
                         节点在线
                       </span>
                     )
-                  )}
-                  {state?.tun_mode === "no-tun" && state?.host_enabled && (
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                      No-TUN
-                    </span>
                   )}
                   {state?.last_error && (
                     <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-600 dark:text-rose-400 truncate max-w-full">

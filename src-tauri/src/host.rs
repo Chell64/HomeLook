@@ -9,7 +9,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdListener, UdpSocket};
@@ -36,6 +36,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(15);
 const ISSUED_PIN_TTL: Duration = Duration::from_secs(30);
+const MAX_LIVE_SESSIONS: usize = 16;
+const MAX_ENDED_SESSIONS: usize = 32;
+const LIVE_SESSION_TTL: Duration = Duration::from_secs(90);
+const PRIVACY_ACTION_TIMEOUT: Duration = Duration::from_millis(3600);
 const APP_IDENTIFIER: &str = "io.homelook.app";
 
 fn local_hostname() -> String {
@@ -251,6 +255,16 @@ pub struct HostManager {
     focus_token: String,
     last_issued_pin: Option<(String, Instant)>,
     last_remote_activity: Option<Instant>,
+    live_sessions: Vec<(String, Instant)>,
+    ended_sessions: VecDeque<String>,
+    legacy_session_seen_at: Option<Instant>,
+    active_remote_session: Option<String>,
+    active_session_handshake_gen: u64,
+    handshake_generation: u64,
+    curtain_owner_sessions: Vec<(String, u64)>,
+    legacy_curtain_owner: Option<u64>,
+    curtain_owner_handshake_gen: u64,
+    curtain_action_lock: Arc<Mutex<()>>,
     lifecycle_lock: Arc<Mutex<()>>,
     lifecycle_generation: u64,
     generation_changed: watch::Sender<u64>,
@@ -269,6 +283,7 @@ impl HostManager {
     pub fn load(_app: &AppHandle, focus_token: String, handshake_bound: bool) -> Arc<Mutex<Self>> {
         let base_dir = instance_dir();
         let _ = std::fs::create_dir_all(&base_dir);
+        crate::native_ui::init_display_recovery(&base_dir);
         let config_path = base_dir.join("state.json");
 
         let mut config: PersistedConfig = std::fs::read_to_string(&config_path)
@@ -290,7 +305,28 @@ impl HostManager {
 
         #[cfg(windows)]
         let recovery = windows_process::Recovery::new(_app, &base_dir, &config.device_id);
-        let mgr = Self {
+        let mgr = Self::new(
+            base_dir,
+            config_path,
+            config,
+            focus_token,
+            handshake_bound,
+            #[cfg(windows)]
+            recovery,
+        );
+        mgr.save_sync();
+        Arc::new(Mutex::new(mgr))
+    }
+
+    fn new(
+        base_dir: PathBuf,
+        config_path: PathBuf,
+        config: PersistedConfig,
+        focus_token: String,
+        handshake_bound: bool,
+        #[cfg(windows)] recovery: windows_process::Recovery,
+    ) -> Self {
+        Self {
             hostname: local_hostname(),
             config,
             config_path,
@@ -320,21 +356,192 @@ impl HostManager {
             focus_token,
             last_issued_pin: None,
             last_remote_activity: None,
+            live_sessions: Vec::new(),
+            ended_sessions: VecDeque::new(),
+            legacy_session_seen_at: None,
+            active_remote_session: None,
+            active_session_handshake_gen: 0,
+            handshake_generation: 0,
+            curtain_owner_sessions: Vec::new(),
+            legacy_curtain_owner: None,
+            curtain_owner_handshake_gen: 0,
+            curtain_action_lock: Arc::new(Mutex::new(())),
             lifecycle_lock: Arc::new(Mutex::new(())),
             lifecycle_generation: 0,
             generation_changed: watch::channel(0).0,
             shutting_down: false,
             pending_settings: true,
             retry_after: None,
-        };
-        mgr.save_sync();
-        Arc::new(Mutex::new(mgr))
+        }
     }
 
     fn save_sync(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.config) {
             let _ = std::fs::write(&self.config_path, json);
         }
+    }
+
+    fn prune_stale_live_sessions(&mut self, now: Instant) {
+        self.prune_stale_live_sessions_excluding(now, None, false);
+    }
+
+    fn prune_stale_live_sessions_excluding(
+        &mut self,
+        now: Instant,
+        keep_session: Option<&str>,
+        keep_legacy_session: bool,
+    ) {
+        if !keep_legacy_session
+            && self.legacy_session_seen_at.is_some_and(|last_activity| {
+                now.saturating_duration_since(last_activity) > LIVE_SESSION_TTL
+            })
+        {
+            self.legacy_session_seen_at = None;
+            self.legacy_curtain_owner = None;
+        }
+        self.live_sessions.retain(|(session, last_activity)| {
+            keep_session == Some(session.as_str())
+                || now.saturating_duration_since(*last_activity) <= LIVE_SESSION_TTL
+        });
+        self.curtain_owner_sessions.retain(|(owner, _)| {
+            self.live_sessions.iter().any(|(sid, _)| sid == owner)
+        });
+        self.active_remote_session = self.live_sessions.last().map(|(sid, _)| sid.clone());
+    }
+
+    fn record_session_handshake(&mut self, req_session: Option<&str>) {
+        if self.session_has_ended(req_session) {
+            return;
+        }
+        let now = Instant::now();
+        self.handshake_generation = self.handshake_generation.wrapping_add(1);
+        if let Some(sid) = req_session {
+            self.register_live_session(sid, now);
+        } else {
+            self.legacy_session_seen_at = Some(now);
+            if self.live_sessions.is_empty() {
+                self.active_session_handshake_gen = self.handshake_generation;
+            }
+        }
+        self.last_remote_activity = Some(now);
+    }
+
+    fn register_live_session(&mut self, sid: &str, now: Instant) {
+        self.live_sessions.retain(|(session, _)| session != sid);
+        self.live_sessions.push((sid.to_string(), now));
+        let overflow = self.live_sessions.len().saturating_sub(MAX_LIVE_SESSIONS);
+        self.live_sessions.drain(..overflow);
+        self.active_remote_session = Some(sid.to_string());
+        self.active_session_handshake_gen = self.handshake_generation;
+    }
+
+    fn session_has_ended(&self, req_session: Option<&str>) -> bool {
+        req_session.is_some_and(|sid| self.ended_sessions.iter().any(|session| session == sid))
+    }
+
+    #[must_use]
+    fn accept_action_session(
+        &mut self,
+        action: &HostAction,
+        req_session: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if self.session_has_ended(req_session) {
+            return false;
+        }
+        if matches!(action, HostAction::SessionEndGen(_)) {
+            // Keep the ending session live while pruning other stale sessions.
+            self.prune_stale_live_sessions_excluding(now, req_session, req_session.is_none());
+            return true;
+        }
+        self.prune_stale_live_sessions(now);
+        let Some(sid) = req_session else {
+            self.legacy_session_seen_at = Some(now);
+            return true;
+        };
+        self.refresh_live_session(sid, now);
+        true
+    }
+
+    fn refresh_live_session(&mut self, sid: &str, now: Instant) {
+        if let Some((_, last_activity)) = self
+            .live_sessions
+            .iter_mut()
+            .find(|(session, _)| session == sid)
+        {
+            *last_activity = now;
+        } else if self.live_sessions.is_empty() {
+            self.register_live_session(sid, now);
+        } else {
+            // A resumed session must not displace the latest handshake at the end.
+            if self.live_sessions.len() == MAX_LIVE_SESSIONS {
+                self.live_sessions.remove(0);
+            }
+            self.live_sessions.insert(0, (sid.to_string(), now));
+        }
+    }
+
+    fn should_preserve_existing_exclusion_on_enable(
+        &self,
+        req_session: Option<&str>,
+        prepare_backup: bool,
+        physical_excluded: bool,
+    ) -> bool {
+        !prepare_backup
+            && physical_excluded
+            && (self
+                .curtain_owner_sessions
+                .iter()
+                .any(|(owner, _)| Some(owner.as_str()) != req_session)
+                || (req_session.is_some() && self.legacy_curtain_owner.is_some()))
+    }
+
+    fn set_curtain_owner(&mut self, req_session: Option<String>, generation: u64) {
+        if let Some(sid) = req_session {
+            if let Some((_, owner_gen)) = self
+                .curtain_owner_sessions
+                .iter_mut()
+                .find(|(owner, _)| owner == &sid)
+            {
+                *owner_gen = generation;
+            } else {
+                self.curtain_owner_sessions.push((sid, generation));
+            }
+        } else {
+            self.legacy_curtain_owner = Some(generation);
+        }
+    }
+
+    fn finish_curtain_enable(
+        &mut self,
+        req_session: Option<String>,
+        action_handshake_gen: u64,
+        outcome: &Result<crate::native_ui::PrivacyCurtainOutcome, &'static str>,
+    ) {
+        let Ok(status) = outcome else {
+            return;
+        };
+        if (status.curtain_active || status.curtain_desired)
+            && !self.session_has_ended(req_session.as_deref())
+        {
+            self.set_curtain_owner(req_session, status.privacy_gen);
+            self.curtain_owner_handshake_gen = action_handshake_gen;
+        }
+    }
+
+    fn clear_curtain_owner(&mut self) {
+        self.curtain_owner_sessions.clear();
+        self.legacy_curtain_owner = None;
+        self.curtain_owner_handshake_gen = 0;
+    }
+
+    fn clear_remote_session(&mut self) {
+        self.last_remote_activity = None;
+        self.clear_curtain_owner();
+        self.live_sessions.clear();
+        self.legacy_session_seen_at = None;
+        self.active_remote_session = None;
+        self.active_session_handshake_gen = 0;
     }
 
     pub fn ui_state(&self) -> UiState {
@@ -712,7 +919,7 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     map.insert("setup_completed".to_string(), json!(true));
     map.insert("native_host_enabled".to_string(), json!(true));
     map.insert("virtual_display_enabled".to_string(), json!(true));
-    map.insert("virtual_display_exclusive".to_string(), json!(true));
+    map.insert("virtual_display_exclusive".to_string(), json!(false));
 
     // Strictly run MoonlightWeb as headless local core: disable public rendezvous, tray notices & telemetry
     map.insert("internet_access_enabled".to_string(), json!(false));
@@ -1646,6 +1853,7 @@ mod windows_process {
     }
 
     #[derive(Clone)]
+    #[cfg_attr(test, derive(Default))]
     pub(super) struct Recovery {
         records: PathBuf,
         moonlight: Option<String>,
@@ -3057,7 +3265,12 @@ async fn serve_request(
             }
         }
         "/api/handshake" if handshake => {
-            match timeout(Duration::from_millis(3750), serve_handshake(state, query)).await {
+            match timeout(
+                Duration::from_millis(3750),
+                serve_handshake(state, query, issue_handshake_pin),
+            )
+            .await
+            {
                 Ok(Ok(payload)) => {
                     let body = serde_json::to_string(&payload)?;
                     respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
@@ -3068,13 +3281,8 @@ async fn serve_request(
         }
         "/api/host-action" if handshake => {
             match serve_host_action(app, state, query).await {
-                Ok((locked, curtain_active)) => {
-                    let body = json!({
-                        "ok": true,
-                        "locked": locked,
-                        "curtain_active": curtain_active,
-                    })
-                    .to_string();
+                Ok((locked, outcome)) => {
+                    let body = host_action_payload(locked, outcome).to_string();
                     respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
                 }
                 Err(status) => respond(socket, status, "", "").await,
@@ -3082,6 +3290,19 @@ async fn serve_request(
         }
         _ => respond(socket, "404 Not Found", "", "").await,
     }
+}
+
+fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOutcome) -> Value {
+    json!({
+        "ok": true,
+        "locked": locked,
+        "curtain_active": outcome.curtain_active,
+        "curtain_desired": outcome.curtain_desired,
+        "backup_ready": outcome.backup_ready,
+        "topology_restored": outcome.topology_restored,
+        "layout_complete": outcome.layout_complete,
+        "privacy_gen": outcome.privacy_gen,
+    })
 }
 
 async fn respond(socket: &mut TcpStream, status: &str, headers: &str, body: &str) -> io::Result<()> {
@@ -3108,14 +3329,298 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
     received.await.unwrap_or(false)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PrivacyAction {
+    Enable { prepare_backup: bool },
+    Exclude(u64),
+    Disable(Option<u64>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HostAction {
+    LockScreen,
+    SessionEndGen(Option<u64>),
+    PrivacyStatus,
+    Privacy(PrivacyAction),
+}
+
+fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
+    use HostAction::Privacy;
+    let parse_generation = |value: &str| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|&generation| generation > 0)
+            .ok_or("400 Bad Request")
+    };
+
+    let (name, suffix) = action
+        .split_once(':')
+        .map_or((action, None), |(name, suffix)| (name, Some(suffix)));
+    match (name, suffix) {
+        ("lock_screen", None) => Ok(HostAction::LockScreen),
+        ("session_end", None) => Ok(HostAction::SessionEndGen(None)),
+        ("session_end", Some(value)) => value
+            .parse::<u64>()
+            .map(|generation| HostAction::SessionEndGen(Some(generation)))
+            .map_err(|_| "400 Bad Request"),
+        ("privacy_status", None) => Ok(HostAction::PrivacyStatus),
+        ("privacy_on" | "privacy_on_curtain_only", None) => Ok(Privacy(PrivacyAction::Enable {
+            prepare_backup: name == "privacy_on",
+        })),
+        ("privacy_off", suffix) => {
+            let expected_gen = suffix.map(parse_generation).transpose()?;
+            Ok(Privacy(PrivacyAction::Disable(expected_gen)))
+        }
+        ("privacy_exclude_physical", Some(value)) => {
+            Ok(Privacy(PrivacyAction::Exclude(parse_generation(value)?)))
+        }
+        _ => Err("400 Bad Request"),
+    }
+}
+
+fn parse_session_param(query: &str) -> Option<&str> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("session="))
+        .last()
+        .filter(|session| {
+            (1..=64).contains(&session.len())
+                && session
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionEndDecision {
+    Ignore,
+    Apply {
+        disable_gen: Option<u64>,
+        allow_lock: bool,
+    },
+}
+
+fn evaluate_session_end(
+    req_session: Option<&str>,
+    was_live: bool,
+    named_sessions_live: bool,
+    legacy_sessions_remaining: bool,
+    was_curtain_owner: bool,
+    other_curtain_owners_remaining: bool,
+    expected_gen: Option<u64>,
+) -> SessionEndDecision {
+    if other_curtain_owners_remaining
+        || (!was_live && (!was_curtain_owner || (req_session.is_none() && named_sessions_live)))
+    {
+        return SessionEndDecision::Ignore;
+    }
+    let other_sessions_live = named_sessions_live || legacy_sessions_remaining;
+    SessionEndDecision::Apply {
+        disable_gen: if was_curtain_owner || !other_sessions_live {
+            None
+        } else {
+            expected_gen.filter(|&generation| generation > 0)
+        },
+        allow_lock: !other_sessions_live,
+    }
+}
+
+struct SessionEnd {
+    should_lock: bool,
+    disable_gen: Option<u64>,
+    handshake_gen_to_clear: Option<u64>,
+    was_live: bool,
+    owner_gen: Option<u64>,
+    evicted_ended_session: Option<String>,
+}
+
+impl HostManager {
+    fn release_curtain_owner(&mut self, req_session: Option<&str>) -> Option<u64> {
+        if let Some(sid) = req_session {
+            let index = self
+                .curtain_owner_sessions
+                .iter()
+                .position(|(owner, _)| owner == sid)?;
+            Some(self.curtain_owner_sessions.remove(index).1)
+        } else {
+            self.legacy_curtain_owner.take()
+        }
+    }
+
+    fn prepare_manual_privacy_disable(
+        &mut self,
+        req_session: Option<&str>,
+        expected_gen: Option<u64>,
+        current_native_gen: u64,
+    ) -> Option<PrivacyAction> {
+        let owner_gen = match req_session {
+            Some(sid) => self
+                .curtain_owner_sessions
+                .iter()
+                .find_map(|(owner, generation)| (owner == sid).then_some(*generation)),
+            None => self.legacy_curtain_owner,
+        };
+        if expected_gen
+            .zip(owner_gen)
+            .is_some_and(|(requested, recorded)| recorded > 0 && requested != recorded)
+        {
+            return None;
+        }
+        self.release_curtain_owner(req_session);
+        if !self.curtain_owner_sessions.is_empty() || self.legacy_curtain_owner.is_some() {
+            return None;
+        }
+        let disable_gen = if owner_gen.is_some() {
+            // Another owner may have advanced the native generation since this owner enabled it.
+            (current_native_gen > 0).then_some(current_native_gen)
+        } else {
+            expected_gen
+        };
+        Some(PrivacyAction::Disable(disable_gen))
+    }
+
+    fn prepare_session_end(
+        &mut self,
+        req_session: Option<&str>,
+        expected_gen: Option<u64>,
+    ) -> Option<SessionEnd> {
+        let owner_gen = self.release_curtain_owner(req_session);
+        let mut evicted_ended_session = None;
+        let was_live = if let Some(sid) = req_session {
+            let previous_live_count = self.live_sessions.len();
+            self.live_sessions.retain(|(session, _)| session != sid);
+            self.active_remote_session = self.live_sessions.last().map(|(session, _)| session.clone());
+            if !self.ended_sessions.iter().any(|session| session == sid) {
+                if self.ended_sessions.len() == MAX_ENDED_SESSIONS {
+                    evicted_ended_session = self.ended_sessions.pop_front();
+                }
+                self.ended_sessions.push_back(sid.to_string());
+            }
+            self.live_sessions.len() < previous_live_count
+        } else {
+            self.legacy_session_seen_at.take().is_some()
+        };
+        let SessionEndDecision::Apply {
+            disable_gen,
+            allow_lock,
+        } = evaluate_session_end(
+            req_session,
+            was_live,
+            !self.live_sessions.is_empty(),
+            self.legacy_session_seen_at.is_some(),
+            owner_gen.is_some(),
+            !self.curtain_owner_sessions.is_empty() || self.legacy_curtain_owner.is_some(),
+            expected_gen,
+        ) else {
+            return None;
+        };
+        Some(SessionEnd {
+            should_lock: allow_lock && self.config.auto_lock_on_disconnect,
+            disable_gen,
+            handshake_gen_to_clear: allow_lock.then_some(self.handshake_generation),
+            was_live,
+            owner_gen,
+            evicted_ended_session,
+        })
+    }
+
+    fn rollback_failed_session_end(&mut self, req_session: Option<&str>, end: SessionEnd) {
+        let now = Instant::now();
+        if let Some(sid) = req_session {
+            self.ended_sessions.retain(|session| session != sid);
+            if let Some(evicted) = end.evicted_ended_session {
+                self.ended_sessions.push_front(evicted);
+            }
+            if end.was_live || end.owner_gen.is_some() {
+                self.refresh_live_session(sid, now);
+            }
+        } else if end.was_live {
+            self.legacy_session_seen_at = Some(now);
+        }
+        if let Some(owner_gen) = end.owner_gen {
+            self.set_curtain_owner(req_session.map(str::to_string), owner_gen);
+        }
+    }
+
+    fn can_retry_session_end_lock(&mut self, expected_handshake_gen: u64) -> bool {
+        self.prune_stale_live_sessions(Instant::now());
+        self.config.auto_lock_on_disconnect
+            && self.live_sessions.is_empty()
+            && self.legacy_session_seen_at.is_none()
+            && expected_handshake_gen == self.handshake_generation
+    }
+
+    fn finish_session_end(&mut self, session_end: SessionEnd, curtain_disabled: bool) {
+        if session_end.handshake_gen_to_clear == Some(self.handshake_generation)
+            && self.live_sessions.is_empty()
+            && self.legacy_session_seen_at.is_none()
+        {
+            self.clear_remote_session();
+        } else if session_end.handshake_gen_to_clear.is_none() || curtain_disabled {
+            self.clear_curtain_owner();
+        }
+    }
+}
+
+fn should_abort_on_lock_failure(should_lock: bool, locked: bool) -> bool {
+    should_lock && !locked
+}
+
+async fn try_lock_workstation() -> bool {
+    matches!(tokio::task::spawn_blocking(lock_local_workstation).await, Ok(Ok(())))
+}
+
+fn should_clear_curtain_owner_on_disable(outcome: &crate::native_ui::PrivacyCurtainOutcome) -> bool {
+    !outcome.curtain_active && !outcome.curtain_desired
+}
+
+async fn retry_session_end_lock(
+    app: AppHandle,
+    state: Arc<Mutex<HostManager>>,
+    handshake_gen: u64,
+    disable_gen: Option<u64>,
+) {
+    let action_lock = state.lock().await.curtain_action_lock.clone();
+    for _ in 0..10 {
+        sleep(Duration::from_secs(2)).await;
+        let _curtain_action = action_lock.lock().await;
+        {
+            let mut mgr = state.lock().await;
+            if !mgr.config.host_enabled
+                || mgr.shutting_down
+                || !mgr.can_retry_session_end_lock(handshake_gen)
+            {
+                return;
+            }
+            // Hold the state lock so a new session cannot register during the lock attempt.
+            if !try_lock_workstation().await {
+                continue;
+            }
+            mgr.clear_remote_session();
+        }
+        let restored = timeout(
+            PRIVACY_ACTION_TIMEOUT,
+            crate::native_ui::disable_privacy_curtain_for_gen(&app, disable_gen),
+        )
+        .await
+        .unwrap_or(Err("privacy curtain update timed out"));
+        if let Err(error) = restored {
+            eprintln!("锁屏重试成功后恢复显示拓扑失败: {error}");
+        }
+        return;
+    }
+}
+
 async fn serve_host_action(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-) -> Result<(bool, bool), &'static str> {
+) -> Result<(bool, crate::native_ui::PrivacyCurtainOutcome), &'static str> {
     let mut action = None;
     let mut ts = None;
     let mut sig = None;
+    let req_session = parse_session_param(query);
     for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
             "action" => action = Some(value),
@@ -3127,80 +3632,177 @@ async fn serve_host_action(
     let (Some(action), Some(ts), Some(sig)) = (action, ts, sig) else {
         return Err("401 Unauthorized");
     };
-    let (should_lock, require_lock, privacy_toggle) = {
+    let parsed_action = parse_host_action(action);
+    // Keep ownership checks ordered with the native operations that change the curtain.
+    let _curtain_action = if matches!(
+        parsed_action,
+        Ok(HostAction::LockScreen | HostAction::SessionEndGen(_) | HostAction::Privacy(_))
+    ) {
+        let lock = state.lock().await.curtain_action_lock.clone();
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
+    let (locked, privacy_action, session_end, pending_owner) = {
         let mut mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
             || !verify_host_action(&mgr.config.passcode, action, ts, sig, unix_now())
         {
             return Err("401 Unauthorized");
         }
-        match action {
-            "lock_screen" => {
+        let parsed_action = parsed_action?;
+        if !mgr.accept_action_session(&parsed_action, req_session, Instant::now()) {
+            return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
+        }
+        let mut session_end = None;
+        let (should_lock, privacy_action) = match parsed_action {
+            HostAction::LockScreen => (true, PrivacyAction::Disable(None)),
+            HostAction::SessionEndGen(expected_gen) => {
+                let Some(end) = mgr.prepare_session_end(req_session, expected_gen) else {
+                    return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
+                };
+                let action = (end.should_lock, PrivacyAction::Disable(end.disable_gen));
+                session_end = Some(end);
+                action
+            }
+            HostAction::PrivacyStatus => {
                 mgr.last_remote_activity = Some(Instant::now());
-                (true, true, None)
+                return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
             }
-            "session_end" => {
-                mgr.last_remote_activity = None;
-                (mgr.config.auto_lock_on_disconnect, false, None)
-            }
-            "privacy_on" if mgr.host_status != "ready" => return Err("503 Service Unavailable"),
-            "privacy_on" => {
+            HostAction::Privacy(PrivacyAction::Disable(expected_gen)) => {
                 mgr.last_remote_activity = Some(Instant::now());
-                (false, false, Some(true))
+                let status = crate::native_ui::privacy_curtain_status_detailed();
+                let Some(privacy_action) =
+                    mgr.prepare_manual_privacy_disable(req_session, expected_gen, status.privacy_gen)
+                else {
+                    return Ok((false, status));
+                };
+                (false, privacy_action)
             }
-            "privacy_off" => {
+            HostAction::Privacy(privacy_action) => {
+                if mgr.host_status != "ready" {
+                    return Err("503 Service Unavailable");
+                }
                 mgr.last_remote_activity = Some(Instant::now());
-                (false, false, Some(false))
+                if let PrivacyAction::Enable { prepare_backup: false } = privacy_action {
+                    let physical_excluded = crate::native_ui::is_physical_display_excluded();
+                    if mgr.should_preserve_existing_exclusion_on_enable(
+                        req_session,
+                        false,
+                        physical_excluded,
+                    ) {
+                        let status = crate::native_ui::privacy_curtain_status_detailed();
+                        let action_handshake_gen = mgr.handshake_generation;
+                        mgr.finish_curtain_enable(
+                            req_session.map(str::to_string),
+                            action_handshake_gen,
+                            &Ok(status),
+                        );
+                        return Ok((false, status));
+                    }
+                }
+                (false, privacy_action)
             }
-            "privacy_status" => {
-                mgr.last_remote_activity = Some(Instant::now());
-                return Ok((false, crate::native_ui::is_privacy_curtain_active()));
+        };
+        let locked = should_lock && try_lock_workstation().await;
+        if should_abort_on_lock_failure(should_lock, locked) {
+            if let (true, PrivacyAction::Disable(disable_gen)) =
+                (session_end.is_some(), privacy_action)
+            {
+                let handshake_gen = mgr.handshake_generation;
+                tokio::spawn(retry_session_end_lock(
+                    app.clone(),
+                    state.clone(),
+                    handshake_gen,
+                    disable_gen,
+                ));
             }
-            _ => return Err("400 Bad Request"),
+            return Err("500 Internal Server Error");
+        }
+        if session_end.is_none() && locked {
+            mgr.last_remote_activity = Some(Instant::now());
+        }
+        let pending_owner = matches!(privacy_action, PrivacyAction::Enable { .. })
+            .then(|| (req_session.map(str::to_string), mgr.handshake_generation));
+        (locked, privacy_action, session_end, pending_owner)
+    };
+    let disabling = matches!(privacy_action, PrivacyAction::Disable(_));
+    let outcome = timeout(PRIVACY_ACTION_TIMEOUT, async {
+        match privacy_action {
+            PrivacyAction::Enable { prepare_backup } => {
+                crate::native_ui::apply_privacy_curtain_detailed(app, true, prepare_backup).await
+            }
+            PrivacyAction::Exclude(generation) => {
+                crate::native_ui::exclude_privacy_physical_displays(app, generation).await
+            }
+            PrivacyAction::Disable(generation) => {
+                crate::native_ui::disable_privacy_curtain_for_gen(app, generation).await
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err("privacy curtain update timed out"));
+
+    if let Some((req_session_owned, action_handshake_gen)) = pending_owner {
+        state
+            .lock()
+            .await
+            .finish_curtain_enable(req_session_owned, action_handshake_gen, &outcome);
+    }
+
+    let outcome = match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(error) if locked => {
+            eprintln!("锁屏后恢复显示拓扑延后重试: {error}");
+            Ok(crate::native_ui::privacy_curtain_status_detailed())
+        }
+        Err(error) => {
+            eprintln!("隐私操作 {action} 失败: {error}");
+            Err("503 Service Unavailable")
         }
     };
-    if let Some(enabled) = privacy_toggle {
-        let active = timeout(
-            Duration::from_millis(2500),
-            crate::native_ui::set_privacy_curtain_checked(app, enabled),
-        )
-        .await
-        .unwrap_or(Err("privacy curtain update timed out"))
-        .map_err(|error| {
-            eprintln!("隐私幕布更新失败: {error}");
-            "503 Service Unavailable"
-        })?;
-        return Ok((false, active));
+    let curtain_disabled =
+        disabling && outcome.as_ref().is_ok_and(should_clear_curtain_owner_on_disable);
+    if let Some(end) = session_end {
+        let mut mgr = state.lock().await;
+        if outcome.is_err() && !locked {
+            mgr.rollback_failed_session_end(req_session, end);
+        } else {
+            mgr.finish_session_end(end, curtain_disabled);
+        }
+    } else if curtain_disabled {
+        state.lock().await.clear_curtain_owner();
     }
-    let locked = if should_lock {
-        matches!(tokio::task::spawn_blocking(lock_local_workstation).await, Ok(Ok(())))
-    } else {
-        false
-    };
-    if require_lock && !locked {
-        return Err("500 Internal Server Error");
-    }
-    let active = timeout(
-        Duration::from_millis(2500),
-        crate::native_ui::set_privacy_curtain_checked(app, false),
-    )
-    .await
-    .unwrap_or(Err("privacy curtain teardown timed out"))
-    .map_err(|error| {
-        eprintln!("隐私幕布关闭失败: {error}");
-        "503 Service Unavailable"
-    })?;
-    if should_lock && !locked {
-        return Err("500 Internal Server Error");
-    }
-    Ok((locked, active))
+    outcome.map(|outcome| (locked, outcome))
 }
 
-async fn serve_handshake(
+async fn issue_handshake_pin(
+    previous: Option<(String, Instant)>,
+    current_pin: String,
+) -> Option<String> {
+    let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await?;
+    if let Some((pin, issued)) = &previous {
+        if issued.elapsed() < ISSUED_PIN_TTL {
+            let status = api.get("/api/auth/status").await;
+            if issued_pin_is_protected(pin, issued.elapsed(), status.as_ref()) {
+                return None;
+            }
+        }
+    }
+    let prior_pin = previous.as_ref().map_or(current_pin.as_str(), |(pin, _)| pin.as_str());
+    api.fresh_pin(Some(prior_pin)).await
+}
+
+async fn serve_handshake<F>(
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-) -> Result<HandshakeResponse, &'static str> {
+    issue_pin: impl FnOnce(Option<(String, Instant)>, String) -> F,
+) -> Result<HandshakeResponse, &'static str>
+where
+    F: std::future::Future<Output = Option<String>>,
+{
     const UNAVAILABLE: &str = "503 Service Unavailable";
+    let req_session = parse_session_param(query);
     let mut ts = None;
     let mut sig = None;
     for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
@@ -3213,7 +3815,11 @@ async fn serve_handshake(
     let lifecycle = state.lock().await.lifecycle_lock.clone();
     let _operation = lifecycle.try_lock().map_err(|_| UNAVAILABLE)?;
     let (mut response, previous, current_pin, generation) = {
-        let mgr = state.lock().await;
+        let mut mgr = state.lock().await;
+        if mgr.session_has_ended(req_session) {
+            return Err(UNAVAILABLE);
+        }
+        mgr.prune_stale_live_sessions(Instant::now());
         if !mgr.config.host_enabled || mgr.shutting_down || !mgr.handshake_bound {
             return Err(UNAVAILABLE);
         }
@@ -3242,26 +3848,20 @@ async fn serve_handshake(
             return Err(UNAVAILABLE);
         }
     }
-    let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await.ok_or(UNAVAILABLE)?;
-    if let Some((pin, issued)) = &previous {
-        if issued.elapsed() < ISSUED_PIN_TTL {
-            let status = api.get("/api/auth/status").await;
-            if issued_pin_is_protected(pin, issued.elapsed(), status.as_ref()) {
-                return Err(UNAVAILABLE);
-            }
-        }
-    }
-    let prior_pin = previous.as_ref().map_or(current_pin.as_str(), |(pin, _)| pin.as_str());
-    response.access_pin = api.fresh_pin(Some(prior_pin)).await.ok_or(UNAVAILABLE)?;
+    response.access_pin = issue_pin(previous, current_pin).await.ok_or(UNAVAILABLE)?;
 
     let mut mgr = state.lock().await;
-    if mgr.shutting_down || !mgr.config.host_enabled || mgr.lifecycle_generation != generation {
+    if mgr.shutting_down
+        || !mgr.config.host_enabled
+        || mgr.lifecycle_generation != generation
+        || mgr.session_has_ended(req_session)
+    {
         return Err(UNAVAILABLE);
     }
     mgr.last_issued_pin = Some((response.access_pin.clone(), Instant::now()));
-    mgr.last_remote_activity = Some(Instant::now());
     mgr.access_pin.clone_from(&response.access_pin);
     mgr.cert_sha256.clone_from(&response.cert_sha256);
+    mgr.record_session_handshake(req_session);
     Ok(response)
 }
 
@@ -3318,10 +3918,821 @@ mod tests {
         assert_eq!(parsed.get("stream_notifications"), Some(&json!(false)));
         assert_eq!(parsed.get("native_host_enabled"), Some(&json!(true)));
         assert_eq!(parsed.get("virtual_display_enabled"), Some(&json!(true)));
-        assert_eq!(parsed.get("virtual_display_exclusive"), Some(&json!(true)));
+        assert_eq!(parsed.get("virtual_display_exclusive"), Some(&json!(false)));
         assert_eq!(parsed.get("setup_completed"), Some(&json!(true)));
         assert_eq!(parsed.get("upnp_enabled"), Some(&json!(false)));
         assert!(parsed.get("rendezvous_server").is_none());
+    }
+
+    #[test]
+    fn privacy_actions_parse_guarded_generations() {
+        assert_eq!(
+            parse_host_action("privacy_off"),
+            Ok(HostAction::Privacy(PrivacyAction::Disable(None)))
+        );
+        assert_eq!(
+            parse_host_action("privacy_off:42"),
+            Ok(HostAction::Privacy(PrivacyAction::Disable(Some(42))))
+        );
+        assert_eq!(
+            parse_host_action("privacy_exclude_physical:42"),
+            Ok(HostAction::Privacy(PrivacyAction::Exclude(42)))
+        );
+        for action in [
+            "privacy_off:",
+            "privacy_off:0",
+            "privacy_exclude_physical",
+            "privacy_exclude_physical:",
+            "privacy_exclude_physical:0",
+            "privacy_exclude_physical:-1",
+            "privacy_exclude_physical:abc",
+            "privacy_exclude_physical:18446744073709551616",
+        ] {
+            assert_eq!(parse_host_action(action), Err("400 Bad Request"), "{action}");
+        }
+    }
+
+    #[test]
+    fn parses_session_param() {
+        assert_eq!(parse_session_param("ts=1&sig=x&session=s2"), Some("s2"));
+        assert_eq!(parse_session_param("ts=1&sig=x"), None);
+        assert_eq!(parse_session_param("session="), None);
+        assert_eq!(parse_session_param("session=s.2"), None);
+
+        let session = "a".repeat(64);
+        assert_eq!(
+            parse_session_param(&format!("session={session}")),
+            Some(session.as_str())
+        );
+        assert_eq!(parse_session_param(&format!("session={session}a")), None);
+    }
+
+    #[test]
+    fn session_end_parses_optional_generation() {
+        assert_eq!(
+            parse_host_action("session_end"),
+            Ok(HostAction::SessionEndGen(None))
+        );
+        assert_eq!(
+            parse_host_action("session_end:0"),
+            Ok(HostAction::SessionEndGen(Some(0)))
+        );
+        assert_eq!(
+            parse_host_action("session_end:17"),
+            Ok(HostAction::SessionEndGen(Some(17)))
+        );
+        for action in ["session_end:", "session_end:abc"] {
+            assert_eq!(parse_host_action(action), Err("400 Bad Request"), "{action}");
+        }
+    }
+
+    fn session_test_manager() -> HostManager {
+        HostManager::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            PersistedConfig {
+                auto_lock_on_disconnect: true,
+                ..PersistedConfig::default()
+            },
+            String::new(),
+            true,
+            #[cfg(windows)]
+            windows_process::Recovery::default(),
+        )
+    }
+
+    fn live_session_ids(mgr: &HostManager) -> Vec<&str> {
+        mgr.live_sessions.iter().map(|(sid, _)| sid.as_str()).collect()
+    }
+
+    fn session_test_status(curtain_active: bool) -> crate::native_ui::PrivacyCurtainOutcome {
+        crate::native_ui::PrivacyCurtainOutcome {
+            curtain_active,
+            curtain_desired: curtain_active,
+            backup_ready: curtain_active,
+            topology_restored: !curtain_active,
+            layout_complete: true,
+            privacy_gen: if curtain_active { 17 } else { 0 },
+        }
+    }
+
+    fn set_test_curtain_owner(mgr: &mut HostManager, session: &str) {
+        set_test_curtain_owner_for_gen(mgr, session, 17);
+    }
+
+    fn set_test_curtain_owner_for_gen(mgr: &mut HostManager, session: &str, privacy_gen: u64) {
+        mgr.finish_curtain_enable(
+            Some(session.to_string()),
+            mgr.handshake_generation,
+            &Ok(crate::native_ui::PrivacyCurtainOutcome {
+                privacy_gen,
+                ..session_test_status(true)
+            }),
+        );
+    }
+
+    #[test]
+    fn curtain_owner_is_cleared_only_when_the_curtain_is_inactive_and_undesired() {
+        let mut status = session_test_status(false);
+        status.curtain_desired = true;
+        assert!(!should_clear_curtain_owner_on_disable(&status));
+
+        status.curtain_desired = false;
+        assert!(should_clear_curtain_owner_on_disable(&status));
+
+        status.curtain_active = true;
+        assert!(!should_clear_curtain_owner_on_disable(&status));
+    }
+
+    #[test]
+    fn curtain_only_enable_preserves_another_sessions_exclusion() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+
+        assert!(mgr.should_preserve_existing_exclusion_on_enable(Some("B"), false, true));
+        let status = session_test_status(true);
+        mgr.finish_curtain_enable(Some("B".into()), mgr.handshake_generation, &Ok(status));
+
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17), ("B".into(), 17)]);
+        assert!(mgr.prepare_manual_privacy_disable(Some("B"), Some(17), 17).is_none());
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+    }
+
+    #[test]
+    fn curtain_only_enable_checks_exclusion_and_other_owners() {
+        let mut mgr = session_test_manager();
+        assert!(!mgr.should_preserve_existing_exclusion_on_enable(Some("B"), false, true));
+
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        assert!(!mgr.should_preserve_existing_exclusion_on_enable(Some("A"), false, true));
+        assert!(!mgr.should_preserve_existing_exclusion_on_enable(Some("B"), false, false));
+        assert!(!mgr.should_preserve_existing_exclusion_on_enable(Some("B"), true, true));
+        assert!(mgr.should_preserve_existing_exclusion_on_enable(None, false, true));
+    }
+
+    #[test]
+    fn curtain_only_enable_counts_legacy_privacy_as_a_distinct_owner() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+
+        assert!(mgr.should_preserve_existing_exclusion_on_enable(Some("B"), false, true));
+        assert!(!mgr.should_preserve_existing_exclusion_on_enable(None, false, true));
+    }
+
+    #[test]
+    fn failed_curtain_enable_preserves_the_owner() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        let action_handshake_gen = mgr.handshake_generation;
+
+        mgr.finish_curtain_enable(
+            Some("B".to_string()),
+            action_handshake_gen,
+            &Err("privacy curtain update failed"),
+        );
+
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+        assert_eq!(mgr.curtain_owner_handshake_gen, 1);
+    }
+
+    #[test]
+    fn curtain_enable_claims_ownership_despite_a_concurrent_handshake() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        let action_handshake_gen = mgr.handshake_generation;
+        mgr.record_session_handshake(Some("C"));
+
+        let mut status = session_test_status(false);
+        status.curtain_desired = true;
+        let outcome = Ok(status);
+        mgr.finish_curtain_enable(Some("B".to_string()), action_handshake_gen, &outcome);
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17), ("B".into(), 0)]);
+        assert_eq!(mgr.curtain_owner_handshake_gen, action_handshake_gen);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn session_end_locks_when_the_curtain_owner_leaves_last() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        assert!(mgr.prepare_session_end(Some("B"), Some(17)).is_none());
+        assert_eq!(live_session_ids(&mgr), ["A"]);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("A"));
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+
+        let end = mgr.prepare_session_end(Some("A"), Some(12)).unwrap();
+        assert!(end.should_lock);
+        assert_eq!(end.disable_gen, None);
+        mgr.finish_session_end(end, true);
+        assert!(mgr.live_sessions.is_empty());
+        assert_eq!(mgr.active_remote_session, None);
+        assert!(mgr.curtain_owner_sessions.is_empty());
+        assert!(mgr.prepare_session_end(Some("A"), None).is_none());
+    }
+
+    #[test]
+    fn disconnecting_one_curtain_owner_preserves_the_other_owners_privacy() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        set_test_curtain_owner(&mut mgr, "B");
+        set_test_curtain_owner_for_gen(&mut mgr, "B", 19);
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17), ("B".into(), 19)]);
+
+        assert!(mgr.prepare_session_end(Some("B"), Some(19)).is_none());
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+        assert_eq!(live_session_ids(&mgr), ["A"]);
+
+        let end = mgr.prepare_session_end(Some("A"), Some(17)).unwrap();
+        assert!(end.should_lock);
+        assert_eq!(end.disable_gen, None);
+        mgr.finish_session_end(end, true);
+        assert!(mgr.curtain_owner_sessions.is_empty());
+        assert_eq!(mgr.curtain_owner_handshake_gen, 0);
+    }
+
+    #[test]
+    fn manually_disabling_one_curtain_owner_preserves_the_other_owners_privacy() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        set_test_curtain_owner(&mut mgr, "B");
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17), ("B".into(), 17)]);
+
+        assert_eq!(mgr.prepare_manual_privacy_disable(Some("B"), Some(17), 17), None);
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+        assert_eq!(live_session_ids(&mgr), ["A", "B"]);
+    }
+
+    #[test]
+    fn remaining_curtain_owner_can_manually_disable_with_an_older_generation() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner_for_gen(&mut mgr, "A", 2);
+        mgr.record_session_handshake(Some("B"));
+        set_test_curtain_owner_for_gen(&mut mgr, "B", 4);
+
+        assert!(mgr.prepare_session_end(Some("B"), Some(4)).is_none());
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 2)]);
+        assert_eq!(
+            mgr.prepare_manual_privacy_disable(Some("A"), Some(2), 4),
+            Some(PrivacyAction::Disable(Some(4)))
+        );
+        assert!(mgr.curtain_owner_sessions.is_empty());
+    }
+
+    #[test]
+    fn stale_manual_privacy_disable_preserves_reenabled_curtain_ownership() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner_for_gen(&mut mgr, "A", 2);
+        assert_eq!(
+            mgr.prepare_manual_privacy_disable(Some("A"), Some(2), 2),
+            Some(PrivacyAction::Disable(Some(2)))
+        );
+        set_test_curtain_owner_for_gen(&mut mgr, "A", 6);
+
+        assert_eq!(mgr.prepare_manual_privacy_disable(Some("A"), Some(2), 6), None);
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 6)]);
+        assert_eq!(
+            mgr.prepare_manual_privacy_disable(Some("A"), Some(6), 6),
+            Some(PrivacyAction::Disable(Some(6)))
+        );
+    }
+
+    #[test]
+    fn manual_privacy_disable_checks_legacy_ownership_and_non_owner_generation() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+
+        assert_eq!(mgr.prepare_manual_privacy_disable(Some("A"), Some(2), 17), None);
+        assert_eq!(mgr.prepare_manual_privacy_disable(None, Some(2), 17), None);
+        assert_eq!(mgr.legacy_curtain_owner, Some(17));
+        assert_eq!(
+            mgr.prepare_manual_privacy_disable(None, Some(17), 21),
+            Some(PrivacyAction::Disable(Some(21)))
+        );
+        assert_eq!(mgr.legacy_curtain_owner, None);
+        assert_eq!(
+            mgr.prepare_manual_privacy_disable(None, Some(2), 21),
+            Some(PrivacyAction::Disable(Some(2)))
+        );
+    }
+
+    #[test]
+    fn expired_curtain_owner_does_not_block_teardown_when_last_live_session_ends() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        let now = mgr.live_sessions[1].1;
+        mgr.live_sessions[0].1 = now - LIVE_SESSION_TTL - Duration::from_secs(1);
+
+        mgr.prune_stale_live_sessions(now);
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+        assert!(mgr.curtain_owner_sessions.is_empty());
+
+        let end = mgr.prepare_session_end(Some("B"), Some(17)).unwrap();
+        assert!(end.should_lock);
+        assert_eq!(end.disable_gen, None);
+    }
+
+    #[test]
+    fn legacy_curtain_owner_keeps_privacy_when_named_owner_disconnects() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+
+        assert!(mgr.prepare_session_end(Some("A"), Some(17)).is_none());
+        assert_eq!(mgr.legacy_curtain_owner, Some(17));
+
+        let end = mgr.prepare_session_end(None, Some(17)).unwrap();
+        assert!(end.should_lock);
+        assert_eq!(end.disable_gen, None);
+        assert_eq!(mgr.legacy_curtain_owner, None);
+    }
+
+    #[test]
+    fn curtain_owner_teardown_preserves_another_live_session() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+
+        let b_activity = mgr.last_remote_activity;
+        let end = mgr.prepare_session_end(Some("A"), Some(17)).unwrap();
+        assert!(!end.should_lock);
+        assert_eq!(end.disable_gen, None);
+
+        mgr.finish_session_end(end, true);
+        assert!(mgr.curtain_owner_sessions.is_empty());
+        assert_eq!(mgr.curtain_owner_handshake_gen, 0);
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("B"));
+        assert_eq!(mgr.active_session_handshake_gen, 2);
+        assert_eq!(mgr.last_remote_activity, b_activity);
+    }
+
+    #[test]
+    fn desired_curtain_survives_non_owner_session_end_while_inactive() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        let mut status = session_test_status(true);
+        status.curtain_active = false;
+        mgr.finish_curtain_enable(Some("A".into()), mgr.handshake_generation, &Ok(status));
+        mgr.record_session_handshake(Some("B"));
+        mgr.record_session_handshake(None);
+
+        for session in [Some("B"), None] {
+            assert!(mgr.prepare_session_end(session, Some(0)).is_none());
+            assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+        }
+        assert_eq!(live_session_ids(&mgr), ["A"]);
+        assert!(mgr.legacy_session_seen_at.is_none());
+    }
+
+    #[test]
+    fn named_session_disconnect_can_lock_after_legacy_session_expires() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+        mgr.record_session_handshake(Some("B"));
+        let now = mgr.live_sessions[0].1;
+        mgr.legacy_session_seen_at = Some(now - LIVE_SESSION_TTL - Duration::from_secs(1));
+
+        assert!(mgr.accept_action_session(&HostAction::SessionEndGen(Some(0)), Some("B"), now));
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert_eq!(mgr.legacy_curtain_owner, None);
+
+        let end = mgr.prepare_session_end(Some("B"), Some(0)).unwrap();
+        assert!(end.should_lock);
+        assert!(mgr.live_sessions.is_empty());
+    }
+
+    #[test]
+    fn legacy_session_end_preserves_a_named_session_without_a_curtain() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("B"));
+        mgr.record_session_handshake(None);
+
+        let end = mgr.prepare_session_end(None, None).unwrap();
+        assert!(!end.should_lock);
+        mgr.finish_session_end(end, true);
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert!(mgr.prepare_session_end(None, None).is_none());
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("B"));
+        assert_eq!(mgr.active_session_handshake_gen, 1);
+        assert_eq!(mgr.handshake_generation, 2);
+    }
+
+    #[test]
+    fn legacy_handshake_retries_end_once() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.record_session_handshake(None);
+        assert!(mgr.legacy_session_seen_at.is_some());
+        let end = mgr.prepare_session_end(None, None).unwrap();
+        assert!(end.should_lock);
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert!(mgr.prepare_session_end(None, None).is_none());
+    }
+
+    #[test]
+    fn legacy_session_and_curtain_owner_expire_after_last_activity() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+        let seen = mgr.legacy_session_seen_at.unwrap();
+        let refreshed = seen + LIVE_SESSION_TTL;
+        assert!(mgr.accept_action_session(&HostAction::PrivacyStatus, None, refreshed));
+        mgr.prune_stale_live_sessions(refreshed + LIVE_SESSION_TTL);
+        assert_eq!(mgr.legacy_session_seen_at, Some(refreshed));
+        assert_eq!(mgr.legacy_curtain_owner, Some(17));
+
+        mgr.prune_stale_live_sessions(refreshed + LIVE_SESSION_TTL + Duration::from_millis(1));
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert_eq!(mgr.legacy_curtain_owner, None);
+    }
+
+    #[test]
+    fn late_non_handshake_actions_preserve_the_order_of_live_sessions() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        mgr.record_session_handshake(Some("B"));
+
+        let now = Instant::now();
+        for action in ["privacy_on", "privacy_status", "privacy_off", "lock_screen"] {
+            let action = parse_host_action(action).unwrap();
+            assert!(mgr.accept_action_session(&action, Some("A"), now));
+            assert_eq!(live_session_ids(&mgr), ["A", "B"]);
+            assert_eq!(mgr.live_sessions[0].1, now);
+            assert_eq!(mgr.active_remote_session.as_deref(), Some("B"));
+            assert_eq!(mgr.active_session_handshake_gen, 2);
+        }
+    }
+
+    #[test]
+    fn privacy_status_resumes_a_pruned_session_until_its_last_disconnect() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        mgr.record_session_handshake(Some("B"));
+        let now = Instant::now();
+        mgr.live_sessions[0].1 = now - LIVE_SESSION_TTL - Duration::from_secs(1);
+        mgr.prune_stale_live_sessions(now);
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+
+        assert!(mgr.accept_action_session(&HostAction::PrivacyStatus, Some("A"), now));
+        assert_eq!(live_session_ids(&mgr), ["A", "B"]);
+        assert_eq!(mgr.live_sessions[0].1, now);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("B"));
+
+        let end = mgr.prepare_session_end(Some("B"), None).unwrap();
+        assert!(!end.should_lock);
+        mgr.finish_session_end(end, true);
+        let end = mgr.prepare_session_end(Some("A"), None).unwrap();
+        assert!(end.should_lock);
+    }
+
+    #[test]
+    fn ended_session_actions_are_rejected_before_dispatch() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        let end = mgr.prepare_session_end(Some("A"), None).unwrap();
+        mgr.finish_session_end(end, true);
+        mgr.record_session_handshake(Some("B"));
+        set_test_curtain_owner(&mut mgr, "B");
+        let live = mgr.live_sessions.clone();
+        let later = live[0].1 + LIVE_SESSION_TTL + Duration::from_secs(1);
+
+        for action in [
+            "privacy_status",
+            "privacy_off",
+            "privacy_on",
+            "privacy_on_curtain_only",
+            "privacy_exclude_physical:17",
+            "lock_screen",
+            "session_end",
+        ] {
+            let parsed = parse_host_action(action).unwrap();
+            assert!(!mgr.accept_action_session(&parsed, Some("A"), later), "{action}");
+            assert_eq!(mgr.live_sessions, live);
+            assert_eq!(mgr.curtain_owner_sessions, [("B".into(), 17)]);
+        }
+        set_test_curtain_owner(&mut mgr, "A");
+        assert_eq!(mgr.curtain_owner_sessions, [("B".into(), 17)]);
+    }
+
+    #[tokio::test]
+    async fn ended_session_cannot_handshake_but_a_fresh_session_can() {
+        let mut mgr = session_test_manager();
+        mgr.host_status = "ready".into();
+        mgr.cert_sha256 = "test-cert".into();
+        mgr.record_session_handshake(Some("A"));
+        assert!(mgr.prepare_session_end(Some("A"), None).is_some());
+        let handshake_generation = mgr.handshake_generation;
+        let last_remote_activity = mgr.last_remote_activity;
+
+        mgr.record_session_handshake(Some("A"));
+        assert!(mgr.session_has_ended(Some("A")));
+        assert!(mgr.live_sessions.is_empty());
+        assert_eq!(mgr.handshake_generation, handshake_generation);
+        assert_eq!(mgr.last_remote_activity, last_remote_activity);
+
+        let ts = unix_now();
+        let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
+        let state = Arc::new(Mutex::new(mgr));
+        let ended_query = format!("ts={ts}&sig={sig}&session=A");
+        let result = serve_handshake(&state, &ended_query, |_, _| async {
+            panic!("ended sessions must be rejected before PIN issuance");
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "503 Service Unavailable");
+        {
+            let mgr = state.lock().await;
+            assert!(mgr.session_has_ended(Some("A")));
+            assert!(mgr.live_sessions.is_empty());
+        }
+
+        let fresh_query = format!("ts={ts}&sig={sig}&session=B");
+        let result = serve_handshake(&state, &fresh_query, |_, _| async { Some("123456".into()) })
+            .await
+            .unwrap();
+        assert_eq!(result.access_pin, "123456");
+        let mgr = state.lock().await;
+        assert!(mgr.session_has_ended(Some("A")));
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+    }
+
+    #[tokio::test]
+    async fn session_ended_during_pin_issuance_cannot_handshake() {
+        let mut mgr = session_test_manager();
+        mgr.host_status = "ready".into();
+        mgr.cert_sha256 = "test-cert".into();
+        mgr.record_session_handshake(Some("A"));
+        let ts = unix_now();
+        let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
+        let query = format!("ts={ts}&sig={sig}&session=A");
+        let state = Arc::new(Mutex::new(mgr));
+
+        let result = serve_handshake(&state, &query, |_, _| async {
+            let mut mgr = state.lock().await;
+            let action = HostAction::SessionEndGen(None);
+            assert!(mgr.accept_action_session(&action, Some("A"), Instant::now()));
+            let end = mgr.prepare_session_end(Some("A"), None).unwrap();
+            mgr.finish_session_end(end, true);
+            Some("123456".into())
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "503 Service Unavailable");
+        let mgr = state.lock().await;
+        assert!(mgr.session_has_ended(Some("A")));
+        assert!(mgr.live_sessions.is_empty());
+        assert!(mgr.last_issued_pin.is_none());
+    }
+
+    #[test]
+    fn silent_named_session_can_end_and_auto_lock_after_other_named_sessions_expire() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("stale"));
+        mgr.record_session_handshake(Some("active"));
+        let last_activity = mgr.last_remote_activity.unwrap();
+        let now = last_activity + LIVE_SESSION_TTL + Duration::from_secs(1);
+
+        assert!(mgr.accept_action_session(
+            &HostAction::SessionEndGen(Some(17)),
+            Some("active"),
+            now,
+        ));
+        assert_eq!(mgr.live_sessions, [("active".into(), last_activity)]);
+        assert!(mgr.legacy_session_seen_at.is_none());
+        // Without a curtain owner, this named session can only end if it was live.
+        let end = mgr.prepare_session_end(Some("active"), Some(17)).unwrap();
+        assert!(end.should_lock);
+        assert!(mgr.live_sessions.is_empty());
+    }
+
+    #[test]
+    fn silent_legacy_session_can_end_after_named_sessions_expire() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("stale"));
+        mgr.record_session_handshake(None);
+        let last_activity = mgr.legacy_session_seen_at.unwrap();
+        let now = last_activity + LIVE_SESSION_TTL + Duration::from_secs(1);
+
+        assert!(mgr.accept_action_session(&HostAction::SessionEndGen(None), None, now));
+        assert!(mgr.live_sessions.is_empty());
+        assert_eq!(mgr.legacy_session_seen_at, Some(last_activity));
+        let end = mgr.prepare_session_end(None, None).unwrap();
+        assert!(end.should_lock);
+        assert!(mgr.legacy_session_seen_at.is_none());
+    }
+
+    #[test]
+    fn stale_session_does_not_block_auto_lock_on_disconnect() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("A"));
+        mgr.record_session_handshake(Some("B"));
+        let now = Instant::now();
+        mgr.live_sessions[1].1 = now - LIVE_SESSION_TTL;
+
+        mgr.prune_stale_live_sessions(now);
+        assert_eq!(live_session_ids(&mgr), ["A", "B"]);
+        mgr.prune_stale_live_sessions(now + Duration::from_millis(1));
+        assert_eq!(live_session_ids(&mgr), ["A"]);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("A"));
+
+        let end = mgr.prepare_session_end(Some("A"), None).unwrap();
+        assert!(end.should_lock);
+    }
+
+    #[test]
+    fn handshake_tracks_only_the_last_sixteen_distinct_sessions() {
+        let mut mgr = session_test_manager();
+        for index in 0..=MAX_LIVE_SESSIONS {
+            mgr.record_session_handshake(Some(&index.to_string()));
+        }
+        mgr.record_session_handshake(Some("1"));
+
+        let expected: Vec<_> = (2..=MAX_LIVE_SESSIONS)
+            .chain(std::iter::once(1))
+            .map(|index| index.to_string())
+            .collect();
+        assert_eq!(live_session_ids(&mgr), expected);
+        assert_eq!(mgr.active_remote_session.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn lock_failure_aborts_only_when_lock_is_required() {
+        assert!(should_abort_on_lock_failure(true, false));
+        assert!(!should_abort_on_lock_failure(false, false));
+        assert!(!should_abort_on_lock_failure(true, true));
+    }
+
+    #[test]
+    fn session_end_respects_auto_lock_on_disconnect_setting() {
+        let mut mgr = session_test_manager();
+        mgr.config.auto_lock_on_disconnect = false;
+        mgr.record_session_handshake(Some("A"));
+
+        let end = mgr.prepare_session_end(Some("A"), None).unwrap();
+        assert!(!end.should_lock);
+        mgr.finish_session_end(end, true);
+        assert!(mgr.last_remote_activity.is_none());
+    }
+
+    #[test]
+    fn failed_named_session_end_restores_live_session_and_owner_for_retry() {
+        let mut mgr = session_test_manager();
+        mgr.ended_sessions = (0..MAX_ENDED_SESSIONS).map(|id| id.to_string()).collect();
+        mgr.record_session_handshake(Some("A"));
+        set_test_curtain_owner(&mut mgr, "A");
+        mgr.record_session_handshake(Some("B"));
+        let action = HostAction::SessionEndGen(Some(17));
+
+        assert!(mgr.accept_action_session(&action, Some("A"), Instant::now()));
+        let end = mgr.prepare_session_end(Some("A"), Some(17)).unwrap();
+        assert!(!end.should_lock);
+        assert!(mgr.session_has_ended(Some("A")));
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+        assert!(mgr.curtain_owner_sessions.is_empty());
+
+        mgr.rollback_failed_session_end(Some("A"), end);
+        assert!(!mgr.session_has_ended(Some("A")));
+        assert_eq!(mgr.ended_sessions.len(), MAX_ENDED_SESSIONS);
+        assert!(mgr.session_has_ended(Some("0")));
+        assert_eq!(live_session_ids(&mgr), ["A", "B"]);
+        assert_eq!(mgr.curtain_owner_sessions, [("A".into(), 17)]);
+
+        assert!(mgr.accept_action_session(&action, Some("A"), Instant::now()));
+        let retry = mgr.prepare_session_end(Some("A"), Some(17)).unwrap();
+        assert_eq!(retry.disable_gen, None);
+        mgr.finish_session_end(retry, true);
+        assert!(!mgr.accept_action_session(&action, Some("A"), Instant::now()));
+        assert_eq!(live_session_ids(&mgr), ["B"]);
+    }
+
+    #[test]
+    fn failed_legacy_session_end_restores_consumed_session_and_owner_for_retry() {
+        let mut mgr = session_test_manager();
+        mgr.config.auto_lock_on_disconnect = false;
+        mgr.record_session_handshake(None);
+        mgr.finish_curtain_enable(None, mgr.handshake_generation, &Ok(session_test_status(true)));
+        let action = HostAction::SessionEndGen(Some(17));
+
+        assert!(mgr.accept_action_session(&action, None, Instant::now()));
+        let end = mgr.prepare_session_end(None, Some(17)).unwrap();
+        assert!(!end.should_lock);
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert!(mgr.legacy_curtain_owner.is_none());
+
+        mgr.rollback_failed_session_end(None, end);
+        assert!(mgr.legacy_session_seen_at.is_some());
+        assert_eq!(mgr.legacy_curtain_owner, Some(17));
+        assert!(mgr.accept_action_session(&action, None, Instant::now()));
+        let retry = mgr.prepare_session_end(None, Some(17)).unwrap();
+        mgr.finish_session_end(retry, true);
+        assert!(mgr.prepare_session_end(None, Some(17)).is_none());
+    }
+
+    #[test]
+    fn last_legacy_session_can_retry_a_failed_disconnect_lock() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(None);
+        let handshake_gen = mgr.handshake_generation;
+
+        assert!(mgr.accept_action_session(&HostAction::SessionEndGen(None), None, Instant::now()));
+        let end = mgr.prepare_session_end(None, None).unwrap();
+        assert!(end.should_lock);
+        assert!(should_abort_on_lock_failure(end.should_lock, false));
+        assert_eq!(end.handshake_gen_to_clear, Some(handshake_gen));
+        assert!(mgr.legacy_session_seen_at.is_none());
+        assert!(mgr.can_retry_session_end_lock(handshake_gen));
+    }
+
+    #[test]
+    fn session_end_lock_retry_requires_no_live_session_and_an_unchanged_handshake() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("B"));
+        assert!(!mgr.can_retry_session_end_lock(1));
+
+        mgr.live_sessions[0].1 = Instant::now() - LIVE_SESSION_TTL - Duration::from_secs(1);
+        assert!(mgr.can_retry_session_end_lock(1));
+        assert!(mgr.live_sessions.is_empty());
+        assert_eq!(mgr.active_remote_session, None);
+        assert!(!mgr.can_retry_session_end_lock(0));
+
+        mgr.legacy_session_seen_at = Some(Instant::now());
+        assert!(!mgr.can_retry_session_end_lock(1));
+        mgr.legacy_session_seen_at = None;
+        mgr.config.auto_lock_on_disconnect = false;
+        assert!(!mgr.can_retry_session_end_lock(1));
+    }
+
+    #[test]
+    fn host_action_payload_serializes_curtain_desired_independently() {
+        for curtain_desired in [false, true] {
+            let outcome = crate::native_ui::PrivacyCurtainOutcome {
+                curtain_active: !curtain_desired,
+                curtain_desired,
+                backup_ready: true,
+                topology_restored: false,
+                layout_complete: false,
+                privacy_gen: 17,
+            };
+            let body = host_action_payload(false, outcome);
+            assert_eq!(body["curtain_active"], json!(!curtain_desired));
+            assert_eq!(body["curtain_desired"], json!(curtain_desired));
+        }
+    }
+
+    #[test]
+    fn session_end_decision_checks_legacy_owner_membership_and_generation() {
+        assert_eq!(
+            evaluate_session_end(Some("B"), true, true, false, true, true, Some(17)),
+            SessionEndDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_session_end(None, false, true, false, true, false, None),
+            SessionEndDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_session_end(Some("A"), false, false, false, false, false, None),
+            SessionEndDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_session_end(None, false, false, false, false, false, Some(0)),
+            SessionEndDecision::Ignore
+        );
+        assert_eq!(
+            evaluate_session_end(None, true, false, false, false, false, Some(17)),
+            SessionEndDecision::Apply {
+                disable_gen: None,
+                allow_lock: true,
+            }
+        );
+        assert_eq!(
+            evaluate_session_end(Some("A"), true, true, true, false, false, Some(12)),
+            SessionEndDecision::Apply {
+                disable_gen: Some(12),
+                allow_lock: false,
+            }
+        );
     }
 
     #[test]

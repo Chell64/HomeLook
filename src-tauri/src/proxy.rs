@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, TcpListener as StdTcpListener, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, LogicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -50,7 +50,9 @@ enum SessionPhase {
         failed_split_window: Option<WebviewWindow>,
         proxy_task: JoinHandle<()>,
         end_lock_meta: (u16, String),
+        session_id: String,
         end_notified: AtomicBool,
+        last_privacy_gen: Arc<AtomicU64>,
     },
     Stopping(Option<JoinHandle<()>>),
 }
@@ -65,6 +67,8 @@ struct SessionProxyMeta {
     stream_settings_json: String,
     stream_context: Value,
     window_token: String,
+    last_privacy_gen: Arc<AtomicU64>,
+    session_id: String,
     session_state: Arc<Mutex<SessionManager>>,
     host_state: Arc<Mutex<HostManager>>,
 }
@@ -85,15 +89,18 @@ impl SessionProxyMeta {
     }
 }
 
+type SessionEndNotification = (u16, String, String, u64);
+
 struct SessionHandle {
     generation: u64,
     easytier_child: Option<Child>,
     kill_requested: bool,
     phase: SessionPhase,
+    pending_end: Option<oneshot::Receiver<SessionEndNotification>>,
 }
 
 impl SessionHandle {
-    fn begin_stopping(&mut self) -> Option<(u16, String)> {
+    fn begin_stopping(&mut self) -> Option<SessionEndNotification> {
         if matches!(self.phase, SessionPhase::Stopping(_)) {
             return None;
         }
@@ -102,9 +109,12 @@ impl SessionHandle {
             split_windows,
             failed_split_window,
             proxy_task,
-            end_lock_meta,
+            end_lock_meta: (port, passcode),
+            session_id,
             end_notified,
+            last_privacy_gen,
         } = std::mem::replace(&mut self.phase, SessionPhase::Stopping(None)) {
+            let gen = last_privacy_gen.load(Ordering::Acquire);
             proxy_task.abort();
             self.phase = SessionPhase::Stopping(Some(proxy_task));
             for window in split_windows.into_values().chain(failed_split_window) {
@@ -112,10 +122,18 @@ impl SessionHandle {
             }
             let _ = primary_window.close();
             if !end_notified.swap(true, Ordering::AcqRel) {
-                return Some(end_lock_meta);
+                return Some((port, passcode, session_id, gen));
             }
         }
         None
+    }
+
+    async fn stop_and_take_end_notification(&mut self) -> Option<SessionEndNotification> {
+        let active_end = self.begin_stopping();
+        match self.pending_end.take() {
+            Some(pending_end) => pending_end.await.ok(),
+            None => active_end,
+        }
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
@@ -185,8 +203,8 @@ impl SessionManager {
         let Some(session) = self.sessions.get_mut(device_id) else {
             return Ok(());
         };
-        if let Some((port, passcode)) = session.begin_stopping() {
-            let _ = send_host_action(port, &passcode, "session_end", SESSION_END_TIMEOUT).await;
+        if let Some((port, passcode, session_id, gen)) = session.stop_and_take_end_notification().await {
+            send_session_end(port, &passcode, &session_id, gen, true).await;
         }
         let kill_error = session.start_kill().err();
         session.finish_stopping(tokio::time::Instant::now() + STOP_TIMEOUT, kill_error).await?;
@@ -198,8 +216,8 @@ impl SessionManager {
         self.sessions.get_mut(device_id).filter(|session| session.generation == generation)
     }
 
-    #[allow(dead_code)]
-    pub fn close_all_sync(&mut self) {
+    #[cfg(test)]
+    fn close_all_sync(&mut self) {
         for session in self.sessions.values_mut() {
             let _ = session.begin_stopping();
             let _ = session.start_kill();
@@ -228,13 +246,11 @@ pub async fn shutdown_all_sessions(state: &Arc<Mutex<SessionManager>>) -> Result
     let mut manager = state.lock().await;
     let mut notifications = JoinSet::new();
     for session in manager.sessions.values_mut() {
-        if let Some((port, passcode)) = session.begin_stopping() {
-            notifications.spawn(async move {
-                send_host_action(port, &passcode, "session_end", SESSION_END_TIMEOUT).await
-            });
+        if let Some((port, passcode, session_id, gen)) = session.stop_and_take_end_notification().await {
+            notifications.spawn(async move { send_session_end(port, &passcode, &session_id, gen, true).await });
         }
     }
-    let _ = tokio::time::timeout(SESSION_END_TIMEOUT, async {
+    let _ = tokio::time::timeout(SESSION_END_TIMEOUT * 2, async {
         while notifications.join_next().await.is_some() {}
     }).await;
     notifications.abort_all();
@@ -285,26 +301,60 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
     }
 }
 
+async fn send_host_action_status_json(
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    action: &str,
+    timeout: Duration,
+) -> (Option<u16>, Option<Value>) {
+    let Ok(client) = build_direct_http_client(timeout) else {
+        return (None, None);
+    };
+    let ts = unix_now();
+    let sig = sign_host_action(passcode, action, ts);
+    let url = format!(
+        "http://127.0.0.1:{port}/api/host-action?action={action}&ts={ts}&sig={sig}&session={session_id}",
+    );
+    let Ok(resp) = client.get(url).send().await else {
+        return (None, None);
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        return (Some(status.as_u16()), None);
+    }
+    let body = resp.json::<Value>().await.ok().filter(|body| body["ok"].as_bool() == Some(true));
+    (Some(status.as_u16()), body)
+}
+
 async fn send_host_action_json(
     port: u16,
     passcode: &str,
+    session_id: &str,
     action: &str,
     timeout: Duration,
 ) -> Option<Value> {
-    let client = build_direct_http_client(timeout).ok()?;
-    let ts = unix_now();
-    let sig = sign_host_action(passcode, action, ts);
-    let url = format!("http://127.0.0.1:{port}/api/host-action?action={action}&ts={ts}&sig={sig}");
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.json::<Value>().await.ok()?;
-    (body["ok"].as_bool() == Some(true)).then_some(body)
+    send_host_action_status_json(port, passcode, session_id, action, timeout).await.1
 }
 
-async fn send_host_action(port: u16, passcode: &str, action: &str, timeout: Duration) -> bool {
-    send_host_action_json(port, passcode, action, timeout).await.is_some()
+async fn send_session_end(
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    gen: u64,
+    allow_legacy_fallback: bool,
+) {
+    let action = format!("session_end:{gen}");
+    let (status, body) =
+        send_host_action_status_json(port, passcode, session_id, &action, SESSION_END_TIMEOUT).await;
+    if body.is_none() {
+        let retry_action = match status {
+            Some(400) if allow_legacy_fallback => "session_end",
+            Some(400) => return,
+            _ => &action,
+        };
+        let _ = send_host_action_json(port, passcode, session_id, retry_action, SESSION_END_TIMEOUT).await;
+    }
 }
 
 #[derive(Debug)]
@@ -509,14 +559,18 @@ async fn wait_for_remote_handshake(
     generation: u64,
     port: u16,
     passcode: &str,
+    session_id: &str,
+    cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<HandshakeResponse, String> {
     let http_client = build_direct_http_client(Duration::from_secs(10))?;
+    let handshake_attempted = Arc::new(AtomicBool::new(false));
     let handshake = async {
         let mut failed_attempts = 0;
         loop {
             let ts = unix_now();
             let sig = sign_handshake(passcode, ts);
-            let url = format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}");
+            let url = format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}&session={session_id}");
+            handshake_attempted.store(true, Ordering::Release);
             if let Ok(resp) = http_client.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(parsed) = resp.json::<HandshakeResponse>().await {
@@ -543,13 +597,18 @@ async fn wait_for_remote_handshake(
             }
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
+        _ = cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
         error = check_child => error,
         result = tokio::time::timeout(Duration::from_secs(25), handshake) => {
-            result.map_err(|_| "P2P 握手超时，请确认对方在线且验证码正确".to_string())?
+            result.unwrap_or_else(|_| Err("P2P 握手超时，请确认对方在线且验证码正确".to_string()))
         }
+    };
+    if result.is_err() && handshake_attempted.load(Ordering::Acquire) {
+        send_session_end(port, passcode, session_id, 0, false).await;
     }
+    result
 }
 
 pub async fn connect_to_remote(
@@ -568,6 +627,7 @@ pub async fn connect_to_remote(
 
     let et_bin = find_easytier_core(app).ok_or_else(|| "未找到 EasyTier 核心程序".to_string())?;
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let (pending_end_tx, pending_end_rx) = oneshot::channel();
     let generation = {
         let mut manager = session_state.lock().await;
         // Allow one session per remote device.
@@ -579,12 +639,13 @@ pub async fn connect_to_remote(
             easytier_child: None,
             kill_requested: false,
             phase: SessionPhase::Starting(cancel_tx),
+            pending_end: Some(pending_end_rx),
         });
         generation
     };
     tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
 
-    let open_session = async {
+    let start_tunnel = async {
         let resolved_peers = tokio::time::timeout(
             Duration::from_secs(8),
             resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
@@ -594,34 +655,36 @@ pub async fn connect_to_remote(
         if resolved_peers.is_empty() {
             return Err("无法解析任何可信的 EasyTier 引导节点".into());
         }
-        let (fwd_hs, fwd_https, fwd_media_udp) = {
-            let mut manager = session_state.lock().await;
-            let session = manager.session_mut(device_id, generation)
-                .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
-                .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
-            let salt: u8 = rand::thread_rng().gen();
-            let (child, hs, https, media) = spawn_easytier_client(
-                &et_bin,
-                &format!("homelook-client-{device_id}"),
-                &creds.controller_ip(salt),
-                &creds.host_ip,
-                &creds.network_name,
-                &creds.network_secret,
-                &resolved_peers,
-            )?;
-            session.easytier_child = Some(child);
-            (hs, https, media)
-        };
-        let hs = wait_for_remote_handshake(session_state, device_id, generation, fwd_hs, passcode).await?;
-        Ok((hs, fwd_hs, fwd_https, fwd_media_udp))
+        let mut manager = session_state.lock().await;
+        let session = manager.session_mut(device_id, generation)
+            .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
+            .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
+        let salt: u8 = rand::thread_rng().gen();
+        let (child, hs, https, media) = spawn_easytier_client(
+            &et_bin,
+            &format!("homelook-client-{device_id}"),
+            &creds.controller_ip(salt),
+            &creds.host_ip,
+            &creds.network_name,
+            &creds.network_secret,
+            &resolved_peers,
+        )?;
+        session.easytier_child = Some(child);
+        Ok((hs, https, media))
     };
 
     let connect = async {
-        let (hs, fwd_hs, fwd_https, fwd_media_udp) = tokio::select! {
+        let (fwd_hs, fwd_https, fwd_media_udp) = tokio::select! {
             biased;
             _ = &mut cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
-            result = open_session => result,
+            result = start_tunnel => result,
         }?;
+        let session_id = hex::encode(rand::thread_rng().gen::<[u8; 16]>());
+        let hs = wait_for_remote_handshake(
+            session_state, device_id, generation, fwd_hs, passcode, &session_id, &mut cancel_rx,
+        ).await?;
+        // Publish cleanup before any further await so stopping can notify through the live tunnel.
+        let _ = pending_end_tx.send((fwd_hs, passcode.to_owned(), session_id.clone(), 0));
         let expected_sha256: [u8; 32] = hex::decode(hs.cert_sha256.trim())
             .map_err(|_| "远端证书指纹格式无效".to_string())?
             .try_into()
@@ -642,6 +705,7 @@ pub async fn connect_to_remote(
             ""
         };
         let window_token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
+        let last_privacy_gen = Arc::new(AtomicU64::new(0));
         let meta = Arc::new(SessionProxyMeta {
             device_id: device_id.to_owned(),
             generation,
@@ -667,6 +731,8 @@ pub async fn connect_to_remote(
                 "windowToken": window_token,
             }),
             window_token,
+            last_privacy_gen: Arc::clone(&last_privacy_gen),
+            session_id: session_id.clone(),
             session_state: Arc::clone(session_state),
             host_state: Arc::clone(host_state),
         });
@@ -708,6 +774,7 @@ pub async fn connect_to_remote(
                 });
             }
         });
+        session.pending_end = None;
         session.phase = SessionPhase::Active {
             primary_window: win,
             split_windows: HashMap::new(),
@@ -715,6 +782,8 @@ pub async fn connect_to_remote(
             proxy_task,
             end_lock_meta: (fwd_hs, passcode.to_owned()),
             end_notified: AtomicBool::new(false),
+            last_privacy_gen,
+            session_id,
         };
         Ok((hs, label, local_url))
     };
@@ -902,15 +971,30 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   const targetSlot = Number(params.get("hl_slot"));
   const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
   const nativeHostUuid = "moonlightweb-native-host";
+  const noVirtualPrivacyMessage = "未检测到可用虚拟显示器，隐私模式已阻止物理屏串流";
   let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
   let hasVirtualCard = Boolean(ctx.virtualDisplayReady);
+  const liveAppModels = new Map();
+  let liveAppsConfirmed = false;
+  let liveHasVirtual = false;
+  let lastSeenHostApps = null;
+  let hasBaselineHostApps = false;
+  let hostAppsFresherThanLive = false;
   let cachedDisplays = [];
   let privacyChanging = false;
   let curtainActive = false;
-  let pendingPhysicalReturn = false;
-  const wantsOthersOff = () => privacyModeActive && hasVirtualCard;
+  let privacyCoverageUnverified = false;
+  let nullCurtainPolls = 0;
+  let hostBackupReady = false;
+  let activePrivacyGen = 0;
+  let clientPrivacySeq = 0;
+  let physicalExcludeConfirmedGen = 0;
+  let physicalExcludeInFlight = false;
+  let nextPhysicalExcludeAt = 0;
+  let lastLayoutComplete = true;
   let splitOpen = false;
   let openingSplit = false;
+  const wantsOthersOff = () => false;
   let splitFailed = false;
   let onSplitFailure;
   try {{
@@ -965,6 +1049,47 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     return splitOpen;
   }}
 
+  function isVirtualDisplay(model, id, name) {{
+    if (typeof model?.device?.screen === "string" || model?.isHostApp || model?.is_host_app || model?.hostApp) return false;
+    const text = [name, model?.displayName, model?.name, model?.device?.model, model?.device?.key]
+      .filter(Boolean).join(" ");
+    return String(id) === "1000"
+      || model?.isMadeForStream === true
+      || model?.device?.display === "virtual"
+      || model?.device?.virtual === true
+      || model?.device?.key === "moonlightweb-virtual-display"
+      || /moonlightweb\s+virtual|vdd\s+by\s+mtt|mtt1337|mttvdd|idddesk|iddesk|iddsample|iddcx|parsecvda|amyuni|gameviewer|virtual[\s_-]*(desktop|display|monitor|screen|adapter|driver)|虚拟(?:桌面|显示器|屏幕|屏)|串流专属/i.test(text);
+  }}
+
+  function isAppModelVirtual(model) {{
+    return isVirtualDisplay(model, model?.id, model?.displayName || model?.name);
+  }}
+
+  function isModelHostApp(model, virtual = isAppModelVirtual(model)) {{
+    return Boolean(model?.isHostApp || model?.is_host_app || model?.hostApp
+      || typeof model?.device?.screen === "string"
+      || (model && !model.device && !virtual));
+  }}
+
+  function isModelOff(model) {{
+    const device = model?.device;
+    const deviceOff = device?.isOff ?? device?.off ?? device?.disabled
+      ?? (device?.active === false || device?.enabled === false || device?.state === "off");
+    return Boolean(model?.isOff ?? model?.off ?? model?.is_off ?? model?.disabled
+      ?? (model?.active === false || model?.state === "off" || deviceOff));
+  }}
+
+  function findAppModel(app, id) {{
+    const key = String(id);
+    const matches = model => String(model.id) === key;
+    const selectedHost = app?._selectedHost;
+    const streamHost = app?._lastStreamHost;
+    return liveAppModels.get(key)
+      || (selectedHost?.uuid === nativeHostUuid && selectedHost.apps?.find(matches))
+      || (streamHost?.uuid === nativeHostUuid && streamHost.apps?.find(matches))
+      || app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps?.find(matches);
+  }}
+
   window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {{
     const launch = backend?.launchApp;
     if (typeof launch !== "function") return;
@@ -988,23 +1113,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           client_uniqueid: backend.clientUniqueIdForSlot(0), others_off: false
         }};
       }} else {{
-        const isVirtualTarget = Boolean(
-          cachedDisplays.some(card => String(card.id) === String(id) && card.virtual)
-          || String(id) === "1000"
-          || (() => {{
-            const currentApp = window.__HOMELOOK_APP__;
-            const models = currentApp?.hostListView?.appsByHost?.[nativeHostUuid]?.apps
-              || (currentApp?._selectedHost?.uuid === nativeHostUuid ? currentApp._selectedHost.apps : null)
-              || (currentApp?._lastStreamHost?.uuid === nativeHostUuid ? currentApp._lastStreamHost.apps : null);
-            const model = Array.isArray(models) ? models.find(a => String(a.id) === String(id)) : null;
-            return model?.isMadeForStream === true
-              || model?.device?.key === "moonlightweb-virtual-display"
-              || model?.device?.display === "virtual"
-              || (currentApp?._lastStreamApp && String(currentApp._lastStreamApp.id) === String(id)
-                && currentApp._lastStreamApp.isMadeForStream === true);
-          }})()
-        );
-        settings = {{ ...settings, others_off: privacyModeActive && (hasVirtualCard || isVirtualTarget) }};
+        settings = {{ ...settings, others_off: wantsOthersOff() }};
       }}
       return launch.call(this, host, id, settings);
     }};
@@ -1154,27 +1263,45 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         || (permission !== true && ctx.remoteOs === "macos" && ctx.inputPermissionOk === false));
     }}
     function refreshPrivacyButton() {{
-      privacyButton.classList.toggle("is-active", privacyModeActive);
+      privacyButton.classList.toggle("is-active", privacyModeActive && !privacyCoverageUnverified);
+      privacyButton.title = curtainDropCleanupPending ? "宿主已关闭隐私屏保护"
+        : privacyCoverageUnverified ? "物理屏隐私遮罩未确认，正在重新保护" : "";
       privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
     }}
     function syncOthersOff(app) {{
-      const enabled = wantsOthersOff();
       try {{
         const settings = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
-        settings.others_off = enabled;
+        settings.others_off = false;
         localStorage.setItem("mw-streaming-settings", JSON.stringify(settings));
       }} catch (_) {{}}
-      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = enabled;
+      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = false;
       refreshPrivacyButton();
     }}
-    async function setPrivacyCurtain(app, enabled, previous = privacyModeActive) {{
+    function resetPhysicalExclusion() {{
+      physicalExcludeConfirmedGen = 0;
+      nextPhysicalExcludeAt = 0;
+    }}
+    function clearPhysicalExclusion(preserveGen = false) {{
+      hostBackupReady = false;
+      if (!preserveGen) activePrivacyGen = 0;
+      physicalExcludeInFlight = false;
+      resetPhysicalExclusion();
+    }}
+    function privacyOffFields(gen) {{
+      return {{ enabled: false, ...(gen > 0 ? {{ privacyGen: gen }} : {{}}) }};
+    }}
+    async function setPrivacyCurtain(app, enabled, previous = privacyModeActive, excludePhysical = false) {{
+      ++clientPrivacySeq;
+      nullCurtainPolls = 0;
       privacyChanging = true;
       if (enabled) {{
+        unexpectedDropChecked = false;
         privacyModeActive = true;
         refreshPrivacyButton();
         playCrtTransition();
       }}
-      const res = await postWindowAction("set_privacy_curtain", {{ enabled }});
+      const res = await postWindowAction("set_privacy_curtain",
+        enabled ? {{ enabled: true, excludePhysical: Boolean(excludePhysical) }} : privacyOffFields(activePrivacyGen));
       privacyChanging = false;
       const confirmed = Boolean(res?.ok && (typeof res.curtainActive !== "boolean" || res.curtainActive === enabled));
       if (!confirmed) {{
@@ -1184,8 +1311,16 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         return false;
       }}
       curtainActive = enabled;
+      curtainDropCleanupPending = false;
+      privacyCoverageUnverified = false;
       privacyModeActive = enabled;
-      if (enabled) nextPrivacyPoll = Date.now() + 4000;
+      clearPhysicalExclusion();
+      if (enabled) {{
+        hostBackupReady = res?.backupReady === true;
+        activePrivacyGen = typeof res?.privacyGen === "number" && res.privacyGen > 0 ? res.privacyGen : 0;
+        nextPrivacyPoll = Date.now() + 4000;
+      }}
+      lastLayoutComplete = enabled || res?.layoutComplete !== false;
       syncOthersOff(app);
       return true;
     }}
@@ -1193,6 +1328,16 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let privacyBootstrapPending = false;
     let nextPrivacyPoll = Date.now() + 4000;
     let lastPhysicalDisplayId = null;
+    let pendingPhysicalReturn = false;
+    let physicalRecoveryRetries = 0;
+    let nextPhysicalReturnAt = 0;
+    let returningToPhysical = false;
+    let physicalReturnInFlight = false;
+    let physicalOnlyRecovery = false;
+    let curtainDropProbeInFlight = false;
+    let curtainDropCleanupPending = false;
+    let nextDropProbeAt = 0;
+    let unexpectedDropChecked = false;
     let splitDisplayId = null;
     let nextSplitPoll = 0;
     const launchTimeout = 30000;
@@ -1204,6 +1349,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let launchAttemptAt = 0;
     let fallbackAttemptAt = 0;
     let displayListEnteredAt = 0;
+    let cacheProbeInFlight = false;
+    let nextCacheProbeAt = 0;
     let everStreamed = false;
     let switchingScreen = false;
     let stoppingStream = false;
@@ -1216,6 +1363,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let viewConnectedAt = 0;
     let viewGapStartedAt = 0;
     let relaunchStartedAt = 0;
+    let viewBeforeVirtualSwitch = null;
     let reconnectViewCount = 0;
     let launchEpoch = 0;
     let lastLaunchEpoch = 0;
@@ -1374,9 +1522,22 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const roots = app.state === "app_list"
         ? ["#view-apps", "#main-content .apps-grid", nativeSelector]
         : [nativeSelector];
-      const models = app.hostListView?.appsByHost?.[nativeHostUuid]?.apps
-        || (app._selectedHost?.uuid === nativeHostUuid ? app._selectedHost.apps : null)
-        || (app._lastStreamHost?.uuid === nativeHostUuid ? app._lastStreamHost.apps : null);
+      const hostEntry = app.hostListView?.appsByHost?.[nativeHostUuid];
+      const models = hostEntry?.apps;
+      if (Array.isArray(models) && !hasBaselineHostApps && !liveAppsConfirmed) {{
+        lastSeenHostApps = models;
+        hasBaselineHostApps = true;
+      }} else if (hostEntry?.fromCache !== true && Array.isArray(models) && models !== lastSeenHostApps) {{
+        lastSeenHostApps = models;
+        hasBaselineHostApps = true;
+        hostAppsFresherThanLive = true;
+        liveAppModels.clear();
+        liveAppsConfirmed = false;
+        liveHasVirtual = models.some(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model));
+      }}
+      const preferHostModel = hostAppsFresherThanLive && hostEntry?.fromCache !== true;
+      const physicalHint = models?.find(model => model.device && !isModelHostApp(model) && !isAppModelVirtual(model));
+      lastPhysicalDisplayId ??= physicalDisplaysOf()[0]?.id ?? (physicalHint ? String(physicalHint.id) : null);
 
       for (const root of roots) {{
         const displays = [];
@@ -1385,24 +1546,113 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           if (hostCard && hostCard.getAttribute("data-uuid") !== nativeHostUuid) continue;
           const id = el.getAttribute("data-app-id");
           if (!id) continue;
-          const model = Array.isArray(models) ? models.find(a => String(a.id) === String(id)) : null;
-          if (model && ((!model.device && !model.isMadeForStream) || model.isHostApp)) continue;
+          if (liveAppsConfirmed && !hostAppsFresherThanLive && !liveAppModels.has(id)) continue;
+          const hostModel = models?.find(a => String(a.id) === id);
+          const liveModel = liveAppModels.get(id);
+          const model = (preferHostModel ? (hostModel || liveModel) : (liveModel || hostModel)) || findAppModel(app, id);
           const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
-          const virtual = Boolean(model?.isMadeForStream || model?.device?.key === "moonlightweb-virtual-display"
-            || model?.device?.display === "virtual"
-            || model?.device?.virtual === true
-            || /moonlightweb\s+virtual|vdd\s+by\s+mtt|virtual[\s_-]*(desktop|display|monitor|screen)|虚拟(?:桌面|显示器|屏幕)/i.test(name));
+          const virtual = isVirtualDisplay(model, id, name);
+          if (virtual && preferHostModel && !hostModel) continue;
+          if (isModelHostApp(model, virtual) || isModelOff(model)) continue;
           if (el.querySelector(".app-card-image img")) continue;
           if (!el.querySelector(".app-card-image--host") && !virtual) continue;
           displays.push({{ id, label: name || "屏幕", virtual, el }});
         }}
-        if (displays.length) return displays.sort((a, b) => Number(a.virtual) - Number(b.virtual));
+        if (displays.length) {{
+          lastPhysicalDisplayId ??= physicalDisplaysOf(displays)[0]?.id ?? null;
+          return displays.sort((a, b) => Number(a.virtual) - Number(b.virtual));
+        }}
       }}
       return [];
     }}
 
+    function buildCardsFromApps(app, rawApps, renderedCards = []) {{
+      liveAppModels.clear();
+      const displays = [];
+      for (const raw of rawApps) {{
+        const id = String(raw.id);
+        const label = raw.displayName || raw.name || "屏幕";
+        const virtual = isVirtualDisplay(raw, raw.id, label);
+        const isHostApp = isModelHostApp(raw, virtual);
+        const isOff = isModelOff(raw);
+        liveAppModels.set(id, renderedCards.some(card => card.id === id) ? raw : {{
+          ...raw, name: raw.name || label, displayName: label,
+          isMadeForStream: Boolean(raw.isMadeForStream ?? virtual), isGamescope: Boolean(raw.isGamescope),
+          isHostApp, isOff
+        }});
+        if (!isHostApp) displays.push({{ id, label, virtual, off: isOff, el: null }});
+      }}
+      lastSeenHostApps = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
+      hasBaselineHostApps = true;
+      hostAppsFresherThanLive = false;
+      liveAppsConfirmed = true;
+      liveHasVirtual = displays.some(card => card.virtual && !card.off);
+      const updated = queryDisplayCards(app);
+      for (const card of displays) card.el = updated.find(other => other.id === card.id)?.el || null;
+      return displays;
+    }}
+
+    async function fetchLiveDisplays(app, {{ waitForPhysicalMs = 0, waitForVirtualMs = 0 }} = {{}}) {{
+      const startedAt = Date.now();
+      const pollBudgetMs = Math.max(waitForPhysicalMs, waitForVirtualMs);
+      const budgetMs = Math.max(pollBudgetMs, 1200);
+      const deadline = startedAt + budgetMs;
+      let lastDisplays = null;
+      let attempt = 0;
+      let baselineHostApps = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
+      const checkFreshReplacement = () => {{
+        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+        if (hostEntry?.fromCache !== true && Array.isArray(hostEntry?.apps) && hostEntry.apps !== baselineHostApps) {{
+          baselineHostApps = hostEntry.apps;
+          lastDisplays = buildCardsFromApps(app, hostEntry.apps);
+          return lastDisplays;
+        }}
+        return null;
+      }};
+      while (true) {{
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return lastDisplays ?? checkFreshReplacement();
+        const currentAttempt = attempt++;
+        const reqTimeoutMs = currentAttempt === 0 ? Math.min(remaining, 1200) : remaining;
+        const ac = typeof AbortController === "function" ? new AbortController() : null;
+        let timeoutId;
+        let body;
+        try {{
+          body = await Promise.race([
+            fetch("/api/hosts/" + nativeHostUuid + "/apps", {{ cache: "no-store", ...(ac ? {{ signal: ac.signal }} : {{}}) }})
+              .then(resp => !resp?.ok || typeof resp.json !== "function" ? null : resp.json()),
+            new Promise(resolve => {{
+              timeoutId = setTimeout(() => {{
+                ac?.abort();
+                resolve(null);
+              }}, reqTimeoutMs);
+            }})
+          ]);
+        }} catch (err) {{
+          if (err?.code === "ERR_ASSERTION" || err?.name === "AssertionError") throw err;
+        }} finally {{
+          clearTimeout(timeoutId);
+        }}
+        if (!Array.isArray(body?.apps)) {{
+          checkFreshReplacement();
+          if (pollBudgetMs <= 0 || Date.now() >= deadline) return lastDisplays;
+        }} else {{
+          const displays = buildCardsFromApps(app, body.apps);
+          baselineHostApps = lastSeenHostApps;
+          lastDisplays = displays;
+          const physical = physicalDisplaysOf(displays)[0];
+          lastPhysicalDisplayId ??= physical?.id ?? null;
+          const elapsed = Date.now() - startedAt;
+          const waitingForPhysical = elapsed < waitForPhysicalMs && !physical;
+          const waitingForVirtual = elapsed < waitForVirtualMs && !liveHasVirtual;
+          if (!waitingForPhysical && !waitingForVirtual) return displays;
+        }}
+        await new Promise(resolve => setTimeout(resolve, Math.min(150, Math.max(1, deadline - Date.now()))));
+      }}
+    }}
+
     function physicalDisplaysOf(list = cachedDisplays) {{
-      return list.filter(card => !card.virtual);
+      return list.filter(card => !card.virtual && !card.off);
     }}
 
     function refreshScreenButton() {{
@@ -1514,7 +1764,34 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       void stopStream(app).finally(() => {{ stoppingStream = false; }});
     }}
 
-    function launchDisplay(cards, display, now, isFallback = false) {{
+    function liveDisplayCard(model) {{
+      return {{
+        id: String(model.id), label: model.displayName || model.name || "屏幕",
+        virtual: isAppModelVirtual(model), el: null
+      }};
+    }}
+
+    function recordDisplayLaunch(display, previousView = null) {{
+      if (display.virtual) resetPhysicalExclusion();
+      else clearPhysicalExclusion(privacyModeActive || curtainActive);
+      viewBeforeVirtualSwitch = display.virtual ? previousView : null;
+    }}
+
+    function findNativeLaunchHost(app) {{
+      return [app._selectedHost, app._lastStreamHost].find(host => host?.uuid === nativeHostUuid)
+        || app.hostListView?.hosts?.find(host => host.uuid === nativeHostUuid);
+    }}
+
+    function launchDisplay(app, cards, display, now, isFallback = false) {{
+      let liveEl = display.el && display.el.isConnected !== false ? display.el : null;
+      if (!liveEl && display.el) {{
+        liveEl = queryDisplayCards(app).find(card => card.id === display.id)?.el || null;
+        if (liveEl?.isConnected === false) liveEl = null;
+      }}
+      const host = liveEl ? null : findNativeLaunchHost(app);
+      const model = liveEl ? null : findAppModel(app, display.id);
+      if (!liveEl && (!host || !model || isModelHostApp(model) || isModelOff(model)
+        || typeof app.launchApp !== "function")) return false;
       cachedDisplays = cards;
       currentDisplayIdx = cards.indexOf(display);
       refreshScreenButton();
@@ -1525,9 +1802,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
       reconnectViewCount = 0;
+      recordDisplayLaunch(display);
       if (!display.virtual) lastPhysicalDisplayId = display.id;
       showVeil("正在开启桌面画面", display.label, false);
-      display.el.click();
+      if (liveEl) liveEl.click();
+      else void app.launchApp(host, model);
+      return true;
     }}
 
     function recoverDisplay(app, now) {{
@@ -1542,9 +1822,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const cards = physicalStillPresent
         ? [...latest, ...cachedDisplays.filter(card => !latest.some(other => other.id === card.id))]
         : latest;
-      const untried = cards.filter(card => !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
-      const allowVirtual = privacyModeActive || !cards.some(card => !card.virtual);
-      const allowPhysical = !privacyModeActive || (curtainActive && !hasVirtualCard);
+      const untried = cards.filter(card => !card.off && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
+      const allowVirtual = privacyModeActive || (!physicalOnlyRecovery && !physicalDisplaysOf(cards).length);
+      const allowPhysical = !privacyModeActive
+        || (!ctx.virtualDisplayReady && curtainActive && !hasVirtualCard && !cards.some(card => card.virtual));
       const next = (allowVirtual && untried.find(card => card.virtual))
         || (allowPhysical && untried.find(card => !card.virtual));
       if (next) {{
@@ -1559,12 +1840,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     }}
 
     function fastSwitchDisplay(app, nextCard, forceInPlace = false) {{
-      const nextModel = (app?._selectedHost?.apps || app?._lastStreamHost?.apps)
-        ?.find(a => String(a.id) === String(nextCard.id))
-        || app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps?.find(a => String(a.id) === String(nextCard.id));
+      const nextModel = findAppModel(app, nextCard.id);
       function applyLaunchOverrides() {{
+        recordDisplayLaunch(nextCard, app.streamView);
         lastLaunchEpoch = ++launchEpoch;
         app._lastStreamApp = nextModel;
+        app._sizeOnVirtualDisplay = Boolean(nextModel?.isMadeForStream || nextCard?.virtual);
         if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = wantsOthersOff();
         currentDisplayIdx = cachedDisplays.findIndex(card => card.id === nextCard.id);
         refreshScreenButton();
@@ -1575,7 +1856,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           && app.state === "streaming" && app._dualSupported !== false
           && typeof app._seamlessRelaunch === "function"
           && !app._standbyView && !app._standbyLaunching && nextModel) {{
-        pendingSwitch = {{ view: app.streamView, app: app._lastStreamApp, index: currentDisplayIdx }};
+        pendingSwitch = {{
+          view: app.streamView, app: app._lastStreamApp, index: currentDisplayIdx,
+          sizeOnVirtualDisplay: app._sizeOnVirtualDisplay
+        }};
         applyLaunchOverrides();
         scheduleTick();
         showToast("正在切换至 " + nextCard.label);
@@ -1596,6 +1880,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         void app._relaunchTransport(index);
         return;
       }}
+      recordDisplayLaunch(nextCard, app.streamView);
       switchingScreen = true;
       launchAttemptAt = Date.now();
       fallbackAttemptAt = 0;
@@ -1608,7 +1893,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     function canSwitch(app) {{
       return app?.state === "streaming" && !closingSent && !switchingScreen && !pendingSwitch
-        && !privacyChanging && !applyButton.disabled && !app._relaunching && !app._standbyView && !app._standbyLaunching;
+        && !privacyChanging && !physicalReturnInFlight && !applyButton.disabled
+        && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }}
 
     document.getElementById("hl-cap-screen").onclick = async () => {{
@@ -1679,70 +1965,180 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         return;
       }}
       if (!canSwitch(app)) return;
-      const updated = queryDisplayCards(app);
-      const enabled = !privacyModeActive;
-      const current = cachedDisplays[currentDisplayIdx];
-      let cards = updated.length ? updated : cachedDisplays;
-      let target = null;
-      if (enabled) {{
-        pendingPhysicalReturn = false;
-        target = cards.find(card => card.virtual);
-        hasVirtualCard = Boolean(target);
-        if (current && !current.virtual) lastPhysicalDisplayId = current.id;
-      }} else if (current?.virtual) {{
-        // A powered-off physical display may be absent from the latest list.
-        cards = [...cards, ...cachedDisplays.filter(card => !cards.some(next => next.id === card.id))];
-        target = cards.find(card => card.id === lastPhysicalDisplayId && !card.virtual)
-          || cards.find(card => !card.virtual) || current;
+      if (privacyModeActive) {{
+        physicalRecoveryRetries = 0;
+        nextPhysicalReturnAt = 0;
+        const current = cachedDisplays[currentDisplayIdx];
+        const wasOnVirtual = Boolean(current?.virtual || isAppModelVirtual(app?._lastStreamApp));
+        if (wasOnVirtual) {{
+          returningToPhysical = true;
+          scheduleTick();
+        }}
+        if (!await setPrivacyCurtain(app, false) || closingSent) {{
+          returningToPhysical = false;
+          return;
+        }}
+        await exitPrivacyToPhysical(app, "已关闭隐私屏");
+        return;
       }}
-      if (!await setPrivacyCurtain(app, enabled) || closingSent) return;
+
+      pendingPhysicalReturn = false;
+      const current = cachedDisplays[currentDisplayIdx];
+      if (current && !current.virtual) lastPhysicalDisplayId = current.id;
+      let cards = queryDisplayCards(app);
+      let target = cards.find(card => card.virtual);
+      if (target || ctx.virtualDisplayReady || cachedDisplays.some(card => card.virtual)) {{
+        privacyChanging = true;
+        try {{
+          const live = await fetchLiveDisplays(app, {{ waitForVirtualMs: target ? 0 : 2500 }});
+          if (live !== null) cards = live;
+          else {{
+            cards = queryDisplayCards(app);
+            const currentHostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+            if (currentHostEntry?.fromCache === true) cards = cards.filter(card => !card.virtual);
+          }}
+        }} finally {{
+          privacyChanging = false;
+        }}
+        if (!canSwitch(app)) return;
+        target = cards.find(card => card.virtual && !card.off);
+      }}
+      hasVirtualCard = Boolean(target);
+      if (ctx.virtualDisplayReady && !target) {{
+        showToast(noVirtualPrivacyMessage);
+        return;
+      }}
+      if (!await setPrivacyCurtain(app, true, privacyModeActive, Boolean(target?.virtual)) || closingSent) return;
       if (target) {{
         cachedDisplays = cards;
         fastSwitchDisplay(app, target, true);
       }} else {{
-        showToast(enabled ? "已开启隐私屏保护" : "已关闭隐私屏");
+        showToast("已开启隐私屏保护");
       }}
     }};
 
-    function isAppModelVirtual(model) {{
-      return Boolean(model?.isMadeForStream || model?.device?.key === "moonlightweb-virtual-display"
-        || model?.device?.display === "virtual" || model?.device?.virtual === true);
-    }}
-
-    function exitPrivacyToPhysical(app, toastText) {{
+    async function exitPrivacyToPhysical(app, toastText) {{
+      ++clientPrivacySeq;
+      if (physicalReturnInFlight) return;
       curtainActive = false;
+      curtainDropCleanupPending = false;
+      privacyCoverageUnverified = false;
+      nullCurtainPolls = 0;
       privacyModeActive = false;
+      clearPhysicalExclusion();
       const current = cachedDisplays[currentDisplayIdx];
+      const needsPhysicalReturn = pendingPhysicalReturn || current?.virtual || isAppModelVirtual(app?._lastStreamApp);
       syncOthersOff(app);
       refreshScreenButton();
-      const onVirtual = Boolean(current?.virtual || isAppModelVirtual(app?._lastStreamApp)
-        || String(app?._lastStreamApp?.id ?? "") === "1000");
-      if (onVirtual && !closingSent) {{
-        if (!canSwitch(app)) {{
-          pendingPhysicalReturn = true;
-          if (toastText) showToast(toastText);
-          return;
+      pendingPhysicalReturn = false;
+      const doneToast = !lastLayoutComplete ? "已关闭隐私屏，部分显示器尚未恢复" : toastText;
+      if (closingSent || !needsPhysicalReturn) {{
+        returningToPhysical = false;
+        if (doneToast) showToast(doneToast);
+        return;
+      }}
+      physicalOnlyRecovery = true;
+      const inListReady = (app?.state === "app_list" || app?.state === "host_list")
+        && !closingSent && !switchingScreen && !pendingSwitch && !privacyChanging
+        && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
+      if (!canSwitch(app) && !inListReady) {{
+        pendingPhysicalReturn = true;
+        returningToPhysical = false;
+        if (doneToast) showToast(doneToast);
+        return;
+      }}
+
+      let cards;
+      physicalReturnInFlight = true;
+      scheduleTick();
+      const appsBeforeExit = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
+      try {{
+        const liveCards = await fetchLiveDisplays(app, {{ waitForPhysicalMs: !lastLayoutComplete ? 5000 : 3000 }});
+        if (closingSent) return;
+        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+        cards = liveCards ?? (hostEntry?.fromCache !== true
+          && Array.isArray(hostEntry?.apps) && hostEntry.apps !== appsBeforeExit
+          ? buildCardsFromApps(app, hostEntry.apps) : []);
+      }} finally {{
+        physicalReturnInFlight = false;
+        if (closingSent) returningToPhysical = false;
+      }}
+      const inListNow = (app?.state === "app_list" || app?.state === "host_list")
+        && !closingSent && !switchingScreen && !pendingSwitch && !privacyChanging
+        && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
+      if (!canSwitch(app) && !inListNow) {{
+        pendingPhysicalReturn = true;
+        returningToPhysical = false;
+        return;
+      }}
+      const physicals = physicalDisplaysOf(cards);
+      const target = physicals.find(card => card.id === lastPhysicalDisplayId) || physicals[0];
+      cachedDisplays = cards;
+      if (!target) {{
+        returningToPhysical = false;
+        if (app?.state === "streaming") {{
+          const activeId = current?.id ?? String(app._lastStreamApp?.id);
+          currentDisplayIdx = cards.findIndex(card => card.id === activeId);
+          if (currentDisplayIdx < 0 && current) {{
+            currentDisplayIdx = cards.push(current) - 1;
+          }}
+          refreshScreenButton();
         }}
-        pendingPhysicalReturn = false;
-        const updated = queryDisplayCards(app);
-        const baseCards = updated.length ? updated : cachedDisplays;
-        const cards = [...baseCards, ...cachedDisplays.filter(card => !baseCards.some(next => next.id === card.id))];
-        const target = cards.find(card => card.id === lastPhysicalDisplayId && !card.virtual)
-          || cards.find(card => !card.virtual);
-        if (target) {{
-          cachedDisplays = cards;
-          fastSwitchDisplay(app, target, true);
+        if (!lastLayoutComplete && physicalRecoveryRetries < 3) {{
+          physicalRecoveryRetries += 1;
+          pendingPhysicalReturn = true;
+          nextPhysicalReturnAt = Date.now() + 1500;
+          showToast("正在等待被控端恢复物理显示器...");
+        }} else if (app?.state === "streaming") {{
+          showToast("未检测到物理显示器，保持当前画面");
+        }} else {{
+          stopWatchdog();
+          showVeil("未检测到可用桌面显示器", "请确认被控端已连接物理显示器后重试", true);
+        }}
+        return;
+      }}
+
+      physicalRecoveryRetries = 0;
+      nextPhysicalReturnAt = 0;
+      if (app.state === "streaming") {{
+        fastSwitchDisplay(app, target, true);
+      }} else {{
+        switchingScreen = true;
+        fallbackAttemptAt = 0;
+        triedDisplayIds.clear();
+        scheduleTick();
+        if (!launchDisplay(app, cards, target, Date.now())) {{
+          queuedDisplayId = target.id;
+          launchAttemptAt = Date.now();
+          showVeil("正在切换屏幕", target.label, false);
+          if (app.state === "host_list") {{
+            const hostTarget = app._selectedHost || app._lastStreamHost
+              || app.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
+            if (hostTarget) app.openHost?.(hostTarget);
+          }}
         }}
       }}
-      if (toastText) showToast(toastText);
+      returningToPhysical = false;
+      if (doneToast) showToast(doneToast);
     }}
 
     document.getElementById("hl-cap-lock").onclick = async () => {{
-      const result = await postWindowAction("lock_remote");
-      if (result?.ok && !isSplitWindow && result.curtainActive === false && privacyModeActive) {{
-        exitPrivacyToPhysical(window.__HOMELOOK_APP__, null);
+      const app = window.__HOMELOOK_APP__;
+      const wasVirtual = !isSplitWindow && privacyModeActive
+        && Boolean(cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp));
+      if (wasVirtual) {{
+        returningToPhysical = true;
+        scheduleTick();
       }}
+      const result = await postWindowAction("lock_remote");
+      if (result?.ok) lastLayoutComplete = result?.layoutComplete !== false;
       showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
+      if (result?.ok && !isSplitWindow && result.curtainActive === false
+        && result.curtainDesired !== true && privacyModeActive) {{
+        await exitPrivacyToPhysical(window.__HOMELOOK_APP__, null);
+      }} else {{
+        returningToPhysical = false;
+      }}
     }};
 
     document.getElementById("hl-cap-clip").onclick = async () => {{
@@ -1796,7 +2192,28 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       app?.streamView?._invalidateMediaRect?.();
       app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
     }}
-    function applyWindowState(state) {{
+    async function handleCurtainDrop(pollGen) {{
+      physicalRecoveryRetries = 0;
+      nextPhysicalReturnAt = 0;
+      const wasCleanupPending = curtainDropCleanupPending;
+      curtainDropCleanupPending = true;
+      privacyCoverageUnverified = true;
+      curtainActive = false;
+      refreshPrivacyButton();
+      returningToPhysical = true;
+      privacyChanging = true;
+      const res = await postWindowAction("set_privacy_curtain", privacyOffFields(pollGen));
+      privacyChanging = false;
+      if (!res?.ok || res.curtainActive === true || res.curtainDesired === true) {{
+        returningToPhysical = false;
+        nextDropProbeAt = Date.now() + 4000;
+        if (!wasCleanupPending) showToast("宿主已关闭隐私屏，无法确认显示器已恢复");
+        return;
+      }}
+      lastLayoutComplete = res.layoutComplete !== false;
+      await exitPrivacyToPhysical(window.__HOMELOOK_APP__, "宿主已关闭隐私屏保护");
+    }}
+    function applyWindowState(state, pollSeq, pollGen) {{
       if (!state?.ok) return;
       if (typeof state.controllerMonitors === "number") {{
         ctx.controllerMonitors = state.controllerMonitors;
@@ -1807,8 +2224,35 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         draftStreamSettings = state.streamSettings;
         applyDisplayScale(draftStreamSettings.scale_mode);
       }}
-      if (state.curtainActive === false && !privacyChanging && !isSplitWindow && privacyModeActive) {{
-        exitPrivacyToPhysical(window.__HOMELOOK_APP__, "宿主已关闭隐私屏保护");
+      if (pollSeq === clientPrivacySeq && privacyModeActive && !privacyChanging && !isSplitWindow) {{
+        if (typeof state.curtainActive === "boolean") nullCurtainPolls = 0;
+        if (state.curtainActive === false && state.curtainDesired === true) {{
+          curtainActive = false;
+          if (!privacyCoverageUnverified || curtainDropCleanupPending) {{
+            curtainDropCleanupPending = false;
+            privacyCoverageUnverified = true;
+            refreshPrivacyButton();
+            showToast("物理屏隐私遮罩未确认，正在重新保护");
+          }}
+        }} else if (state.curtainActive === true && privacyCoverageUnverified) {{
+          curtainDropCleanupPending = false;
+          privacyCoverageUnverified = false;
+          curtainActive = true;
+          refreshPrivacyButton();
+          showToast("物理屏隐私保护已恢复");
+        }} else if ((curtainActive || privacyCoverageUnverified) && state.curtainActive === false) {{
+          void handleCurtainDrop(pollGen);
+        }} else if ((curtainActive || privacyCoverageUnverified) && state.curtainActive == null) {{
+          nullCurtainPolls += 1;
+          if (nullCurtainPolls >= 3) {{
+            const wasUnverified = privacyCoverageUnverified;
+            curtainActive = false;
+            privacyCoverageUnverified = true;
+            nullCurtainPolls = 0;
+            refreshPrivacyButton();
+            if (!wasUnverified) showToast("与被控端隐私状态失联");
+          }}
+        }}
       }}
       if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {{
         globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
@@ -1840,6 +2284,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       switchingScreen = false;
       everStreamed = true;
       closingSent = true;
+      nextCacheProbeAt = 0;
       stopWatchdog();
       showVeil("正在断开连接", "", false);
       const app = window.__HOMELOOK_APP__;
@@ -1862,13 +2307,21 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let hasLiveFrame = false;
     function stopWatchdog() {{
       watchdogStopped = true;
+      curtainDropProbeInFlight = false;
       clearTimeout(tickTimer);
     }}
-    function scheduleTick() {{
+    function needsPhysicalExclusion(app) {{
+      return privacyModeActive && curtainActive && hostBackupReady && activePrivacyGen > 0
+        && physicalExcludeConfirmedGen !== activePrivacyGen && ctx.remoteOs !== "macos"
+        && (cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp));
+    }}
+    function scheduleTick(delay) {{
       clearTimeout(tickTimer);
       if (watchdogStopped) return;
       const app = window.__HOMELOOK_APP__;
       const steady = hasLiveFrame && !switchingScreen && !pendingSwitch && !pendingPhysicalReturn
+        && !returningToPhysical && !physicalReturnInFlight && !curtainDropProbeInFlight
+        && !needsPhysicalExclusion(app)
         && !app?._relaunching && !app?._standbyView && !app?._standbyLaunching;
       tickTimer = setTimeout(() => {{
         try {{
@@ -1877,22 +2330,33 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         }} finally {{
           scheduleTick();
         }}
-      }}, steady ? 1000 : 150);
+      }}, delay ?? (steady ? 1000 : 150));
     }}
     function tick() {{
       const now = Date.now();
       const app = window.__HOMELOOK_APP__;
       const isStreaming = app?.state === "streaming";
       const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
+      const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt
+        && !returningToPhysical && !physicalReturnInFlight && !pendingPhysicalReturn;
       const view = app?.streamView;
       refreshPermissionBanner(app);
       if (app) installLaunchGuards(app);
-      if (privacyModeActive && !privacyChanging && !isSplitWindow && now >= nextPrivacyPoll) {{
+      if (privacyModeActive && (curtainActive || privacyCoverageUnverified) && !privacyChanging
+        && !isSplitWindow && !returningToPhysical && !curtainDropProbeInFlight
+        && !(inDisplayList && nextDropProbeAt)
+        && !(streamEndedInDisplayList && privacyCoverageUnverified) && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
-        void postWindowAction("window_state", {{ includeCurtain: true }}).then(applyWindowState);
+        const pollSeq = clientPrivacySeq;
+        const pollGen = activePrivacyGen;
+        void postWindowAction("window_state", {{ includeCurtain: true }})
+          .then(state => applyWindowState(state, pollSeq, pollGen));
       }}
-      if (pendingPhysicalReturn && !privacyModeActive && !isSplitWindow && !closingSent && canSwitch(app)) {{
-        exitPrivacyToPhysical(app, null);
+      const inListReady = inDisplayList && !closingSent && !switchingScreen && !pendingSwitch
+        && !privacyChanging && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
+      if (pendingPhysicalReturn && now >= nextPhysicalReturnAt
+        && !privacyModeActive && !isSplitWindow && !closingSent && (canSwitch(app) || inListReady)) {{
+        void exitPrivacyToPhysical(app, null);
       }}
       if (splitOpen && !openingSplit && now >= nextSplitPoll) {{
         nextSplitPoll = now + 1000;
@@ -1921,6 +2385,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (pendingSwitch && !app?._standbyLaunching && !app?._standbyView && !app?._relaunching) {{
         if (view === pendingSwitch.view) {{
           app._lastStreamApp = pendingSwitch.app;
+          app._sizeOnVirtualDisplay = pendingSwitch.sizeOnVirtualDisplay;
           currentDisplayIdx = pendingSwitch.index;
           refreshScreenButton();
           showToast("切屏失败");
@@ -1932,7 +2397,25 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         && (view._firstFrameRendered === true
           || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0));
       if (hasLiveFrame) {{
+        if (!privacyChanging && !returningToPhysical && !physicalExcludeInFlight
+            && now >= nextPhysicalExcludeAt && view !== viewBeforeVirtualSwitch && needsPhysicalExclusion(app)) {{
+          const reqGen = activePrivacyGen;
+          physicalExcludeInFlight = true;
+          void postWindowAction("exclude_privacy_physical", {{ privacyGen: reqGen }}).then(res => {{
+            if (reqGen !== activePrivacyGen || !privacyModeActive) return;
+            physicalExcludeInFlight = false;
+            if (res?.ok === true) {{
+              physicalExcludeConfirmedGen = reqGen;
+              viewBeforeVirtualSwitch = null;
+            }} else {{
+              nextPhysicalExcludeAt = Date.now() + 500;
+              scheduleTick();
+            }}
+          }});
+        }}
         everStreamed = true;
+        unexpectedDropChecked = false;
+        nextDropProbeAt = 0;
         switchingScreen = false;
         fallbackAttemptAt = 0;
         ignoredView = null;
@@ -1957,11 +2440,13 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (queuedDisplayId !== null) {{
         if (inDisplayList && !stoppingStream) {{
           const cards = queryDisplayCards(app);
-          const display = cards.find(card => card.id === queuedDisplayId);
-          if (display) {{
-            launchDisplay(cards, display, now, fallbackAttemptAt !== 0);
-            return;
+          let display = cards.find(card => card.id === queuedDisplayId);
+          const model = liveAppModels.get(queuedDisplayId);
+          if (!display && model && !isModelOff(model) && !isModelHostApp(model)) {{
+            display = liveDisplayCard(model);
+            cards.push(display);
           }}
+          if (display && launchDisplay(app, cards, display, now, fallbackAttemptAt !== 0)) return;
         }}
         if (now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout) recoverDisplay(app, now);
         return;
@@ -1993,38 +2478,128 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
 
       if (inDisplayList) {{
-        if (everStreamed && !switchingScreen && !fallbackAttemptAt) {{
+        if (streamEndedInDisplayList) {{
+          if (!isSplitWindow && privacyModeActive
+            && (curtainActive || curtainDropCleanupPending) && !unexpectedDropChecked
+            && (cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp))) {{
+            if (!curtainDropProbeInFlight && now >= nextDropProbeAt) {{
+              curtainDropProbeInFlight = true;
+              const pollSeq = clientPrivacySeq;
+              const pollGen = activePrivacyGen;
+              void postWindowAction("window_state", {{ includeCurtain: true }}).then(res => {{
+                if (!curtainDropProbeInFlight) return;
+                curtainDropProbeInFlight = false;
+                if (pollSeq !== clientPrivacySeq) return;
+                applyWindowState(res, pollSeq, pollGen);
+                if (privacyCoverageUnverified || (res?.ok && (res.curtainActive === false || nullCurtainPolls > 0))) {{
+                  nextDropProbeAt = Date.now() + 4000;
+                }} else {{
+                  unexpectedDropChecked = true;
+                }}
+              }});
+            }}
+            return;
+          }}
           if (!closingSent) {{
             closingSent = true;
+            nextCacheProbeAt = 0;
             stopWatchdog();
             showVeil("远控已结束", "", false);
             void postWindowAction("close");
           }}
           return;
         }}
+        if (returningToPhysical || physicalReturnInFlight || pendingPhysicalReturn || curtainDropProbeInFlight) return;
         if (launchAttemptAt) {{
           const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
           if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
           return;
         }}
-        if (!displayListEnteredAt) displayListEnteredAt = now;
-        const cards = queryDisplayCards(app);
-        let display = isSplitWindow ? cards.find(card => String(card.id) === targetDisplayId) : cards[0];
-        if (display && privacyModeActive && !curtainActive) {{
-          if (privacyBootstrapPending) return;
-          const virtual = cards.find(card => card.virtual);
-          hasVirtualCard = Boolean(virtual);
-          if (virtual) {{
-            lastPhysicalDisplayId = cards.find(card => !card.virtual)?.id ?? null;
-            display = virtual;
+        if (!displayListEnteredAt) {{
+          displayListEnteredAt = now;
+          nextCacheProbeAt = 0;
+        }}
+        const elapsed = now - displayListEnteredAt;
+        let cards = queryDisplayCards(app);
+        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+        const appHostUuid = app._nav?.mainState?.hostUuid;
+        if (!liveAppsConfirmed && hostEntry?.fromCache !== true
+            && Array.isArray(hostEntry?.apps) && hostEntry.apps.length > 0
+            && (app.state !== "app_list" || !appHostUuid || appHostUuid === nativeHostUuid)
+            && findNativeLaunchHost(app)) {{
+          const modelCards = buildCardsFromApps(app, hostEntry.apps, cards).filter(card => !card.off);
+          cards = [
+            ...cards.filter(card => modelCards.some(modelCard => modelCard.id === card.id)),
+            ...modelCards.filter(modelCard => !cards.some(card => card.id === modelCard.id))
+          ];
+        }}
+        if (privacyModeActive && hostEntry?.fromCache === true && liveAppsConfirmed) {{
+          cards = cards.filter(card => {{
+            const model = liveAppModels.get(card.id);
+            return model && !isModelOff(model) && !isModelHostApp(model);
+          }});
+        }}
+        let virtual = cards.find(card => card.virtual);
+        if (privacyModeActive && liveAppsConfirmed && liveHasVirtual && !virtual) {{
+          const model = [...liveAppModels.values()]
+            .find(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model));
+          if (model) {{
+            virtual = liveDisplayCard(model);
+            cards.push(virtual);
           }}
+        }}
+        if (liveAppsConfirmed) {{
+          for (const model of liveAppModels.values()) {{
+            if (!isModelOff(model) && !isModelHostApp(model) && !isAppModelVirtual(model)) {{
+              const id = String(model.id);
+              if (!cards.some(existing => existing.id === id)) cards.push(liveDisplayCard(model));
+            }}
+          }}
+        }}
+        const waitingForCache = privacyModeActive && !liveAppsConfirmed
+          && (hostEntry?.fromCache === true
+            || (!virtual && !hostEntry?.apps?.length && (hasVirtualCard || ctx.virtualDisplayReady)));
+        if (waitingForCache && elapsed < 15000) {{
+          if (!virtual && elapsed < 2500) return;
+          if (!cacheProbeInFlight && now >= nextCacheProbeAt) {{
+            cacheProbeInFlight = true;
+            void fetchLiveDisplays(app, {{ waitForVirtualMs: 1200 }}).finally(() => {{
+              cacheProbeInFlight = false;
+              nextCacheProbeAt = Date.now() + 300;
+              if (hostEntry?.fromCache !== true && liveAppsConfirmed) scheduleTick(0);
+            }});
+          }}
+          return;
+        }}
+        if (privacyModeActive && cacheProbeInFlight && elapsed < 15000
+            && (hostEntry?.fromCache === true
+              || (!virtual && (!hostEntry?.apps?.length || !hostAppsFresherThanLive)))) return;
+        const liveWithoutVirtual = liveAppsConfirmed ? !liveHasVirtual
+          : hostEntry?.fromCache !== true && (hostAppsFresherThanLive ? !liveHasVirtual
+            : hostEntry?.apps?.length > 0
+              && !hostEntry.apps.some(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model)));
+        hasVirtualCard = Boolean(virtual || (!liveWithoutVirtual && (hasVirtualCard || ctx.virtualDisplayReady)));
+        const privacyBlockedNoVirtual = privacyModeActive && ctx.virtualDisplayReady && liveWithoutVirtual
+          && (liveAppsConfirmed || !virtual);
+        if (privacyBlockedNoVirtual) {{
+          stopWatchdog();
+          showVeil("未检测到可用虚拟显示器", noVirtualPrivacyMessage, true);
+          showToast(noVirtualPrivacyMessage);
+          return;
+        }}
+        const physical = physicalDisplaysOf(cards)[0];
+        const display = isSplitWindow ? cards.find(card => card.id === targetDisplayId)
+          : privacyModeActive ? !waitingForCache && (virtual || (!ctx.virtualDisplayReady && !hasVirtualCard && physical))
+          : physical || cards[0];
+        if (display && privacyModeActive && !curtainActive) {{
+          if (privacyBootstrapPending || privacyCoverageUnverified) return;
           syncOthersOff(app);
           privacyBootstrapPending = true;
-          void setPrivacyCurtain(app, true, false).then(ok => {{
+          void setPrivacyCurtain(app, true, false, Boolean(display.virtual)).then(ok => {{
             privacyBootstrapPending = false;
             if (closingSent) return;
             if (ok) {{
-              launchDisplay(cards, display, Date.now());
+              launchDisplay(app, cards, display, Date.now());
             }} else {{
               stopWatchdog();
               document.getElementById("hl-btn-retry").hidden = true;
@@ -2033,9 +2608,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           }});
           return;
         }}
-        if (display) {{
-          launchDisplay(cards, display, now);
-        }} else if (now - displayListEnteredAt >= 15000) {{
+        if (display && launchDisplay(app, cards, display, now)) return;
+        if (elapsed >= 15000) {{
           stopWatchdog();
           showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
         }}
@@ -2103,6 +2677,19 @@ fn start_tls_loopback_proxy(
     Ok(tokio::spawn(async move {
         let connector = TlsConnector::from(tls_cfg_ws);
         let mut clients = JoinSet::new();
+        let keepalive = async {
+            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let _ = send_host_action_json(
+                    meta.fwd_hs, &meta.passcode, &meta.session_id, "privacy_status", Duration::from_secs(2),
+                ).await;
+            }
+        };
+        // Keep in-flight pings across listener wakeups and drop them with the proxy task.
+        tokio::pin!(keepalive);
         loop {
             let accepted = tokio::select! {
                 result = ipv4.accept() => result,
@@ -2113,6 +2700,7 @@ fn start_tls_loopback_proxy(
                     }
                 } => result,
                 _ = clients.join_next(), if !clients.is_empty() => continue,
+                _ = &mut keepalive => break,
             };
             let Ok((client_sock, _)) = accepted else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2558,10 +3146,10 @@ async fn handle_window_control_action(
     };
     match action {
         "window_state" => {
-            let curtain_active = if !is_split && body["includeCurtain"].as_bool() == Some(true) {
-                send_host_action_json(meta.fwd_hs, &meta.passcode, "privacy_status", Duration::from_millis(800))
-                    .await
-                    .and_then(|v| v["curtain_active"].as_bool())
+            let status = if !is_split && body["includeCurtain"].as_bool() == Some(true) {
+                send_host_action_json(
+                    meta.fwd_hs, &meta.passcode, &meta.session_id, "privacy_status", Duration::from_millis(800),
+                ).await
             } else {
                 None
             };
@@ -2569,7 +3157,8 @@ async fn handle_window_control_action(
                 "ok": true,
                 "fullscreen": win.is_fullscreen().unwrap_or(false),
                 "controllerMonitors": controller_monitors,
-                "curtainActive": curtain_active,
+                "curtainActive": status.as_ref().and_then(|v| v["curtain_active"].as_bool()),
+                "curtainDesired": status.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
             })
         }
         "close" => {
@@ -2604,18 +3193,79 @@ async fn handle_window_control_action(
             serde_json::json!({ "ok": true, "mini": next_mini, "fullscreen": false })
         }
         "lock_remote" => {
-            let data = send_host_action_json(meta.fwd_hs, &meta.passcode, "lock_screen", Duration::from_secs(3)).await;
+            let data = send_host_action_json(
+                meta.fwd_hs, &meta.passcode, &meta.session_id, "lock_screen", Duration::from_millis(6500),
+            ).await;
             let ok = data.as_ref().and_then(|v| v["ok"].as_bool()) == Some(true);
             let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
-            json!({ "ok": ok, "curtainActive": curtain_active })
+            json!({
+                "ok": ok,
+                "curtainActive": curtain_active,
+                "curtainDesired": data.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
+                "topologyRestored": data.as_ref().and_then(|v| v["topology_restored"].as_bool()),
+                "layoutComplete": data.as_ref().and_then(|v| v["layout_complete"].as_bool()),
+            })
         }
         "set_privacy_curtain" if !is_split => {
-            let enabled = body["enabled"].as_bool().unwrap_or(false);
-            let action = if enabled { "privacy_on" } else { "privacy_off" };
-            let data = send_host_action_json(meta.fwd_hs, &meta.passcode, action, Duration::from_secs(4)).await;
+            let enabled = body["enabled"].as_bool() == Some(true);
+            let exclude_physical = body["excludePhysical"].as_bool().unwrap_or(true);
+            let timeout = Duration::from_millis(4500);
+            let privacy_gen = body["privacyGen"].as_u64().filter(|&g| g > 0);
+            let previous_gen = privacy_gen.unwrap_or_else(|| meta.last_privacy_gen.load(Ordering::Acquire));
+            let guarded_action;
+            let (action, fallback) = match (enabled, exclude_physical, privacy_gen) {
+                (true, false, _) => ("privacy_on_curtain_only", Some("privacy_on")),
+                (true, true, _) => ("privacy_on", None),
+                (false, _, Some(gen)) => {
+                    guarded_action = format!("privacy_off:{gen}");
+                    (guarded_action.as_str(), Some("privacy_off"))
+                }
+                (false, _, None) => ("privacy_off", None),
+            };
+            let (status, mut data) =
+                send_host_action_status_json(meta.fwd_hs, &meta.passcode, &meta.session_id, action, timeout).await;
+            if let (Some(400), Some(fallback)) = (status, fallback) {
+                data = send_host_action_json(meta.fwd_hs, &meta.passcode, &meta.session_id, fallback, timeout).await;
+            }
             let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
-            let ok = data.is_some() && curtain_active == Some(enabled);
-            json!({ "ok": ok, "enabled": enabled, "curtainActive": curtain_active.unwrap_or(false) })
+            let curtain_desired = data.as_ref().and_then(|v| v["curtain_desired"].as_bool());
+            let ok = curtain_active == Some(enabled) && (enabled || curtain_desired != Some(true));
+            let confirmed_gen = data.as_ref().and_then(|v| v["privacy_gen"].as_u64()).unwrap_or(0);
+            if ok {
+                if confirmed_gen > 0 {
+                    meta.last_privacy_gen.fetch_max(confirmed_gen, Ordering::AcqRel);
+                } else {
+                    let _ = meta.last_privacy_gen.compare_exchange(
+                        previous_gen, 0, Ordering::AcqRel, Ordering::Acquire,
+                    );
+                }
+            }
+            json!({
+                "ok": ok,
+                "enabled": enabled,
+                "curtainActive": curtain_active.unwrap_or(false),
+                "curtainDesired": curtain_desired,
+                "backupReady": data.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
+                "privacyGen": confirmed_gen,
+                "topologyRestored": data.as_ref().and_then(|v| v["topology_restored"].as_bool()),
+                "layoutComplete": data.as_ref().and_then(|v| v["layout_complete"].as_bool()),
+            })
+        }
+        "exclude_privacy_physical" if !is_split => {
+            let Some(privacy_gen) = body["privacyGen"].as_u64().filter(|&g| g > 0) else {
+                return json!({ "ok": false });
+            };
+            let (status, data) = send_host_action_status_json(
+                meta.fwd_hs, &meta.passcode, &meta.session_id,
+                &format!("privacy_exclude_physical:{privacy_gen}"), Duration::from_millis(3600),
+            ).await;
+            if status == Some(400) {
+                return json!({ "ok": true, "legacy": true });
+            }
+            json!({
+                "ok": data.as_ref().and_then(|v| v["ok"].as_bool()) == Some(true),
+                "curtainActive": data.as_ref().and_then(|v| v["curtain_active"].as_bool()),
+            })
         }
         "save_stream_settings" => {
             let Some(patch) = body["settings"].as_object() else {
@@ -3346,34 +3996,45 @@ function deferred() {
 
 function setup({
   state = "app_list", hostUuid, appCards = cards, hostCards = cards,
-  apps = models, launch, search = "", context = {}, storage = new Map(), onAction
+  apps = models, launch, search = "", context = {},
+  storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction, onFetch
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
   const launches = [], actions = [], stopped = [];
   let now = 1;
   let nextTimer = 0;
+  let mockPrivacyGen = 0;
   const timers = new Map();
   const listeners = new Map();
   const requests = [];
   const delays = [];
   const elements = new Map();
+  function defaultAction({ action, enabled, excludePhysical }) {
+    if (action !== "set_privacy_curtain") return { ok: true };
+    return {
+      ok: true, curtainActive: Boolean(enabled), curtainDesired: Boolean(enabled), backupReady: Boolean(enabled && excludePhysical),
+      privacyGen: enabled ? ++mockPrivacyGen : 0, topologyRestored: !enabled, layoutComplete: true
+    };
+  }
   function element() {
     return {
-      style: {}, disabled: false, value: "", innerHTML: "",
+      style: {}, disabled: false, value: "", innerHTML: "", attributes: new Map(),
       dispatchEvent() {},
-      setAttribute() {},
+      setAttribute(name, value) { this.attributes.set(name, value); },
       focus() {},
       reportValidity() { return true; },
       classList: {
         names: new Set(),
         add(name) { this.names.add(name); },
         remove(name) { this.names.delete(name); },
+        contains(name) { return this.names.has(name); },
         toggle(name, enabled) { enabled ? this.add(name) : this.remove(name); }
       }
     };
   }
   function select(list) {
     return list.map(card => ({
+      get isConnected() { return card.isConnected !== false; },
       closest: () => card.host ? { getAttribute: () => card.host } : null,
       getAttribute: key => key === "data-app-id" ? card.id : null,
       querySelector(selector) {
@@ -3395,11 +4056,13 @@ function setup({
       clearLaunching() { stopped.push("clear"); }
     },
     transition(state) { this.state = state; },
-    async launchApp(id) {
+    async launchApp(hostOrId, model) {
+      const id = model ? String(model.id) : hostOrId;
+      if (model) launches.push(id);
       this.transition("launching");
       this._startupAborted = false;
       try {
-        if (launch) await launch(this, id);
+        if (launch) await launch(this, id, hostOrId, model);
       } catch (_) {
         this.hostListView?.clearLaunching();
         this.transition("app_list");
@@ -3428,8 +4091,9 @@ function setup({
     addEventListener: (name, fn) => listeners.set(name, fn)
   };
   window.top = window;
-  const initScript = initTemplate.replace(defaultContext, () =>
-    JSON.stringify({ ...JSON.parse(defaultContext), ...context }));
+  const initScript = initTemplate
+    .replace(defaultContext, () => JSON.stringify({ ...JSON.parse(defaultContext), ...context }))
+    .replace(/\}\)\(\);$/, 'globalThis.readPrivacyState = () => ({ privacyModeActive, curtainActive, privacyCoverageUnverified, nullCurtainPolls });\n$&');
   const body = element();
   body.appendChild = node => {
     elements.set(node.id, node);
@@ -3438,7 +4102,7 @@ function setup({
     }
   };
   const sandbox = vm.createContext({
-    window, URLSearchParams,
+    window, URLSearchParams, AbortController,
     location: { origin: "http://localhost:49200", search },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -3468,12 +4132,19 @@ function setup({
       return nextTimer;
     },
     clearTimeout(id) { timers.delete(id); },
-    fetch(url, { body }) {
+    fetch(url, opts) {
+      const response = onFetch?.(url, opts);
+      if (response !== undefined) return Promise.resolve(response);
+      if (url === "/api/hosts/" + nativeHost + "/apps") {
+        return Promise.resolve({
+          ok: true, json: async () => ({ apps: app.hostListView?.appsByHost?.[nativeHost]?.apps ?? apps })
+        });
+      }
       assert.equal(url, "/__homelook__/window");
-      const data = JSON.parse(body);
+      const data = JSON.parse(opts.body);
       actions.push(data.action);
       requests.push(data);
-      return Promise.resolve({ json: async () => onAction ? onAction(data) : { ok: true } });
+      return Promise.resolve({ json: async () => onAction?.(data) ?? defaultAction(data) });
     }
   });
   vm.runInContext(initScript, sandbox);
@@ -3481,6 +4152,7 @@ function setup({
   return {
     app, window, body, launches, actions, requests, delays, elements, element, stopped, storage,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
+    privacyState: () => ({ ...sandbox.readPrivacyState() }),
     resize: () => listeners.get("resize")(),
     configure: backend => window.__HOMELOOK_CONFIGURE_BACKEND__(backend),
     view(transport, connected = false) {
@@ -3494,8 +4166,8 @@ function setup({
         timers.delete(id);
         now = timer.at;
         timer.fn();
-        // Flush asynchronous quit/abort and relaunch callbacks between polls.
-        for (let flush = 0; flush < 12; flush++) await Promise.resolve();
+        // Drain asynchronous fetch, quit/abort and relaunch callbacks between polls.
+        await new Promise(setImmediate);
       }
       now = time;
     }
@@ -3636,7 +4308,11 @@ async function run() {
   assert.equal(input.value, "123456");
   assert.equal(pin.elements.get("hl-veil-actions").style.display, undefined);
 
-  const fast = setup({ appCards: [...cards, secondPhysical] });
+  const fastCards = [physical, secondPhysical, { ...virtual, id: "1000" }];
+  const fast = setup({
+    appCards: fastCards, hostCards: fastCards,
+    apps: [...models, { id: 1000, device: { display: "virtual" } }]
+  });
   await fast.runTo(300);
   const oldView = { _firstFrameRendered: true };
   fast.app._startStreamView(oldView);
@@ -3652,7 +4328,7 @@ async function run() {
   };
   fast.app._relaunchTransport = function(index) {
     switches.push(["in-place", index, this._lastStreamApp.id, this._lastStreamingSettings.others_off]);
-    this._startStreamView({ _firstFrameRendered: true });
+    if (this._lastStreamApp.id !== 1000) this._startStreamView({ _firstFrameRendered: true });
   };
   fast.app._lastStreamingSettings = {};
   await fast.runTo(600);
@@ -3670,14 +4346,23 @@ async function run() {
   const settings = () => JSON.parse(fast.storage.get("mw-streaming-settings"));
   const privacy = fast.elements.get("hl-cap-privacy");
   await privacy.onclick();
-  assert.equal(settings().others_off, true);
+  assert.equal(settings().others_off, false);
   assert.equal(privacy.classList.names.has("is-active"), true);
-  assert.deepEqual(switches.at(-1), ["in-place", 2, 2, true]);
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 1000, false]);
+  assert.equal(fast.app._sizeOnVirtualDisplay, true);
   await fast.runTo(1200);
+  assert.ok(!fast.actions.includes("exclude_privacy_physical"));
+  fast.app._startStreamView({ _firstFrameRendered: false });
+  await fast.runTo(2200);
+  assert.ok(!fast.actions.includes("exclude_privacy_physical"));
+  fast.app.streamView._firstFrameRendered = true;
+  await fast.runTo(2400);
+  assert.equal(fast.actions.filter(action => action === "exclude_privacy_physical").length, 1);
   await privacy.onclick();
   assert.equal(settings().others_off, false);
   assert.equal(privacy.classList.names.has("is-active"), false);
   assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
+  assert.equal(fast.app._sizeOnVirtualDisplay, false);
   assert.deepEqual(fast.stopped, []);
 
   // Model metadata identifies the virtual display even if its name is localized.
@@ -3688,7 +4373,7 @@ async function run() {
   });
   await defaultPrivacy.runTo(300);
   assert.deepEqual(defaultPrivacy.launches, ["2"]);
-  assert.equal(JSON.parse(defaultPrivacy.storage.get("mw-streaming-settings")).others_off, true);
+  assert.equal(JSON.parse(defaultPrivacy.storage.get("mw-streaming-settings")).others_off, false);
   const privacyReq = defaultPrivacy.requests.find(r => r.action === "set_privacy_curtain");
   assert.ok(privacyReq);
   assert.equal(privacyReq.enabled, true);
@@ -3761,7 +4446,7 @@ async function run() {
   await primaryBackend.launchApp("native", "1");
   assert.equal(primarySettings[1].standby, undefined);
   await controller.elements.get("hl-cap-privacy").onclick();
-  assert.equal(JSON.parse(controller.storage.get("mw-streaming-settings")).others_off, true);
+  assert.equal(JSON.parse(controller.storage.get("mw-streaming-settings")).others_off, false);
 
   const mac = setup({ context: { remoteOs: "macos", inputPermissionOk: false } });
   assert.equal(mac.elements.get("hl-perm-banner").hidden, false);
@@ -3769,6 +4454,1411 @@ async function run() {
   mac.app.hostListView.hosts = [{ uuid: "moonlightweb-native-host", nativeDisplay: { input_permission: true } }];
   await mac.runTo(300);
   assert.equal(mac.elements.get("hl-perm-banner").hidden, true);
+}
+
+async function checkDisplayDetection() {
+  const nativeHost = "moonlightweb-native-host";
+  const virtualCard = { id: "1000", name: "HomeLook", art: "none" };
+  const physicalModel = { id: 1, name: "Display 1", device: { display: "external" } };
+  const virtualModel = { id: 1000, name: "HomeLook" };
+  const privacyContext = { defaultPrivacyMode: true, virtualDisplayReady: true };
+  const curtainOnlyContext = { defaultPrivacyMode: true, virtualDisplayReady: false };
+  const nativeHostModel = { uuid: nativeHost };
+  const noModels = setup({
+    context: { defaultPrivacyMode: true }, appCards: [physical, virtualCard], apps: []
+  });
+  await noModels.runTo(300);
+  assert.deepEqual(noModels.launches, ["1000"]);
+  const noPrivacy = setup({ appCards: [virtualCard, physical], apps: [] });
+  await noPrivacy.runTo(300);
+  assert.deepEqual(noPrivacy.launches, ["1"]);
+  assert.equal(noPrivacy.elements.get("hl-cap-screen").style.display, "none");
+  assert.equal(noPrivacy.elements.get("hl-cap-split").style.display, "none");
+
+  const cachedCards = [physical];
+  const fromCache = setup({ context: privacyContext, appCards: cachedCards });
+  fromCache.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: true };
+  await fromCache.runTo(1600);
+  assert.deepEqual(fromCache.launches, []);
+  assert.equal(JSON.parse(fromCache.storage.get("mw-streaming-settings")).others_off, false);
+  cachedCards.push(virtualCard);
+  fromCache.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
+  await fromCache.runTo(1900);
+  assert.deepEqual(fromCache.launches, ["1000"]);
+
+  let cacheFetches = 0;
+  const staleCache = setup({
+    context: privacyContext, appCards: [physical], apps: [physicalModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      cacheFetches++;
+      return { ok: false };
+    }
+  });
+  const staleEntry = staleCache.app.hostListView.appsByHost[nativeHost];
+  staleEntry.fromCache = true;
+  await staleCache.runTo(2650);
+  assert.equal(cacheFetches, 0);
+  await staleCache.runTo(2701);
+  assert.equal(cacheFetches, 1);
+  await staleCache.runTo(15500);
+  assert.ok(cacheFetches > 1);
+  assert.equal(staleEntry.fromCache, true);
+  assert.ok(!staleCache.actions.includes("set_privacy_curtain"));
+  assert.deepEqual(staleCache.launches, []);
+  assert.equal(staleCache.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
+
+  const curtainExclusions = sim => sim.requests.filter(r => r.action === "set_privacy_curtain" && r.enabled)
+    .map(r => r.excludePhysical);
+  const noVirtualPrivacyMessage = "未检测到可用虚拟显示器，隐私模式已阻止物理屏串流";
+  function assertPrivacyBlocked(sim) {
+    assert.deepEqual(sim.launches, []);
+    assert.deepEqual(curtainExclusions(sim), []);
+    assert.equal(sim.hidden(), false);
+    assert.equal(sim.elements.get("hl-veil-actions").style.display, "flex");
+    assert.equal(sim.elements.get("hl-veil-sub").textContent, noVirtualPrivacyMessage);
+    assert.equal(sim.elements.get("hl-toast").textContent, noVirtualPrivacyMessage);
+  }
+
+  const staleVirtualDom = setup({
+    context: privacyContext, appCards: [physical, virtualCard], apps: [physicalModel]
+  });
+  staleVirtualDom.app.hostListView.hosts = [nativeHostModel];
+  staleVirtualDom.app.hostListView.appsByHost[nativeHost].fromCache = false;
+  await staleVirtualDom.runTo(300);
+  assertPrivacyBlocked(staleVirtualDom);
+
+  const freshModels = setup({
+    context: privacyContext, appCards: [physical], hostCards: [physical]
+  });
+  freshModels.app.hostListView.hosts = [nativeHostModel];
+  freshModels.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
+  await freshModels.runTo(300);
+  assert.deepEqual(freshModels.launches, ["1000"]);
+  assert.deepEqual(curtainExclusions(freshModels), [true]);
+
+  const cachedVirtualProbe = deferred();
+  let cachedVirtualFetches = 0;
+  const cachedVirtual = setup({
+    context: { defaultPrivacyMode: true }, appCards: [physical, virtualCard], apps: [physicalModel, virtualModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      cachedVirtualFetches++;
+      return cachedVirtualProbe.promise;
+    }
+  });
+  cachedVirtual.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await cachedVirtual.runTo(300);
+  assert.equal(cachedVirtualFetches, 1);
+  assert.deepEqual(cachedVirtual.launches, []);
+  assert.deepEqual(curtainExclusions(cachedVirtual), []);
+  cachedVirtualProbe.resolve({ ok: true, json: async () => ({ apps: [physicalModel] }) });
+  await new Promise(setImmediate);
+  await cachedVirtual.runTo(1700);
+  assert.deepEqual(cachedVirtual.launches, ["1"]);
+  assert.deepEqual(curtainExclusions(cachedVirtual), [false]);
+
+  const missingPhysical = { id: 7, name: "Display 7", device: { display: "external" } };
+  const missingPhysicalLaunch = [];
+  const staleVirtualOnly = setup({
+    context: curtainOnlyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
+    launch: (_, id, host) => missingPhysicalLaunch.push([id, host]),
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      return { ok: true, json: async () => ({ apps: [missingPhysical] }) };
+    }
+  });
+  staleVirtualOnly.app.hostListView.hosts = [nativeHostModel];
+  staleVirtualOnly.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await staleVirtualOnly.runTo(1700);
+  assert.deepEqual(staleVirtualOnly.launches, ["7"]);
+  assert.deepEqual(missingPhysicalLaunch, [["7", nativeHostModel]]);
+  assert.deepEqual(curtainExclusions(staleVirtualOnly), [false]);
+
+  for (const [virtualDisplayReady, fromCache] of [[false, true], [false, undefined], [true, undefined]]) {
+    let manualFetches = 0;
+    const manualProbe = deferred();
+    const physicalView = { _firstFrameRendered: true };
+    const manualPrivacy = setup({
+      context: { virtualDisplayReady },
+      appCards: [physical, virtualCard], apps: [physicalModel, virtualModel],
+      launch(app) {
+        app._lastStreamApp = physicalModel;
+        app._startStreamView(physicalView);
+      },
+      onFetch(url) {
+        if (url === "/__homelook__/window") return;
+        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+        manualFetches++;
+        return manualProbe.promise;
+      }
+    });
+    manualPrivacy.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
+    const manualSwitches = [];
+    manualPrivacy.app._relaunchTransport = function() { manualSwitches.push(this._lastStreamApp.id); };
+    await manualPrivacy.runTo(600);
+    assert.deepEqual(manualPrivacy.launches, ["1"]);
+    assert.equal(manualFetches, 0);
+    const manualButton = manualPrivacy.elements.get("hl-cap-privacy");
+    const enablingPrivacy = manualButton.onclick();
+    assert.equal(manualFetches, 1);
+    assert.deepEqual(curtainExclusions(manualPrivacy), []);
+    manualProbe.resolve({ ok: true, json: async () => ({ apps: [physicalModel] }) });
+    await enablingPrivacy;
+    assert.deepEqual(manualSwitches, []);
+    assert.deepEqual(curtainExclusions(manualPrivacy), virtualDisplayReady ? [] : [false]);
+    assert.equal(manualPrivacy.privacyState().privacyModeActive, !virtualDisplayReady);
+    assert.deepEqual(manualPrivacy.launches, ["1"]);
+    assert.equal(manualPrivacy.app._lastStreamApp.id, 1);
+    assert.equal(manualPrivacy.app.streamView, physicalView);
+    assert.equal(manualButton.classList.names.has("is-active"), !virtualDisplayReady);
+    assert.equal(manualPrivacy.elements.get("hl-toast").textContent,
+      virtualDisplayReady ? noVirtualPrivacyMessage : "已开启隐私屏保护");
+  }
+
+  for (const fromCache of [false, true]) {
+    const probe = deferred();
+    const hostCards = [physical, virtualCard];
+    const physicalView = { _firstFrameRendered: true };
+    let fetches = 0;
+    const replaced = setup({
+      appCards: hostCards, hostCards, apps: [physicalModel, virtualModel],
+      launch(app) {
+        app._lastStreamApp = physicalModel;
+        app._startStreamView(physicalView);
+      },
+      onFetch(url) {
+        if (url === "/__homelook__/window") return;
+        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+        fetches++;
+        return probe.promise;
+      }
+    });
+    replaced.app.hostListView.appsByHost[nativeHost].fromCache = false;
+    await replaced.runTo(600);
+    assert.deepEqual(replaced.launches, ["1"]);
+    const button = replaced.elements.get("hl-cap-privacy");
+    const enabling = button.onclick();
+    assert.equal(fetches, 1);
+    replaced.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache };
+    // Keep the stale virtual DOM card visible after the model list changes.
+    probe.resolve({ ok: false });
+    await enabling;
+    assert.deepEqual(curtainExclusions(replaced), [false]);
+    assert.deepEqual(replaced.launches, ["1"]);
+    assert.deepEqual(replaced.stopped, []);
+    assert.equal(replaced.app.state, "streaming");
+    assert.equal(replaced.app._lastStreamApp, physicalModel);
+    assert.equal(replaced.app.streamView, physicalView);
+    assert.equal(button.classList.names.has("is-active"), true);
+  }
+
+  for (const [context, displayCard] of [
+    [privacyContext, physical],
+    [privacyContext, { ...physical, name: "Virtual Display" }],
+    [curtainOnlyContext, physical]
+  ]) {
+    const confirmedPhysical = setup({
+      context, appCards: [displayCard], apps: [physicalModel],
+      onFetch(url) {
+        if (url === "/__homelook__/window") return;
+        assert.equal(url, `/api/hosts/${nativeHost}/apps`);
+        return { ok: true, json: async () => ({ apps: [physicalModel] }) };
+      }
+    });
+    confirmedPhysical.app.hostListView.appsByHost[nativeHost].fromCache = true;
+    await confirmedPhysical.runTo(4300);
+    if (context.virtualDisplayReady) {
+      assertPrivacyBlocked(confirmedPhysical);
+    } else {
+      assert.deepEqual(confirmedPhysical.launches, ["1"]);
+      assert.deepEqual(curtainExclusions(confirmedPhysical), [false]);
+    }
+    assert.equal(JSON.parse(confirmedPhysical.storage.get("mw-streaming-settings")).others_off, false);
+  }
+
+  let liveAppsFetched = false;
+  const missingHostEntry = setup({
+    context: privacyContext, appCards: [physical], apps: [physicalModel],
+    onFetch(url) {
+      if (url !== `/api/hosts/${nativeHost}/apps`) return;
+      liveAppsFetched = true;
+      return { ok: true, json: async () => ({ apps: [physicalModel] }) };
+    }
+  });
+  delete missingHostEntry.app.hostListView.appsByHost[nativeHost];
+  await missingHostEntry.runTo(3500);
+  assert.ok(liveAppsFetched, "expected a live apps probe when the native host entry is missing");
+  assert.deepEqual(missingHostEntry.launches, []);
+  await missingHostEntry.runTo(4000);
+  assertPrivacyBlocked(missingHostEntry);
+  await missingHostEntry.runTo(16000);
+  assertPrivacyBlocked(missingHostEntry);
+
+  const emptyAppsProbe = deferred();
+  let emptyAppsFetched = false;
+  const emptyLiveApps = setup({
+    context: curtainOnlyContext, appCards: [physical], hostCards: [physical], apps: [physicalModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, `/api/hosts/${nativeHost}/apps`);
+      emptyAppsFetched = true;
+      return emptyAppsProbe.promise;
+    }
+  });
+  const stalePhysicalEntry = emptyLiveApps.app.hostListView.appsByHost[nativeHost];
+  stalePhysicalEntry.fromCache = true;
+  await emptyLiveApps.runTo(2701);
+  assert.ok(emptyAppsFetched);
+  // Rendering finishes without replacing the stale cards or models.
+  stalePhysicalEntry.fromCache = false;
+  emptyAppsProbe.resolve({ ok: true, json: async () => ({ apps: [] }) });
+  await new Promise(setImmediate);
+  await emptyLiveApps.runTo(16000);
+  assert.deepEqual(emptyLiveApps.launches, []);
+  assert.deepEqual(curtainExclusions(emptyLiveApps), []);
+  assert.equal(emptyLiveApps.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
+
+  const directLaunches = [];
+  const confirmedVirtual = setup({
+    context: privacyContext, appCards: [physical], hostCards: [physical], apps: [physicalModel],
+    launch: (_, id, host, model) => directLaunches.push([id, host, model]),
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      const offVirtual = { id: 2, name: "Other virtual display", device: { off: true } };
+      return { ok: true, json: async () => ({ apps: [physicalModel, offVirtual, virtualModel] }) };
+    }
+  });
+  confirmedVirtual.app.hostListView.hosts = [nativeHostModel];
+  confirmedVirtual.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await confirmedVirtual.runTo(3000);
+  assert.deepEqual(confirmedVirtual.launches, ["1000"]);
+  assert.deepEqual(curtainExclusions(confirmedVirtual), [true]);
+  const [[id, host, model]] = directLaunches;
+  assert.equal(id, "1000");
+  assert.equal(host, nativeHostModel);
+  assert.equal(model.displayName, "HomeLook");
+  assert.equal(model.isMadeForStream, true);
+  assert.deepEqual(curtainExclusions(fromCache), [true]);
+
+  const launcher = { id: 2002, name: "Game", device: { screen: "virtual" } };
+  const gameCard = { id: "2002", name: "Virtual Screen", art: "host" };
+  const hostAppStartup = setup({
+    context: curtainOnlyContext, appCards: [gameCard, physical], apps: [launcher, physicalModel]
+  });
+  await hostAppStartup.runTo(300);
+  assert.deepEqual(hostAppStartup.launches, ["1"]);
+  assert.deepEqual(curtainExclusions(hostAppStartup), [false]);
+
+  const offlineVirtual = { ...virtualModel, device: { off: true, key: "moonlightweb-virtual-display" } };
+  const freshPhysical = setup({
+    context: privacyContext, appCards: [physical], apps: [physicalModel, offlineVirtual]
+  });
+  freshPhysical.app.hostListView.appsByHost[nativeHost].fromCache = false;
+  await freshPhysical.runTo(300);
+  assertPrivacyBlocked(freshPhysical);
+
+  let cacheWithoutHintFetches = 0;
+  const cacheWithoutHint = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: false },
+    appCards: [physical], apps: [physicalModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      cacheWithoutHintFetches++;
+      return { ok: true, json: async () => ({ apps: [physicalModel, virtualModel, launcher] }) };
+    }
+  });
+  cacheWithoutHint.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  cacheWithoutHint.app.hostListView.hosts = [nativeHostModel];
+  await cacheWithoutHint.runTo(2650);
+  assert.equal(cacheWithoutHintFetches, 0);
+  assert.deepEqual(cacheWithoutHint.launches, []);
+  assert.deepEqual(curtainExclusions(cacheWithoutHint), []);
+  await cacheWithoutHint.runTo(3000);
+  assert.equal(cacheWithoutHintFetches, 1);
+  assert.deepEqual(cacheWithoutHint.launches, ["1000"]);
+  assert.deepEqual(curtainExclusions(cacheWithoutHint), [true]);
+
+  class App {
+    constructor(data) { Object.assign(this, data); }
+  }
+  const offDisplay = new App({ ...physicalModel, isOff: true });
+  const wrappedApps = [new App(virtualModel), offDisplay];
+  const restoredApps = [virtualModel, { ...physicalModel, id: 3, name: "Display 3" }, { ...physicalModel, name: "Restored" }];
+  const restoreDone = deferred();
+  let fetches = 0;
+  const restore = setup({
+    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard],
+    apps: wrappedApps,
+    onAction({ action, enabled }) {
+      if (action === "set_privacy_curtain") {
+        return enabled ? { ok: true, curtainActive: true } : restoreDone.promise;
+      }
+      return { ok: true };
+    },
+    onFetch(url, opts) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      assert.equal(opts.cache, "no-store");
+      const apps = ++fetches === 1 ? [
+        virtualModel,
+        { ...physicalModel, off: true },
+        { ...physicalModel, id: 3, device: { off: true } },
+        { ...physicalModel, id: 4, is_host_app: true }
+      ] : restoredApps;
+      return { ok: true, json: async () => ({ apps }) };
+    }
+  });
+  const restoreSwitches = [];
+  restore.app._selectedHost = { uuid: nativeHost, apps: [...wrappedApps] };
+  restore.app._lastStreamHost = { uuid: nativeHost, apps: [...wrappedApps] };
+  const selectedApps = restore.app._selectedHost.apps;
+  const streamApps = restore.app._lastStreamHost.apps;
+  restore.app._lastStreamApp = virtualModel;
+  restore.app._lastStreamingSettings = { others_off: true };
+  restore.app._sizeOnVirtualDisplay = true;
+  restore.app._relaunchTransport = function() {
+    restoreSwitches.push([this._lastStreamApp.name, this._lastStreamingSettings.others_off, this._sizeOnVirtualDisplay]);
+  };
+  await restore.runTo(300);
+  assert.deepEqual(restore.launches, ["1000"]);
+  restore.app._startStreamView({ _firstFrameRendered: true });
+  await restore.runTo(600);
+  const disabling = restore.elements.get("hl-cap-privacy").onclick();
+  assert.equal(fetches, 0);
+  restoreDone.resolve({ ok: true, curtainActive: false });
+  await new Promise(setImmediate);
+  assert.equal(fetches, 1);
+  assert.deepEqual(restoreSwitches, []);
+  await restore.runTo(2000);
+  assert.equal(fetches, 2);
+  await disabling;
+  assert.equal(restore.app._selectedHost.apps, selectedApps);
+  assert.equal(restore.app._lastStreamHost.apps, streamApps);
+  assert.equal(restore.app.hostListView.appsByHost[nativeHost].apps, wrappedApps);
+  assert.equal(wrappedApps[1], offDisplay);
+  assert.ok(wrappedApps.every(model => model instanceof App));
+  assert.deepEqual(restoreSwitches, [["Restored", false, false]]);
+
+  const curtainRelease = deferred();
+  const firstRestoreProbe = deferred();
+  let restorePolls = 0;
+  const streamDrop = setup({
+    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
+    launch(app, id, _, model) {
+      app._lastStreamApp = id === "1000" ? virtualModel : model;
+      app._startStreamView({ _firstFrameRendered: true });
+    },
+    onAction({ action, enabled }) {
+      if (action === "set_privacy_curtain" && !enabled) return curtainRelease.promise;
+      return { ok: true };
+    },
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      if (++restorePolls === 1) return firstRestoreProbe.promise;
+      return { ok: true, json: async () => ({ apps: [physicalModel] }) };
+    }
+  });
+  streamDrop.app._selectedHost = { uuid: nativeHost };
+  await streamDrop.runTo(8000);
+  assert.deepEqual(streamDrop.launches, ["1000"]);
+  assert.equal(streamDrop.hidden(), true);
+  const dropExit = streamDrop.elements.get("hl-cap-privacy").onclick();
+  await streamDrop.runTo(8150);
+  streamDrop.app.state = "app_list";
+  streamDrop.app.streamView = null;
+  await streamDrop.runTo(8450);
+  assert.ok(!streamDrop.actions.includes("close"));
+  assert.deepEqual(streamDrop.stopped, []);
+  curtainRelease.resolve({ ok: true, curtainActive: false });
+  await new Promise(setImmediate);
+  await streamDrop.runTo(8750);
+  assert.ok(!streamDrop.actions.includes("close"));
+  assert.deepEqual(streamDrop.launches, ["1000"]);
+  assert.equal(restorePolls, 1);
+  assert.equal(streamDrop.app.state, "app_list");
+  // HostListView refreshes before the desktop topology or DOM has caught up.
+  streamDrop.app.hostListView.appsByHost[nativeHost] = { apps: [virtualModel], fromCache: false };
+  firstRestoreProbe.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
+  await new Promise(setImmediate);
+  assert.deepEqual(streamDrop.launches, ["1000"]);
+  await streamDrop.runTo(8900);
+  assert.equal(restorePolls, 2, "physical restore stopped polling after a virtual-only refresh");
+  await dropExit;
+  await streamDrop.runTo(9050);
+  assert.deepEqual(streamDrop.launches, ["1000", "1"]);
+  assert.equal(streamDrop.app.state, "streaming");
+  assert.equal(streamDrop.app._lastStreamApp.id, 1);
+  assert.equal(streamDrop.hidden(), true);
+  assert.ok(!streamDrop.actions.includes("close"));
+  const scheduledAfterRestore = streamDrop.delays.length;
+  await streamDrop.runTo(10200);
+  assert.ok(streamDrop.delays.length > scheduledAfterRestore, "watchdog stopped after physical restore");
+
+  let failedFetches = 0;
+  const headless = setup({
+    context: privacyContext, appCards: [physical, virtualCard], hostCards: [virtualCard],
+    apps: [virtualModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      failedFetches++;
+      return { ok: true, json: async () => ({}) };
+    }
+  });
+  await headless.runTo(300);
+  headless.app._lastStreamApp = virtualModel;
+  headless.app._relaunchTransport = () => assert.fail("no physical display to launch");
+  headless.app._startStreamView({ _firstFrameRendered: true });
+  await headless.runTo(600);
+  const headlessExit = headless.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  await headless.runTo(3650);
+  await headlessExit;
+  assert.ok(failedFetches > 1);
+  assert.equal(headless.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+  assert.deepEqual(headless.stopped, []);
+
+  const virtualStreamApp = { id: 2, name: virtual.name, device: true };
+  let staleDomFetches = 0;
+  const staleDom = setup({
+    context: privacyContext, appCards: [physical, virtual], hostCards: [physical, virtual],
+    apps: [physicalModel, virtualStreamApp],
+    onFetch(url) {
+      if (url !== "/api/hosts/" + nativeHost + "/apps") return;
+      staleDomFetches++;
+      return { ok: false };
+    }
+  });
+  await staleDom.runTo(300);
+  assert.deepEqual(staleDom.launches, ["2"]);
+  const activeView = { _firstFrameRendered: true };
+  staleDom.app._lastStreamApp = virtualStreamApp;
+  staleDom.app._relaunchTransport = () => assert.fail("must not switch to the stale physical card");
+  staleDom.app._startStreamView(activeView);
+  await staleDom.runTo(600);
+  staleDom.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  const staleDomExit = staleDom.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  await staleDom.runTo(3650);
+  await staleDomExit;
+  assert.ok(staleDomFetches > 1);
+  assert.deepEqual(staleDom.launches, ["2"]);
+  assert.equal(staleDom.app._lastStreamApp, virtualStreamApp);
+  assert.equal(staleDom.app.streamView, activeView);
+  assert.equal(staleDom.app.state, "streaming");
+  assert.equal(staleDom.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+
+  const adapterModels = ["GameViewer Adapter", "IddDesk Device", "MttVDD"].map((name, index) => ({
+    id: index + 20, name, displayName: "Display " + (index + 20), device: { display: "external" }
+  }));
+  const adapterCards = adapterModels.map(model => ({ id: String(model.id), name: model.displayName, art: "host" }));
+  let adapterFetches = 0;
+  const adaptersOnly = setup({
+    context: privacyContext, appCards: [virtualCard], hostCards: [...adapterCards, virtualCard],
+    apps: [...adapterModels, virtualModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      adapterFetches++;
+      return { ok: true, json: async () => ({ apps: [...adapterModels, virtualModel] }) };
+    }
+  });
+  await adaptersOnly.runTo(300);
+  adaptersOnly.app._lastStreamApp = virtualModel;
+  adaptersOnly.app._relaunchTransport = () => assert.fail("virtual adapters are not physical displays");
+  adaptersOnly.app._startStreamView({ _firstFrameRendered: true });
+  await adaptersOnly.runTo(600);
+  const adapterExit = adaptersOnly.elements.get("hl-cap-privacy").onclick();
+  await adaptersOnly.runTo(4500);
+  await adapterExit;
+  assert.ok(adapterFetches > 1);
+  assert.equal(adaptersOnly.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+  assert.deepEqual(adaptersOnly.stopped, []);
+
+  const requestStarted = deferred();
+  let stalledFetches = 0;
+  const stalled = setup({
+    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
+    onFetch(url, opts) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      if (++stalledFetches === 2) return { ok: true, json: async () => ({ apps: [virtualModel, physicalModel] }) };
+      requestStarted.resolve(opts.signal);
+      return new Promise(() => {});
+    }
+  });
+  await stalled.runTo(300);
+  stalled.app._lastStreamApp = virtualModel;
+  const relaunches = [];
+  stalled.app._relaunchTransport = () => relaunches.push(stalled.app._lastStreamApp.id);
+  stalled.app._startStreamView({ _firstFrameRendered: true });
+  await stalled.runTo(600);
+  const privacyButton = stalled.elements.get("hl-cap-privacy");
+  const stalledExit = privacyButton.onclick();
+  const signal = await requestStarted.promise;
+  await stalled.runTo(1799);
+  assert.equal(signal.aborted, false);
+  await stalled.runTo(1800);
+  assert.equal(signal.aborted, true);
+  assert.equal(stalledFetches, 1);
+  await stalled.runTo(1950);
+  await stalledExit;
+  assert.equal(stalledFetches, 2);
+  assert.deepEqual(relaunches, [1]);
+
+  const slowFirstRequest = deferred();
+  const slowResponse = deferred();
+  const slowRelaunches = [];
+  let slowFetches = 0;
+  let slowRetrySignal;
+  const slowRetry = setup({
+    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
+    onFetch(url, opts) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      if (++slowFetches === 1) {
+        slowFirstRequest.resolve(opts.signal);
+        return new Promise(() => {});
+      }
+      slowRetrySignal = opts.signal;
+      return slowResponse.promise;
+    }
+  });
+  await slowRetry.runTo(300);
+  slowRetry.app._lastStreamApp = virtualModel;
+  slowRetry.app._relaunchTransport = () => slowRelaunches.push(slowRetry.app._lastStreamApp.id);
+  slowRetry.app._startStreamView({ _firstFrameRendered: true });
+  await slowRetry.runTo(600);
+  const slowExit = slowRetry.elements.get("hl-cap-privacy").onclick();
+  const slowFirstSignal = await slowFirstRequest.promise;
+  await slowRetry.runTo(1800);
+  assert.equal(slowFirstSignal.aborted, true);
+  await slowRetry.runTo(1950);
+  assert.equal(slowFetches, 2);
+  await slowRetry.runTo(1950 + 1450);
+  assert.equal(slowRetrySignal.aborted, false);
+  assert.deepEqual(slowRelaunches, []);
+  slowResponse.resolve({ ok: true, json: async () => ({ apps: [virtualModel, physicalModel] }) });
+  await slowExit;
+  assert.deepEqual(slowRelaunches, [1]);
+}
+
+async function checkPhysicalReturn() {
+  const nativeHost = "moonlightweb-native-host";
+  const virtualModel = { id: 1000, name: "HomeLook" };
+  const physicalModel = { id: 1, name: "Display 1", device: { display: "external" } };
+  const offPhysical = { ...physicalModel, isOff: true };
+  const virtualCard = { id: "1000", name: "HomeLook", art: "none" };
+
+  async function startVirtual({
+    onAction, getApps, onAppsFetch, apps = [virtualModel], appCards = [virtualCard], fromCache, firstFrameRendered = true
+  }) {
+    let quits = 0;
+    const backendLaunches = [];
+    const backend = { launchApp: (_, id, settings) => backendLaunches.push([id, settings.others_off]) };
+    const sim = setup({
+      context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+      appCards, hostCards: appCards, apps,
+      launch(app, id, _, model) {
+        app._lastStreamApp = model || (id === "1000" ? virtualModel : physicalModel);
+        app._lastStreamingSettings = JSON.parse(sim.storage.get("mw-streaming-settings"));
+        backend.launchApp(nativeHost, id, app._lastStreamingSettings);
+        app._startStreamView({
+          _firstFrameRendered: firstFrameRendered,
+          async quit(options) {
+            assert.equal(options.silent, true);
+            quits++;
+            app.streamView = null;
+            app.state = "app_list";
+          }
+        });
+      },
+      onAction,
+      onFetch(url, opts) {
+        if (url === "/__homelook__/window") return;
+        if (onAppsFetch) return onAppsFetch(opts.signal);
+        if (!getApps) return;
+        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+        return { ok: true, json: async () => ({ apps: getApps(sim.app) }) };
+      }
+    });
+    sim.configure(backend);
+    sim.app.hostListView.hosts = [{ uuid: nativeHost }];
+    sim.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
+    sim.app._relaunchTransport = () => assert.fail("expected a fresh physical stream");
+    await sim.runTo(500);
+    return { ...sim, backendLaunches, quits: () => quits };
+  }
+
+  const exclusionGens = sim => sim.requests.filter(r => r.action === "exclude_privacy_physical")
+    .map(r => r.privacyGen);
+  const firstFrame = await startVirtual({ firstFrameRendered: false });
+  assert.deepEqual(firstFrame.backendLaunches, [["1000", false]]);
+  assert.deepEqual(exclusionGens(firstFrame), []);
+  firstFrame.app.streamView._firstFrameRendered = true;
+  await firstFrame.runTo(800);
+  assert.deepEqual(exclusionGens(firstFrame), [1]);
+  await firstFrame.runTo(2000);
+  assert.deepEqual(exclusionGens(firstFrame), [1]);
+
+  for (const networkFailure of [false, true]) {
+    let attempts = 0;
+    const retry = await startVirtual({
+      onAction({ action }) {
+        if (action !== "exclude_privacy_physical" || ++attempts > 1) return;
+        return networkFailure ? Promise.reject(new Error("connection lost")) : { ok: false };
+      }
+    });
+    assert.deepEqual(exclusionGens(retry), [1]);
+    await retry.runTo(800);
+    assert.deepEqual(exclusionGens(retry), [1]);
+    await retry.runTo(950);
+    assert.deepEqual(exclusionGens(retry), [1, 1]);
+    await retry.runTo(3000);
+    assert.deepEqual(exclusionGens(retry), [1, 1]);
+  }
+
+  const oldExclusion = deferred();
+  const newExclusion = deferred();
+  let newAttempts = 0;
+  const generations = await startVirtual({
+    apps: [virtualModel, physicalModel], appCards: [virtualCard, physical],
+    onAction({ action, privacyGen }) {
+      if (action !== "exclude_privacy_physical") return;
+      if (privacyGen === 1) return oldExclusion.promise;
+      if (++newAttempts === 1) return newExclusion.promise;
+    }
+  });
+  assert.deepEqual(exclusionGens(generations), [1]);
+  generations.app._relaunchTransport = function() {
+    this._startStreamView({ _firstFrameRendered: true });
+  };
+  const privacy = generations.elements.get("hl-cap-privacy");
+  await privacy.onclick();
+  assert.equal(generations.app._lastStreamApp.id, 1);
+  await generations.runTo(650);
+  await privacy.onclick();
+  assert.equal(generations.app._lastStreamApp.id, 1000);
+  await generations.runTo(800);
+  assert.deepEqual(exclusionGens(generations), [1, 2]);
+  oldExclusion.resolve({ ok: true });
+  await new Promise(setImmediate);
+  await generations.runTo(1100);
+  assert.deepEqual(exclusionGens(generations), [1, 2]);
+  newExclusion.resolve({ ok: false });
+  await new Promise(setImmediate);
+  await generations.runTo(2000);
+  assert.deepEqual(exclusionGens(generations), [1, 2, 2]);
+  await generations.runTo(3300);
+  assert.deepEqual(exclusionGens(generations), [1, 2, 2]);
+
+  for (const useDropProbe of [false, true]) {
+    const oldPoll = deferred();
+    const cycled = await startVirtual({
+      apps: [virtualModel, physicalModel], appCards: [virtualCard, physical],
+      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
+        ? oldPoll.promise : undefined
+    });
+    if (useDropProbe) {
+      const view = cycled.app.streamView;
+      cycled.app.state = "app_list";
+      cycled.app.streamView = null;
+      await cycled.runTo(1800);
+      cycled.app._startStreamView(view);
+    } else {
+      await cycled.runTo(4700);
+    }
+    assert.equal(cycled.requests.filter(r => r.includeCurtain).length, 1);
+    assert.deepEqual(exclusionGens(cycled), [1]);
+    cycled.app._relaunchTransport = function() {
+      this._startStreamView({ _firstFrameRendered: true });
+    };
+    const button = cycled.elements.get("hl-cap-privacy");
+    await button.onclick();
+    assert.equal(cycled.app._lastStreamApp.id, 1);
+    const time = useDropProbe ? 1800 : 4700;
+    await cycled.runTo(time + 150);
+    await button.onclick();
+    await cycled.runTo(time + 300);
+    assert.deepEqual(exclusionGens(cycled), [1, 2]);
+    const view = cycled.app.streamView;
+
+    oldPoll.resolve({ ok: true, curtainActive: false });
+    await new Promise(setImmediate);
+    await cycled.runTo(time + 450);
+    assert.equal(button.classList.names.has("is-active"), true);
+    assert.deepEqual(cycled.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
+      .map(r => r.privacyGen), [1]);
+    assert.equal(cycled.app.state, "streaming");
+    assert.equal(cycled.app.streamView, view);
+    assert.equal(cycled.app._lastStreamApp.id, 1000);
+  }
+
+  for (const fields of [{}, { privacyGen: 1 }]) {
+    const curtainOnly = await startVirtual({
+      onAction: ({ action, enabled }) => action === "set_privacy_curtain" && enabled
+        ? { ok: true, curtainActive: true, ...fields }
+        : undefined
+    });
+    await curtainOnly.runTo(1800);
+    assert.deepEqual(curtainOnly.launches, ["1000"]);
+    assert.deepEqual(curtainOnly.backendLaunches, [["1000", false]]);
+    assert.equal(curtainOnly.app._lastStreamingSettings.others_off, false);
+    assert.equal(JSON.parse(curtainOnly.storage.get("mw-streaming-settings")).others_off, false);
+    assert.equal(curtainOnly.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
+    assert.deepEqual(exclusionGens(curtainOnly), []);
+  }
+
+  const staleCards = [virtualCard];
+  let staleFetches = 0;
+  const refreshed = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: false },
+    appCards: staleCards, apps: [virtualModel],
+    launch: app => app._startStreamView({ _firstFrameRendered: true }),
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
+      staleFetches++;
+      return { ok: true, json: async () => ({ apps: [virtualModel] }) };
+    }
+  });
+  refreshed.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await refreshed.runTo(151);
+  assert.equal(staleFetches, 1);
+  assert.deepEqual(refreshed.launches, []);
+  refreshed.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel] };
+  staleCards.splice(0, 1, physical);
+  await refreshed.runTo(1800);
+  assert.deepEqual(refreshed.launches, ["1"]);
+  assert.equal(refreshed.requests.find(r => r.action === "set_privacy_curtain")?.excludePhysical, false);
+  assert.deepEqual(exclusionGens(refreshed), []);
+
+  const launcher = { id: 2001, name: "Steam", device: { screen: "primary" } };
+  const unavailable = await startVirtual({ getApps: () => [virtualModel, launcher] });
+  const unavailableExit = unavailable.elements.get("hl-cap-privacy").onclick();
+  await unavailable.runTo(7000);
+  await unavailableExit;
+  assert.deepEqual(unavailable.launches, ["1000"]);
+  assert.deepEqual(unavailable.backendLaunches, [["1000", false]]);
+  assert.ok(!unavailable.actions.includes("close"));
+  assert.equal(unavailable.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+  assert.equal(unavailable.quits(), 0);
+
+  const liveProbe = deferred();
+  let liveProbes = 0;
+  const lateHostList = await startVirtual({
+    onAppsFetch() {
+      liveProbes++;
+      return liveProbe.promise;
+    }
+  });
+  const originalVirtualView = lateHostList.app.streamView;
+  const lateHostListExit = lateHostList.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  assert.equal(liveProbes, 1);
+  lateHostList.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
+  liveProbe.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
+  await new Promise(setImmediate);
+  await lateHostList.runTo(3500);
+  await lateHostListExit;
+  assert.deepEqual(lateHostList.launches, ["1000"]);
+  assert.equal(lateHostList.quits(), 0);
+  assert.equal(lateHostList.app._lastStreamApp.id, 1000);
+  assert.equal(lateHostList.app.streamView, originalVirtualView);
+  assert.equal(lateHostList.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+
+  for (const restoredApps of [[virtualModel], [virtualModel, offPhysical]]) {
+    const offline = await startVirtual({
+      apps: [virtualModel, physicalModel], getApps: () => restoredApps
+    });
+    const originalView = offline.app.streamView;
+    offline.storage.set("mw-streaming-settings", '{"others_off":true}');
+    offline.app._lastStreamingSettings.others_off = true;
+    const exit = offline.elements.get("hl-cap-privacy").onclick();
+    await offline.runTo(4000);
+    await exit;
+    assert.equal(offline.quits(), 0);
+    assert.deepEqual(offline.launches, ["1000"]);
+    assert.deepEqual(offline.backendLaunches, [["1000", false]]);
+    assert.equal(JSON.parse(offline.storage.get("mw-streaming-settings")).others_off, false);
+    assert.equal(offline.app._lastStreamingSettings.others_off, false);
+    assert.equal(offline.app.state, "streaming");
+    assert.equal(offline.app.streamView, originalView);
+    assert.equal(offline.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+    const scheduled = offline.delays.length;
+    await offline.runTo(5500);
+    assert.ok(offline.delays.length > scheduled);
+    assert.equal(offline.hidden(), true);
+    assert.ok(!offline.actions.includes("close"));
+  }
+
+  for (const exitAction of ["set_privacy_curtain", "lock_remote"]) {
+    const restored = await startVirtual({
+      apps: [virtualModel, physicalModel],
+      getApps: () => [virtualModel, offPhysical],
+      onAction: ({ action, enabled }) => action === exitAction && !enabled
+        ? { ok: true, curtainActive: false, topologyRestored: true }
+        : { ok: true }
+    });
+    const restoredView = restored.app.streamView;
+    const button = exitAction === "lock_remote" ? "hl-cap-lock" : "hl-cap-privacy";
+    const restoredExit = restored.elements.get(button).onclick();
+    await restored.runTo(4000);
+    await restoredExit;
+    assert.equal(restored.quits(), 0);
+    assert.deepEqual(restored.launches, ["1000"]);
+    assert.equal(restored.app.state, "streaming");
+    assert.equal(restored.app.streamView, restoredView);
+  }
+
+  const partial = await startVirtual({
+    getApps: () => [virtualModel, physicalModel],
+    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
+      ? { ok: true, curtainActive: false, topologyRestored: true, layoutComplete: false }
+      : { ok: true }
+  });
+  const partialSwitches = [];
+  partial.app._relaunchTransport = () => partialSwitches.push(partial.app._lastStreamApp.id);
+  await partial.elements.get("hl-cap-privacy").onclick();
+  assert.deepEqual(partialSwitches, [1]);
+  assert.equal(partial.elements.get("hl-toast").textContent, "已关闭隐私屏，部分显示器尚未恢复");
+
+  const secondPhysicalModel = { ...physicalModel, id: 3, name: "Display 3" };
+  for (const fresh of [true, false]) {
+    const appCards = [virtualCard];
+    const apps = [virtualModel, physicalModel, secondPhysicalModel];
+    let probes = 0;
+    const preferred = await startVirtual({
+      apps, appCards, fromCache: true,
+      getApps: () => [virtualModel, secondPhysicalModel, ++probes === 1 ? offPhysical : physicalModel]
+    });
+    assert.equal(probes, 1);
+    preferred.app.hostListView.appsByHost[nativeHost] = { apps: fresh ? [...apps] : apps, fromCache: false };
+    appCards.splice(0, appCards.length, secondPhysical, physical);
+    const switched = [];
+    preferred.app._relaunchTransport = function() {
+      switched.push(this._lastStreamApp.id);
+    };
+    await preferred.elements.get("hl-cap-privacy").onclick();
+    assert.deepEqual(switched, [1]);
+    assert.equal(probes, 2);
+  }
+
+  for (const fromCache of [true, undefined]) {
+    const appCards = [virtualCard];
+    let probes = 0;
+    const stalePhysicals = await startVirtual({
+      apps: [virtualModel, physicalModel, secondPhysicalModel], appCards,
+      getApps() {
+        probes++;
+        return [virtualModel, offPhysical, secondPhysicalModel];
+      }
+    });
+    assert.deepEqual(stalePhysicals.launches, ["1000"]);
+    assert.equal(probes, 0);
+    stalePhysicals.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
+    appCards.splice(0, appCards.length, physical, secondPhysical);
+    const switched = [];
+    stalePhysicals.app._relaunchTransport = function() {
+      switched.push(this._lastStreamApp.id);
+    };
+    await stalePhysicals.elements.get("hl-cap-privacy").onclick();
+    assert.equal(probes, 1);
+    assert.deepEqual(switched, [3]);
+  }
+
+  for (const state of ["streaming", "app_list"]) {
+    const appCards = [virtualCard];
+    let probes = 0;
+    const waking = await startVirtual({
+      apps: [virtualModel, physicalModel], appCards,
+      getApps: () => ++probes <= 4 ? [virtualModel] : [virtualModel, physicalModel]
+    });
+    appCards.splice(0, appCards.length, physical);
+    const relaunched = [];
+    waking.app._relaunchTransport = function() {
+      relaunched.push(String(this._lastStreamApp.id));
+      this._startStreamView({ _firstFrameRendered: true });
+    };
+    const exit = waking.elements.get("hl-cap-privacy").onclick();
+    if (state === "app_list") {
+      waking.app.state = state;
+      waking.app.streamView = null;
+    }
+    await new Promise(setImmediate);
+    assert.equal(probes, 1);
+    await waking.runTo(1099);
+    assert.equal(probes, 4);
+    assert.deepEqual(waking.launches, ["1000"]);
+    assert.deepEqual(relaunched, []);
+    await waking.runTo(1100);
+    await exit;
+    assert.equal(probes, 5);
+    assert.deepEqual(waking.launches, state === "app_list" ? ["1000", "1"] : ["1000"]);
+    assert.deepEqual(relaunched, state === "streaming" ? ["1"] : []);
+    assert.equal(waking.app._lastStreamApp.id, 1);
+  }
+
+  const restoredInListCards = [virtualCard];
+  const restoredInList = await startVirtual({
+    apps: [virtualModel, offPhysical], appCards: restoredInListCards,
+    getApps(app) {
+      assert.equal(app.state, "app_list");
+      app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
+      restoredInListCards.splice(0, restoredInListCards.length, physical);
+      return [physicalModel];
+    }
+  });
+  const restoredInListExit = restoredInList.elements.get("hl-cap-privacy").onclick();
+  restoredInList.app.state = "app_list";
+  restoredInList.app.streamView = null;
+  await restoredInListExit;
+  assert.deepEqual(restoredInList.launches, ["1000", "1"]);
+  assert.equal(restoredInList.app._lastStreamApp.id, 1);
+  assert.equal(restoredInList.app.state, "streaming");
+
+  let physicalReadyAfterDrop = false;
+  const delayedStream = await startVirtual({
+    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
+      ? { ok: true, curtainActive: false, layoutComplete: false } : undefined,
+    getApps: () => [virtualModel, physicalReadyAfterDrop ? physicalModel : offPhysical]
+  });
+  const delayedStreamExit = delayedStream.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  await delayedStream.runTo(5500);
+  await delayedStreamExit;
+  assert.equal(delayedStream.app.state, "streaming");
+  assert.equal(delayedStream.elements.get("hl-toast").textContent, "正在等待被控端恢复物理显示器...");
+  assert.deepEqual(delayedStream.launches, ["1000"]);
+  await delayedStream.app.streamView.quit({ silent: true });
+  physicalReadyAfterDrop = true;
+  await delayedStream.runTo(6999);
+  assert.equal(delayedStream.app.state, "app_list");
+  assert.ok(!delayedStream.actions.includes("close"));
+  await delayedStream.runTo(7150);
+  assert.ok(!delayedStream.actions.includes("close"));
+  assert.deepEqual(delayedStream.launches, ["1000", "1"]);
+  assert.equal(delayedStream.app.state, "streaming");
+
+  for (const [state, restorePhysical] of [["app_list", true], ["host_list", false]]) {
+    let physicalReady = false;
+    let probes = 0;
+    const delayed = await startVirtual({
+      onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
+        ? { ok: true, curtainActive: false, layoutComplete: false } : undefined,
+      getApps() {
+        probes++;
+        return physicalReady ? [virtualModel, physicalModel] : [];
+      }
+    });
+    const exit = delayed.elements.get("hl-cap-privacy").onclick();
+    delayed.app.state = state;
+    delayed.app.streamView = null;
+    delayed.app._lastStreamApp = null;
+    await new Promise(setImmediate);
+    await delayed.runTo(5499);
+    const toast = delayed.elements.get("hl-toast");
+    assert.notEqual(toast.textContent, "正在等待被控端恢复物理显示器...");
+    await delayed.runTo(5500);
+    await exit;
+    assert.equal(toast.textContent, "正在等待被控端恢复物理显示器...");
+    assert.deepEqual(delayed.launches, ["1000"]);
+    const scheduled = delayed.delays.length;
+    const initialProbes = probes;
+    await delayed.runTo(6999);
+    assert.ok(delayed.delays.length > scheduled, "watchdog stopped while waiting for the physical display");
+    assert.equal(probes, initialProbes, "physical display probe ran before the retry interval");
+    assert.equal(delayed.app.state, state);
+    assert.ok(!delayed.actions.includes("close"));
+
+    physicalReady = restorePhysical;
+    await delayed.runTo(7150);
+    if (restorePhysical) {
+      assert.deepEqual(delayed.launches, ["1000", "1"]);
+      assert.equal(delayed.app._lastStreamApp.id, 1);
+      assert.equal(delayed.app.state, "streaming");
+    } else {
+      await delayed.runTo(26000);
+      assert.deepEqual(delayed.launches, ["1000"]);
+      assert.equal(delayed.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
+      const finalProbes = probes;
+      await delayed.runTo(33000);
+      assert.equal(probes, finalProbes, "physical display probes continued after retry exhaustion");
+    }
+  }
+
+  const staleOnExit = await startVirtual({
+    onAppsFetch: () => ({ ok: false })
+  });
+  staleOnExit.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
+  const virtualView = staleOnExit.app.streamView;
+  const staleExit = staleOnExit.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  await staleOnExit.runTo(3600);
+  await staleExit;
+  assert.equal(staleOnExit.app.state, "streaming");
+  assert.equal(staleOnExit.app.streamView, virtualView);
+  assert.equal(staleOnExit.app._lastStreamApp.id, 1000);
+  assert.deepEqual(staleOnExit.launches, ["1000"]);
+  assert.equal(staleOnExit.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
+
+  let betweenPollProbes = 0;
+  let stalledProbeSignal;
+  const betweenPolls = await startVirtual({
+    onAppsFetch(signal) {
+      if (++betweenPollProbes === 1) return { ok: true, json: async () => ({ apps: [virtualModel] }) };
+      stalledProbeSignal = signal;
+      return new Promise(() => {});
+    }
+  });
+  const betweenPollSwitches = [];
+  betweenPolls.app._relaunchTransport = () => betweenPollSwitches.push(String(betweenPolls.app._lastStreamApp.id));
+  const betweenPollExit = betweenPolls.elements.get("hl-cap-privacy").onclick();
+  await new Promise(setImmediate);
+  await betweenPolls.runTo(649);
+  assert.equal(betweenPollProbes, 1);
+  betweenPolls.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
+  await betweenPolls.runTo(650);
+  assert.equal(betweenPollProbes, 2);
+  assert.equal(stalledProbeSignal.aborted, false);
+  assert.deepEqual(betweenPollSwitches, []);
+  await betweenPolls.runTo(3500);
+  await betweenPollExit;
+  assert.equal(stalledProbeSignal.aborted, true);
+  assert.deepEqual(betweenPollSwitches, ["1"]);
+
+  for (const fromCache of [false, true]) {
+    let failures = 0;
+    const fallback = await startVirtual({
+      onAppsFetch() { failures++; return { ok: false }; }
+    });
+    const exit = fallback.elements.get("hl-cap-privacy").onclick();
+    fallback.app.state = "app_list";
+    fallback.app.streamView = null;
+    await new Promise(setImmediate);
+    // Replace the list between failed requests while the probe budget is still open.
+    await fallback.runTo(2000);
+    fallback.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache };
+    await fallback.runTo(3499);
+    assert.ok(failures > 1);
+    assert.deepEqual(fallback.launches, ["1000"]);
+    await fallback.runTo(3600);
+    await exit;
+    assert.deepEqual(fallback.launches, fromCache ? ["1000"] : ["1000", "1"]);
+    assert.equal(fallback.app.state, fromCache ? "app_list" : "streaming");
+  }
+
+  const lockResult = deferred();
+  const locking = await startVirtual({
+    onAction: ({ action }) => action === "lock_remote" ? lockResult.promise : undefined,
+    getApps: () => [virtualModel, physicalModel]
+  });
+  const lock = locking.elements.get("hl-cap-lock").onclick();
+  await locking.runTo(800);
+  locking.app.state = "app_list";
+  locking.app.streamView = null;
+  await locking.runTo(1100);
+  assert.deepEqual(locking.actions, ["window_state", "set_privacy_curtain", "exclude_privacy_physical", "lock_remote"]);
+  assert.deepEqual(locking.launches, ["1000"]);
+  lockResult.resolve({ ok: true, curtainActive: false });
+  await lock;
+  await locking.runTo(1450);
+  assert.ok(!locking.actions.includes("close"));
+  assert.deepEqual(locking.launches, ["1000", "1"]);
+
+  for (const curtainActive of [false, true]) {
+    const probe = deferred();
+    const dropped = await startVirtual({
+      onAction: ({ action, includeCurtain }) =>
+        action === "window_state" && includeCurtain ? probe.promise : undefined,
+      getApps: () => [virtualModel, physicalModel]
+    });
+    await dropped.runTo(800);
+    dropped.app.state = "app_list";
+    dropped.app.streamView = null;
+    await dropped.runTo(1600);
+    assert.equal(dropped.requests.filter(request => request.includeCurtain).length, 1);
+    assert.ok(!dropped.actions.includes("close"));
+    assert.deepEqual(dropped.launches, ["1000"]);
+    probe.resolve({ ok: true, curtainActive });
+    await new Promise(setImmediate);
+    await dropped.runTo(1900);
+    assert.equal(dropped.actions.includes("close"), curtainActive);
+    assert.deepEqual(dropped.launches, curtainActive ? ["1000"] : ["1000", "1"]);
+    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
+      .map(r => r.privacyGen), curtainActive ? [] : [1]);
+  }
+
+  for (const recovers of [false, true]) {
+    let curtainState = { ok: true, curtainActive: false, curtainDesired: true };
+    const retrying = await startVirtual({
+      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
+        ? curtainState : undefined,
+      getApps: () => [physicalModel]
+    });
+    const switches = [];
+    retrying.app._relaunchTransport = function() { switches.push(String(this._lastStreamApp.id)); };
+    const button = retrying.elements.get("hl-cap-privacy");
+    const toast = retrying.elements.get("hl-toast");
+    assert.ok(button.classList.names.has("is-active"));
+    await retrying.runTo(5500);
+    assert.ok(retrying.requests.some(r => r.includeCurtain));
+    assert.ok(!retrying.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
+    assert.ok(!retrying.actions.includes("close"));
+    assert.ok(!button.classList.names.has("is-active"));
+    assert.equal(toast.textContent, "物理屏隐私遮罩未确认，正在重新保护");
+    assert.equal(toast.hidden, false);
+    assert.deepEqual(switches, []);
+
+    curtainState = { ok: true, curtainActive: recovers, curtainDesired: recovers };
+    await retrying.runTo(9500);
+    const releases = retrying.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled);
+    if (recovers) {
+      assert.ok(button.classList.names.has("is-active"));
+      assert.equal(toast.textContent, "物理屏隐私保护已恢复");
+      assert.deepEqual(releases, []);
+      assert.deepEqual(retrying.launches, ["1000"]);
+    } else {
+      assert.deepEqual(releases.map(r => r.privacyGen), [1]);
+      assert.deepEqual(switches, ["1"]);
+      assert.deepEqual(retrying.launches, ["1000"]);
+    }
+  }
+
+  for (const inDisplayList of [false, true]) {
+    let status = { ok: true, curtainActive: null, curtainDesired: null };
+    const lostContact = await startVirtual({
+      onAction: ({ action }) => action === "window_state" ? status : undefined
+    });
+    const button = lostContact.elements.get("hl-cap-privacy");
+    const toast = lostContact.elements.get("hl-toast");
+    const curtainPolls = () => lostContact.requests.filter(r => r.action === "window_state" && r.includeCurtain).length;
+    for (const time of [700, 900, 1100]) {
+      lostContact.resize();
+      await lostContact.runTo(time);
+    }
+    assert.equal(curtainPolls(), 0);
+    assert.ok(button.classList.names.has("is-active"));
+    if (inDisplayList) {
+      lostContact.app.state = "app_list";
+      lostContact.app.streamView = null;
+    }
+    const times = inDisplayList ? [1600, 5600, 9700] : [5500, 9500, 13500];
+    for (let i = 0; i < 2; i++) {
+      await lostContact.runTo(times[i]);
+      assert.equal(curtainPolls(), i + 1);
+      assert.ok(button.classList.names.has("is-active"));
+      assert.ok(!lostContact.actions.includes("close"));
+    }
+    await lostContact.runTo(times[2]);
+    assert.equal(curtainPolls(), 3);
+    assert.deepEqual(lostContact.privacyState(), {
+      privacyModeActive: true, curtainActive: false, privacyCoverageUnverified: true, nullCurtainPolls: 0
+    });
+    assert.equal(button.attributes.get("aria-pressed"), "true");
+    assert.ok(!button.classList.names.has("is-active"));
+    assert.equal(toast.textContent, "与被控端隐私状态失联");
+    assert.equal(toast.hidden, false);
+    if (inDisplayList) {
+      await lostContact.runTo(22000);
+      assert.equal(curtainPolls(), 3);
+      assert.ok(lostContact.actions.includes("close"));
+      continue;
+    }
+
+    await lostContact.runTo(25500);
+    assert.equal(curtainPolls(), 6);
+    assert.equal(toast.hidden, true, "a sustained stall must not show another toast");
+    status = { ok: true, curtainActive: true };
+    await lostContact.runTo(29500);
+    assert.equal(curtainPolls(), 7);
+    assert.deepEqual(lostContact.privacyState(), {
+      privacyModeActive: true, curtainActive: true, privacyCoverageUnverified: false, nullCurtainPolls: 0
+    });
+    assert.ok(button.classList.names.has("is-active"));
+    assert.equal(toast.textContent, "物理屏隐私保护已恢复");
+    assert.equal(toast.hidden, false);
+  }
+
+  for (const state of ["app_list", "host_list"]) {
+    const probe = deferred();
+    const ended = await startVirtual({
+      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
+        ? probe.promise : undefined
+    });
+    await ended.runTo(8000);
+    assert.equal(ended.requests.filter(r => r.includeCurtain).length, 1);
+    probe.resolve({ ok: true, curtainActive: false, curtainDesired: true });
+    await new Promise(setImmediate);
+    const button = ended.elements.get("hl-cap-privacy");
+    assert.equal(button.attributes.get("aria-pressed"), "true");
+    assert.equal(button.title, "物理屏隐私遮罩未确认，正在重新保护");
+
+    const requestCount = ended.requests.length;
+    ended.app.state = state;
+    ended.app.streamView = null;
+    // The next tick is also due for a regular curtain status probe.
+    await ended.runTo(8500);
+    assert.deepEqual(ended.requests.slice(requestCount), [{ action: "close" }]);
+    const delayCount = ended.delays.length;
+    await ended.runTo(22000);
+    assert.equal(ended.delays.length, delayCount);
+    assert.deepEqual(ended.requests.slice(requestCount), [{ action: "close" }]);
+  }
+
+  let curtainState = { ok: true, curtainActive: false, curtainDesired: true };
+  const unreachable = await startVirtual({
+    onAction({ action, includeCurtain, enabled }) {
+      if (action === "window_state" && includeCurtain) return curtainState;
+      if (action === "set_privacy_curtain" && !enabled) return { ok: false };
+    }
+  });
+  const curtainPolls = () => unreachable.requests.filter(r => r.action === "window_state" && r.includeCurtain).length;
+  const privacyButton = unreachable.elements.get("hl-cap-privacy");
+  await unreachable.runTo(5500);
+  assert.equal(curtainPolls(), 1);
+  assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
+  curtainState = { ok: true, curtainActive: null, curtainDesired: null };
+  for (const [time, polls] of [[9500, 2], [13500, 3]]) {
+    await unreachable.runTo(time);
+    assert.equal(curtainPolls(), polls);
+    assert.equal(unreachable.app.state, "streaming");
+    assert.equal(privacyButton.attributes.get("aria-pressed"), "true");
+    assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
+  }
+  assert.equal(unreachable.privacyState().nullCurtainPolls, 2);
+  curtainState = { ok: true, curtainActive: false, curtainDesired: true };
+  await unreachable.runTo(17500);
+  assert.equal(unreachable.privacyState().nullCurtainPolls, 0);
+
+  curtainState = { ok: true, curtainActive: null, curtainDesired: null };
+  await unreachable.runTo(29500);
+  assert.equal(curtainPolls(), 7);
+  assert.equal(privacyButton.attributes.get("aria-pressed"), "true");
+  assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
+  assert.equal(unreachable.elements.get("hl-toast").hidden, true);
+  await privacyButton.onclick();
+  assert.deepEqual(unreachable.requests.at(-1), { action: "set_privacy_curtain", enabled: false, privacyGen: 1 });
+
+  for (const release of [
+    () => ({ ok: false }),
+    () => Promise.reject(new Error("release request failed")),
+    () => ({ ok: true, curtainActive: true }),
+    () => ({ ok: true, curtainActive: false, curtainDesired: true })
+  ]) {
+    const guarded = await startVirtual({
+      onAction({ action, includeCurtain, enabled }) {
+        if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: false, curtainDesired: false };
+        if (action === "set_privacy_curtain" && !enabled) return release();
+      },
+      getApps: () => assert.fail("physical return requires a confirmed release")
+    });
+    const button = guarded.elements.get("hl-cap-privacy");
+    assert.equal(button.classList.contains("is-active"), true);
+    await guarded.runTo(5500);
+    assert.ok(guarded.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
+    assert.equal(guarded.privacyState().curtainActive, false);
+    assert.equal(button.classList.contains("is-active"), false);
+    const toast = guarded.elements.get("hl-toast");
+    assert.equal(toast.textContent, "宿主已关闭隐私屏，无法确认显示器已恢复");
+    assert.equal(toast.hidden, false);
+    assert.deepEqual(guarded.launches, ["1000"]);
+  }
+
+  for (const inDisplayList of [false, true]) {
+    const firstRelease = deferred();
+    const restore = deferred();
+    let release = firstRelease;
+    let liveFetches = 0;
+    const relaunched = [];
+    const dropped = await startVirtual({
+      onAction({ action, enabled, includeCurtain }) {
+        if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: false };
+        if (action === "set_privacy_curtain" && !enabled) return release.promise;
+      },
+      getApps() {
+        liveFetches++;
+        return [virtualModel, physicalModel];
+      }
+    });
+    dropped.app._relaunchTransport = function() {
+      relaunched.push(String(this._lastStreamApp.id));
+      this._startStreamView({ _firstFrameRendered: true });
+    };
+    if (inDisplayList) {
+      await dropped.runTo(800);
+      dropped.app.state = "app_list";
+      dropped.app.streamView = null;
+    }
+    await dropped.runTo(5500);
+    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
+      .map(r => r.privacyGen), [1]);
+    assert.equal(liveFetches, 0, "display enumeration started before host restore completed");
+    assert.equal(dropped.privacyState().curtainActive, false);
+    assert.equal(dropped.elements.get("hl-cap-privacy").classList.contains("is-active"), false);
+    assert.deepEqual(dropped.launches, ["1000"]);
+    assert.deepEqual(relaunched, []);
+    assert.ok(!dropped.actions.includes("close"));
+
+    release = restore;
+    firstRelease.resolve({ ok: false });
+    await new Promise(setImmediate);
+    await dropped.runTo(10500);
+    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
+      .map(r => r.privacyGen), [1, 1]);
+    assert.equal(liveFetches, 0, "display enumeration started before the retry completed");
+    assert.equal(dropped.privacyState().curtainActive, false);
+    assert.equal(dropped.elements.get("hl-cap-privacy").classList.contains("is-active"), false);
+    assert.ok(!dropped.actions.includes("close"));
+
+    restore.resolve({ ok: true, curtainActive: false, topologyRestored: true, layoutComplete: true });
+    await new Promise(setImmediate);
+    await dropped.runTo(11000);
+    assert.equal(liveFetches, 1);
+    assert.deepEqual(dropped.launches, inDisplayList ? ["1000", "1"] : ["1000"]);
+    assert.deepEqual(relaunched, inDisplayList ? [] : ["1"]);
+  }
+
+  const disconnected = await startVirtual({ getApps: () => [virtualModel, offPhysical] });
+  const disconnectedExit = disconnected.elements.get("hl-cap-privacy").onclick();
+  disconnected.app.state = "app_list";
+  disconnected.app.streamView = null;
+  await disconnected.runTo(4000);
+  await disconnectedExit;
+  await disconnected.runTo(7500);
+  assert.equal(disconnected.quits(), 0);
+  assert.deepEqual(disconnected.launches, ["1000"]);
+  assert.ok(!disconnected.actions.includes("close"));
+  assert.equal(disconnected.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
+
+  const capturedCard = { ...virtualCard };
+  const appCards = [capturedCard];
+  const curtain = deferred();
+  const launchArgs = [];
+  const detached = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+    appCards, hostCards: appCards, apps: [virtualModel],
+    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && enabled ? curtain.promise : undefined,
+    launch(app, _, host, model) {
+      launchArgs.push([host, model]);
+      app._startStreamView({ _firstFrameRendered: true });
+    }
+  });
+  const host = { uuid: nativeHost, apps: [virtualModel] };
+  detached.app._selectedHost = host;
+  await detached.runTo(151);
+  assert.equal(detached.requests.some(r => r.action === "set_privacy_curtain" && r.enabled), true);
+  assert.deepEqual(detached.launches, []);
+  capturedCard.isConnected = false;
+  appCards.length = 0;
+  curtain.resolve({ ok: true, curtainActive: true });
+  await new Promise(setImmediate);
+  assert.deepEqual(detached.launches, ["1000"]);
+  assert.deepEqual(launchArgs, [[host, virtualModel]]);
 }
 
 async function checkWindowState() {
@@ -3844,6 +5934,31 @@ async function checkWindowState() {
 }
 
 async function checkPrivacyAcknowledgement() {
+  const waitingForApps = deferred();
+  const nativeHost = "moonlightweb-native-host";
+  const virtualModel = { id: 2, name: "Virtual Display", device: { display: "virtual" } };
+  const startup = setup({
+    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+    appCards: [virtual], hostCards: [virtual], apps: [virtualModel],
+    onFetch: url => url === "/api/hosts/" + nativeHost + "/apps" ? waitingForApps.promise : undefined,
+    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : undefined
+  });
+  startup.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await startup.runTo(5000);
+  assert.ok(startup.actions.includes("window_state"));
+  assert.ok(!startup.requests.some(r => r.includeCurtain));
+  const startupPrivacy = startup.elements.get("hl-cap-privacy");
+  assert.equal(startupPrivacy.classList.names.has("is-active"), true);
+  startup.resize();
+  await startup.runTo(5300);
+  assert.equal(startupPrivacy.classList.names.has("is-active"), true);
+  assert.ok(!startup.actions.includes("set_privacy_curtain"));
+  assert.deepEqual(startup.launches, []);
+  waitingForApps.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
+  await new Promise(setImmediate);
+  await startup.runTo(6000);
+  assert.deepEqual(startup.launches, ["2"]);
+
   let allow = false;
   const pendingOff = deferred();
   const sim = setup({
@@ -3887,13 +6002,34 @@ async function checkPrivacyAcknowledgement() {
   assert.deepEqual(failedPhysical.launches, []);
   assert.equal(failedPhysical.elements.get("hl-veil-title").textContent, "无法开启隐私屏");
 
+  const curtainOnly = setup({
+    context: { defaultPrivacyMode: true },
+    appCards: [physical], hostCards: [physical], apps: [{ id: 1, device: true }],
+    launch(app) { app._startStreamView({ _firstFrameRendered: true }); },
+    onAction({ action, enabled }) {
+      if (action === "set_privacy_curtain" && enabled) {
+        return { ok: true, curtainActive: true, backupReady: false, privacyGen: 17 };
+      }
+    }
+  });
+  await curtainOnly.runTo(600);
+  assert.deepEqual(curtainOnly.launches, ["1"]);
+  const curtainButton = curtainOnly.elements.get("hl-cap-privacy");
+  assert.equal(curtainButton.classList.names.has("is-active"), true);
+  await curtainButton.onclick();
+  assert.deepEqual(curtainOnly.requests.filter(r => r.action === "set_privacy_curtain"), [
+    { action: "set_privacy_curtain", enabled: true, excludePhysical: false },
+    { action: "set_privacy_curtain", enabled: false, privacyGen: 17 }
+  ]);
+  assert.equal(curtainButton.classList.names.has("is-active"), false);
+
   // H2/H4: Host-side curtain teardown syncs via window_state; unplugged physical fallback uses virtual display.
   let virtualHostOnly = false;
   const hostClearSim = setup({
     context: { defaultPrivacyMode: true, remoteOs: "macos" },
     appCards: [physical, secondPhysical],
     hostCards: [physical, secondPhysical],
-    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : { ok: true, curtainActive: true }
+    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : undefined
   });
   await hostClearSim.runTo(300);
   hostClearSim.app._startStreamView({ _firstFrameRendered: true });
@@ -3934,15 +6070,17 @@ async function checkPrivacyAcknowledgement() {
   const backend = { launchApp: (_, __, settings) => launchSettings.push(settings) };
   virtualPrivacy.configure(undefined);
   virtualPrivacy.configure(backend);
-  virtualPrivacy.app._lastStreamingSettings = { others_off: false };
-  virtualPrivacy.app._restoreLiveQuality = function() { this._lastStreamingSettings.others_off = false; };
+  virtualPrivacy.app._lastStreamingSettings = { others_off: true };
+  virtualPrivacy.app._restoreLiveQuality = function() { this._lastStreamingSettings.others_off = true; };
   virtualPrivacy.app._seamlessRelaunch = () => assert.fail("privacy must use an in-place relaunch");
-  virtualPrivacy.app._relaunchTransport = index => backend.launchApp("native", "2", { index, others_off: false });
+  virtualPrivacy.app._relaunchTransport = index => backend.launchApp("native", "2", { index, others_off: true });
   await virtualPrivacy.runTo(300);
+  assert.equal(JSON.parse(virtualPrivacy.storage.get("mw-streaming-settings")).others_off, false);
+  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, false);
   virtualPrivacy.app._restoreLiveQuality();
   await virtualPrivacy.app._seamlessRelaunch(2);
-  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, true);
-  assert.equal(launchSettings[0].others_off, true);
+  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, false);
+  assert.equal(launchSettings[0].others_off, false);
   assert.equal(launchSettings[0].index, 2);
 
   // When host clears curtain while streaming Virtual Display mid-relaunch, controller defers and returns once switchable.
@@ -3951,7 +6089,8 @@ async function checkPrivacyAcknowledgement() {
     context: { defaultPrivacyMode: true, virtualDisplayReady: true },
     appCards: [physical, virtual],
     hostCards: [physical, virtual],
-    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : { ok: true, curtainActive: true }
+    onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
+      ? { ok: true, curtainActive: false } : undefined
   });
   virtualRecoverSim.app._lastStreamingSettings = { others_off: true };
   virtualRecoverSim.app._relaunchTransport = function() {
@@ -3963,6 +6102,8 @@ async function checkPrivacyAcknowledgement() {
   virtualRecoverSim.app._relaunching = true;
   await virtualRecoverSim.runTo(5500);
   assert.equal(virtualRecoverSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), false);
+  assert.equal(virtualRecoverSim.requests.filter(r => r.action === "set_privacy_curtain" && r.enabled === false).length, 1);
+  assert.equal(virtualRecoverSim.requests.find(r => r.action === "set_privacy_curtain" && !r.enabled).privacyGen, 1);
   assert.deepEqual(virtualRecoverSwitches, []);
   virtualRecoverSim.app._relaunching = false;
   await virtualRecoverSim.runTo(5800);
@@ -4047,7 +6188,13 @@ async function checkStreamSettings() {
   assert.equal(fps.value, "0");
 }
 
-run().then(checkWindowState).then(checkPrivacyAcknowledgement).then(checkStreamSettings)
+let simulationCompleted = false;
+process.once("beforeExit", () => {
+  if (!process.exitCode) assert.ok(simulationCompleted, "display simulation did not finish");
+});
+run().then(checkDisplayDetection).then(checkPhysicalReturn).then(checkWindowState)
+  .then(checkPrivacyAcknowledgement).then(checkStreamSettings)
+  .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });
 "###;
 
@@ -4164,6 +6311,115 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
     }
 
     #[tokio::test]
+    async fn cancelled_handshake_does_not_fall_back_on_http_400() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let state = SessionManager::new();
+        // Closing a session holds this lock while waiting for startup cleanup.
+        let _manager = state.lock().await;
+        let handshake = wait_for_remote_handshake(
+            &state, "target", 1, port, "passcode", "test-session", &mut cancel_rx,
+        );
+        let host = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut handshake_stream = BufReader::new(stream);
+            let mut request = String::new();
+            handshake_stream.read_line(&mut request).await.unwrap();
+            assert!(request.starts_with("GET /api/handshake?"));
+            assert!(request.contains("&session=test-session HTTP/1.1"));
+            drop(cancel_tx);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            request.clear();
+            stream.read_line(&mut request).await.unwrap();
+            assert!(request.starts_with("GET /api/host-action?action=session_end:0&"));
+            assert!(request.contains("&session=test-session HTTP/1.1"));
+            loop {
+                request.clear();
+                assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+                if request == "\r\n" {
+                    break;
+                }
+            }
+            stream.get_mut().write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ).await.unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::pin!(handshake);
+            tokio::select! {
+                biased;
+                _ = &mut handshake => panic!("handshake returned before session_end was sent"),
+                () = host => {}
+            }
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("cancelled handshake retried session_end after HTTP 400"),
+                result = &mut handshake => assert_eq!(result.err().as_deref(), Some(CONNECTION_CANCELLED)),
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_startup_retries_session_end_before_removing_the_session() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (pending_end_tx, pending_end_rx) = oneshot::channel();
+        let state = SessionManager::new();
+        state.lock().await.sessions.insert("target".into(), SessionHandle {
+            generation: 1,
+            easytier_child: None,
+            kill_requested: false,
+            phase: SessionPhase::Starting(cancel_tx),
+            pending_end: Some(pending_end_rx),
+        });
+
+        let host = async {
+            assert!(cancel_rx.await.is_err());
+            pending_end_tx.send((port, "passcode".into(), "test-session".into(), 0)).unwrap();
+            for (status, body) in [("503 Service Unavailable", ""), ("200 OK", r#"{"ok":true}"#)] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                stream.read_line(&mut request).await.unwrap();
+                assert!(request.starts_with("GET /api/host-action?action=session_end:0&"));
+                assert!(request.contains("&session=test-session HTTP/1.1"));
+                loop {
+                    request.clear();
+                    assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+                    if request == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let close = async { state.lock().await.close_session("target").await.unwrap() };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::pin!(close);
+            tokio::select! {
+                biased;
+                () = &mut close => panic!("startup closed before session_end was acknowledged"),
+                () = host => {}
+            }
+            close.await;
+        }).await.unwrap();
+        assert!(state.lock().await.sessions.is_empty());
+    }
+
+    #[tokio::test]
     async fn shutdown_cancels_pending_sessions_and_allows_a_retry() {
         let state = SessionManager::new();
         for synchronous in [false, true] {
@@ -4173,6 +6429,7 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
                 easytier_child: None,
                 kill_requested: false,
                 phase: SessionPhase::Starting(cancel_tx),
+                pending_end: None,
             });
             if synchronous {
                 state.lock().await.close_all_sync();

@@ -3302,6 +3302,7 @@ fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOu
         "topology_restored": outcome.topology_restored,
         "layout_complete": outcome.layout_complete,
         "privacy_gen": outcome.privacy_gen,
+        "physicalExcluded": crate::native_ui::is_physical_exclusion_verified(),
     })
 }
 
@@ -4682,6 +4683,20 @@ mod tests {
         mgr.legacy_session_seen_at = None;
         mgr.config.auto_lock_on_disconnect = false;
         assert!(!mgr.can_retry_session_end_lock(1));
+    }
+
+    #[test]
+    fn host_action_payload_serializes_physical_exclusion() {
+        let body = host_action_payload(false, session_test_status(true));
+        assert!(body["physicalExcluded"].is_boolean());
+
+        // Windows native tests can change the global verification state concurrently.
+        #[cfg(not(windows))]
+        {
+            let verified = crate::native_ui::is_physical_exclusion_verified();
+            assert!(!verified);
+            assert_eq!(body["physicalExcluded"].as_bool(), Some(verified));
+        }
     }
 
     #[test]

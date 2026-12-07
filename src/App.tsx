@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import packageJson from "../package.json";
 import type {
   ConnectResult,
   RecentPeer,
@@ -475,7 +476,7 @@ export default function App() {
               HomeLook
             </span>
             <span className="mono ml-auto text-[10px] text-slate-500 dark:text-slate-400">
-              v0.2.3
+              v{packageJson.version}
             </span>
           </div>
 

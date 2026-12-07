@@ -989,6 +989,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   let activePrivacyGen = 0;
   let clientPrivacySeq = 0;
   let physicalExcludeConfirmedGen = 0;
+  let physicalExcludeAttempts = 0;
   let physicalExcludeInFlight = false;
   let nextPhysicalExcludeAt = 0;
   let lastLayoutComplete = true;
@@ -1279,6 +1280,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     }}
     function resetPhysicalExclusion() {{
       physicalExcludeConfirmedGen = 0;
+      physicalExcludeAttempts = 0;
       nextPhysicalExcludeAt = 0;
     }}
     function clearPhysicalExclusion(preserveGen = false) {{
@@ -1363,7 +1365,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let viewConnectedAt = 0;
     let viewGapStartedAt = 0;
     let relaunchStartedAt = 0;
-    let viewBeforeVirtualSwitch = null;
+    let virtualSwitch = null;
+    let startedViewEpoch = -1;
     let reconnectViewCount = 0;
     let launchEpoch = 0;
     let lastLaunchEpoch = 0;
@@ -1697,6 +1700,14 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         }});
       }}
 
+      const startView = app._startStreamView;
+      if (typeof startView === "function") {{
+        app._startStreamView = function(...args) {{
+          const result = startView.apply(this, args);
+          startedViewEpoch = launchEpoch;
+          return result;
+        }};
+      }}
       const launch = app.launchApp;
       if (typeof launch === "function") {{
         app.launchApp = function(...args) {{
@@ -1718,6 +1729,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
             viewGapStartedAt = Date.now();
           }}
           const result = await relaunch.apply(guardedReceiver(isCurrent, epoch), args);
+          if (isCurrent() && app.state === "streaming" && app.streamView) startedViewEpoch = epoch;
           return isCurrent() ? result : null;
         }};
       }}
@@ -1774,7 +1786,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     function recordDisplayLaunch(display, previousView = null) {{
       if (display.virtual) resetPhysicalExclusion();
       else clearPhysicalExclusion(privacyModeActive || curtainActive);
-      viewBeforeVirtualSwitch = display.virtual ? previousView : null;
+      virtualSwitch = display.virtual && previousView ? {{ launchEpoch, previousView }} : null;
     }}
 
     function findNativeLaunchHost(app) {{
@@ -1990,7 +2002,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (target || ctx.virtualDisplayReady || cachedDisplays.some(card => card.virtual)) {{
         privacyChanging = true;
         try {{
-          const live = await fetchLiveDisplays(app, {{ waitForVirtualMs: target ? 0 : 2500 }});
+          const live = await fetchLiveDisplays(app, {{ waitForVirtualMs: ctx.virtualDisplayReady || !target ? 2500 : 0 }});
           if (live !== null) cards = live;
           else {{
             cards = queryDisplayCards(app);
@@ -2225,6 +2237,15 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         applyDisplayScale(draftStreamSettings.scale_mode);
       }}
       if (pollSeq === clientPrivacySeq && privacyModeActive && !privacyChanging && !isSplitWindow) {{
+        if (pollGen === activePrivacyGen && (state.privacyGen == null || state.privacyGen === pollGen)
+            && virtualPrivacyActive(window.__HOMELOOK_APP__)) {{
+          if (state.backupReady === true && !hostBackupReady) {{
+            hostBackupReady = true;
+            physicalExcludeAttempts = 0;
+          }}
+          if (state.physicalExcluded === true) physicalExcludeConfirmedGen = pollGen;
+          else if (state.physicalExcluded === false && physicalExcludeConfirmedGen === pollGen) resetPhysicalExclusion();
+        }}
         if (typeof state.curtainActive === "boolean") nullCurtainPolls = 0;
         if (state.curtainActive === false && state.curtainDesired === true) {{
           curtainActive = false;
@@ -2266,10 +2287,23 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const res = await postWindowAction("window_state");
       if (request === windowStateRequest) applyWindowState(res);
     }}
-    window.addEventListener("resize", () => {{
+    function onViewportResize() {{
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(syncWindowState, 100);
-    }});
+      resizeTimer = setTimeout(() => {{
+        if (ctx.controllerOs === "macos" && (window.__HOMELOOK_APP__?.state === "streaming"
+            || globalThis.__HOMELOOK_FULLSCREEN__)) refreshViewport();
+        void syncWindowState();
+      }}, 100);
+    }}
+    window.addEventListener("resize", onViewportResize);
+    function watchPixelRatio() {{
+      const query = window.matchMedia?.(`(resolution: ${{window.devicePixelRatio}}dppx)`);
+      query?.addEventListener?.("change", () => {{
+        watchPixelRatio();
+        onViewportResize();
+      }}, {{ once: true }});
+    }}
+    if (ctx.controllerOs === "macos") watchPixelRatio();
     async function toggleWindowMode(action) {{
       const res = await postWindowAction(action);
       if (res?.ok) {{
@@ -2310,10 +2344,34 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       curtainDropProbeInFlight = false;
       clearTimeout(tickTimer);
     }}
-    function needsPhysicalExclusion(app) {{
-      return privacyModeActive && curtainActive && hostBackupReady && activePrivacyGen > 0
-        && physicalExcludeConfirmedGen !== activePrivacyGen && ctx.remoteOs !== "macos"
+    function virtualPrivacyActive(app) {{
+      return privacyModeActive && curtainActive && activePrivacyGen > 0 && ctx.remoteOs !== "macos"
         && (cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp));
+    }}
+    function needsPhysicalExclusion(app) {{
+      return virtualPrivacyActive(app) && (hostBackupReady || (ctx.remoteOs === "windows" && ctx.virtualDisplayReady))
+        && physicalExcludeConfirmedGen !== activePrivacyGen && physicalExcludeAttempts < 12;
+    }}
+    function requestPhysicalExclusion(app) {{
+      const reqGen = activePrivacyGen;
+      physicalExcludeInFlight = true;
+      ++physicalExcludeAttempts;
+      void postWindowAction("exclude_privacy_physical", {{ privacyGen: reqGen }}).then(res => {{
+        if (reqGen !== activePrivacyGen || !privacyModeActive) return;
+        physicalExcludeInFlight = false;
+        if (!virtualPrivacyActive(app)) return;
+        if (res?.ok === true && (res.privacyGen == null || res.privacyGen === reqGen)) {{
+          hostBackupReady ||= res.backupReady === true;
+          if (res.physicalExcluded === true) {{
+            physicalExcludeConfirmedGen = reqGen;
+            return;
+          }}
+        }}
+        if (physicalExcludeConfirmedGen === reqGen) return;
+        if (physicalExcludeAttempts >= 12) showToast("物理屏尚未完全排除，隐私遮罩已保持覆盖");
+        nextPhysicalExcludeAt = Date.now() + (res?.ok ? 800 : 500);
+        scheduleTick();
+      }});
     }}
     function scheduleTick(delay) {{
       clearTimeout(tickTimer);
@@ -2393,26 +2451,21 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         pendingSwitch = null;
       }}
       const video = view?.videoEl;
-      hasLiveFrame = isStreaming && queuedDisplayId === null && view && view !== ignoredView
-        && (view._firstFrameRendered === true
-          || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0));
+      const canvas = view?.canvas ?? view?.el?.querySelector?.("canvas");
+      const frameReady = view?._firstFrameRendered === true
+        || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0)
+        || (view?._firstFrameRendered == null && !video && canvas?.width > 0 && canvas.height > 0
+          && (!switchingScreen || virtualSwitch || startedViewEpoch === launchEpoch));
+      // A reused renderer may clear its frame before presenting the new stream.
+      if (virtualSwitch && launchEpoch > virtualSwitch.launchEpoch && !frameReady) virtualSwitch.previousView = null;
+      const currentLaunch = !virtualSwitch || (launchEpoch > virtualSwitch.launchEpoch
+        && (startedViewEpoch === launchEpoch || view !== virtualSwitch.previousView));
+      hasLiveFrame = isStreaming && queuedDisplayId === null && view && currentLaunch
+        && (view !== ignoredView || startedViewEpoch === launchEpoch) && !app._relaunching && frameReady;
       if (hasLiveFrame) {{
+        virtualSwitch = null;
         if (!privacyChanging && !returningToPhysical && !physicalExcludeInFlight
-            && now >= nextPhysicalExcludeAt && view !== viewBeforeVirtualSwitch && needsPhysicalExclusion(app)) {{
-          const reqGen = activePrivacyGen;
-          physicalExcludeInFlight = true;
-          void postWindowAction("exclude_privacy_physical", {{ privacyGen: reqGen }}).then(res => {{
-            if (reqGen !== activePrivacyGen || !privacyModeActive) return;
-            physicalExcludeInFlight = false;
-            if (res?.ok === true) {{
-              physicalExcludeConfirmedGen = reqGen;
-              viewBeforeVirtualSwitch = null;
-            }} else {{
-              nextPhysicalExcludeAt = Date.now() + 500;
-              scheduleTick();
-            }}
-          }});
-        }}
+            && now >= nextPhysicalExcludeAt && needsPhysicalExclusion(app)) requestPhysicalExclusion(app);
         everStreamed = true;
         unexpectedDropChecked = false;
         nextDropProbeAt = 0;
@@ -2559,7 +2612,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         const waitingForCache = privacyModeActive && !liveAppsConfirmed
           && (hostEntry?.fromCache === true
             || (!virtual && !hostEntry?.apps?.length && (hasVirtualCard || ctx.virtualDisplayReady)));
-        if (waitingForCache && elapsed < 15000) {{
+        const waitingForVdd = privacyModeActive && ctx.virtualDisplayReady && !virtual && elapsed < 5000;
+        if ((waitingForCache || waitingForVdd) && elapsed < 15000) {{
           if (!virtual && elapsed < 2500) return;
           if (!cacheProbeInFlight && now >= nextCacheProbeAt) {{
             cacheProbeInFlight = true;
@@ -3158,6 +3212,9 @@ async fn handle_window_control_action(
                 "fullscreen": win.is_fullscreen().unwrap_or(false),
                 "controllerMonitors": controller_monitors,
                 "curtainActive": status.as_ref().and_then(|v| v["curtain_active"].as_bool()),
+                "physicalExcluded": status.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
+                "backupReady": status.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
+                "privacyGen": status.as_ref().and_then(|v| v["privacy_gen"].as_u64()),
                 "curtainDesired": status.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
             })
         }
@@ -3245,6 +3302,7 @@ async fn handle_window_control_action(
                 "enabled": enabled,
                 "curtainActive": curtain_active.unwrap_or(false),
                 "curtainDesired": curtain_desired,
+                "physicalExcluded": data.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
                 "backupReady": data.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
                 "privacyGen": confirmed_gen,
                 "topologyRestored": data.as_ref().and_then(|v| v["topology_restored"].as_bool()),
@@ -3253,16 +3311,19 @@ async fn handle_window_control_action(
         }
         "exclude_privacy_physical" if !is_split => {
             let Some(privacy_gen) = body["privacyGen"].as_u64().filter(|&g| g > 0) else {
-                return json!({ "ok": false });
+                return json!({ "ok": false, "physicalExcluded": false, "backupReady": false });
             };
             let (status, data) = send_host_action_status_json(
                 meta.fwd_hs, &meta.passcode, &meta.session_id,
                 &format!("privacy_exclude_physical:{privacy_gen}"), Duration::from_millis(3600),
             ).await;
             if status == Some(400) {
-                return json!({ "ok": true, "legacy": true });
+                return json!({ "ok": true, "legacy": true, "physicalExcluded": false, "backupReady": false });
             }
             json!({
+                "physicalExcluded": data.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
+                "backupReady": data.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
+                "privacyGen": data.as_ref().and_then(|v| v["privacy_gen"].as_u64()),
                 "ok": data.as_ref().and_then(|v| v["ok"].as_bool()) == Some(true),
                 "curtainActive": data.as_ref().and_then(|v| v["curtain_active"].as_bool()),
             })
@@ -4010,6 +4071,7 @@ function setup({
   const delays = [];
   const elements = new Map();
   function defaultAction({ action, enabled, excludePhysical }) {
+    if (action === "exclude_privacy_physical") return { ok: true, physicalExcluded: true };
     if (action !== "set_privacy_curtain") return { ok: true };
     return {
       ok: true, curtainActive: Boolean(enabled), curtainDesired: Boolean(enabled), backupReady: Boolean(enabled && excludePhysical),
@@ -4087,13 +4149,17 @@ function setup({
   };
   const window = {
     __HOMELOOK_APP__: app,
+    devicePixelRatio: 1,
+    matchMedia(query) {
+      return { addEventListener: (_, fn) => listeners.set(query, fn) };
+    },
     __HOMELOOK_DEVICE_PIXEL_SIZE__: () => ({ width: 1920, height: 1200 }),
     addEventListener: (name, fn) => listeners.set(name, fn)
   };
   window.top = window;
   const initScript = initTemplate
     .replace(defaultContext, () => JSON.stringify({ ...JSON.parse(defaultContext), ...context }))
-    .replace(/\}\)\(\);$/, 'globalThis.readPrivacyState = () => ({ privacyModeActive, curtainActive, privacyCoverageUnverified, nullCurtainPolls });\n$&');
+    .replace(/\}\)\(\);$/, 'globalThis.confirmedGen = () => physicalExcludeConfirmedGen; globalThis.readPrivacyState = () => ({ privacyModeActive, curtainActive, privacyCoverageUnverified, nullCurtainPolls });\n$&');
   const body = element();
   body.appendChild = node => {
     elements.set(node.id, node);
@@ -4152,8 +4218,14 @@ function setup({
   return {
     app, window, body, launches, actions, requests, delays, elements, element, stopped, storage,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
+    confirmedGen: () => sandbox.confirmedGen(),
     privacyState: () => ({ ...sandbox.readPrivacyState() }),
     resize: () => listeners.get("resize")(),
+    changePixelRatio(ratio) {
+      const query = "(resolution: " + window.devicePixelRatio + "dppx)";
+      window.devicePixelRatio = ratio;
+      listeners.get(query)();
+    },
     configure: backend => window.__HOMELOOK_CONFIGURE_BACKEND__(backend),
     view(transport, connected = false) {
       return { transport, connected, async quit() { stopped.push("quit"); } };
@@ -4352,10 +4424,14 @@ async function run() {
   assert.equal(fast.app._sizeOnVirtualDisplay, true);
   await fast.runTo(1200);
   assert.ok(!fast.actions.includes("exclude_privacy_physical"));
-  fast.app._startStreamView({ _firstFrameRendered: false });
+  const reusedView = fast.app.streamView;
+  reusedView._firstFrameRendered = false;
+  fast.app._startStreamView(reusedView);
+  assert.equal(fast.app.streamView, reusedView);
   await fast.runTo(2200);
   assert.ok(!fast.actions.includes("exclude_privacy_physical"));
-  fast.app.streamView._firstFrameRendered = true;
+  delete reusedView._firstFrameRendered;
+  reusedView.canvas = { width: 1920, height: 1080 };
   await fast.runTo(2400);
   assert.equal(fast.actions.filter(action => action === "exclude_privacy_physical").length, 1);
   await privacy.onclick();
@@ -4486,6 +4562,19 @@ async function checkDisplayDetection() {
   await fromCache.runTo(1900);
   assert.deepEqual(fromCache.launches, ["1000"]);
 
+  let probes = 0;
+  const lateVdd = setup({
+    context: privacyContext, appCards: [physical], apps: [physicalModel],
+    onFetch(url) {
+      if (url === "/__homelook__/window") return;
+      if (++probes === 1) return { ok: false };
+      return { ok: true, json: async () => ({ apps: probes < 11 ? [] : [virtualModel] }) };
+    }
+  });
+  lateVdd.app.hostListView.hosts = [nativeHostModel];
+  await lateVdd.runTo(6000);
+  assert.deepEqual(lateVdd.launches, ["1000"]);
+
   let cacheFetches = 0;
   const staleCache = setup({
     context: privacyContext, appCards: [physical], apps: [physicalModel],
@@ -4526,7 +4615,7 @@ async function checkDisplayDetection() {
   });
   staleVirtualDom.app.hostListView.hosts = [nativeHostModel];
   staleVirtualDom.app.hostListView.appsByHost[nativeHost].fromCache = false;
-  await staleVirtualDom.runTo(300);
+  await staleVirtualDom.runTo(6000);
   assertPrivacyBlocked(staleVirtualDom);
 
   const freshModels = setup({
@@ -4607,6 +4696,7 @@ async function checkDisplayDetection() {
     assert.equal(manualFetches, 1);
     assert.deepEqual(curtainExclusions(manualPrivacy), []);
     manualProbe.resolve({ ok: true, json: async () => ({ apps: [physicalModel] }) });
+    if (virtualDisplayReady) await manualPrivacy.runTo(3200);
     await enablingPrivacy;
     assert.deepEqual(manualSwitches, []);
     assert.deepEqual(curtainExclusions(manualPrivacy), virtualDisplayReady ? [] : [false]);
@@ -4670,7 +4760,7 @@ async function checkDisplayDetection() {
       }
     });
     confirmedPhysical.app.hostListView.appsByHost[nativeHost].fromCache = true;
-    await confirmedPhysical.runTo(4300);
+    await confirmedPhysical.runTo(6000);
     if (context.virtualDisplayReady) {
       assertPrivacyBlocked(confirmedPhysical);
     } else {
@@ -4693,7 +4783,7 @@ async function checkDisplayDetection() {
   await missingHostEntry.runTo(3500);
   assert.ok(liveAppsFetched, "expected a live apps probe when the native host entry is missing");
   assert.deepEqual(missingHostEntry.launches, []);
-  await missingHostEntry.runTo(4000);
+  await missingHostEntry.runTo(6000);
   assertPrivacyBlocked(missingHostEntry);
   await missingHostEntry.runTo(16000);
   assertPrivacyBlocked(missingHostEntry);
@@ -4758,7 +4848,7 @@ async function checkDisplayDetection() {
     context: privacyContext, appCards: [physical], apps: [physicalModel, offlineVirtual]
   });
   freshPhysical.app.hostListView.appsByHost[nativeHost].fromCache = false;
-  await freshPhysical.runTo(300);
+  await freshPhysical.runTo(6000);
   assertPrivacyBlocked(freshPhysical);
 
   let cacheWithoutHintFetches = 0;
@@ -5055,13 +5145,13 @@ async function checkPhysicalReturn() {
   const virtualCard = { id: "1000", name: "HomeLook", art: "none" };
 
   async function startVirtual({
-    onAction, getApps, onAppsFetch, apps = [virtualModel], appCards = [virtualCard], fromCache, firstFrameRendered = true
+    onAction, getApps, onAppsFetch, remoteOs, apps = [virtualModel], appCards = [virtualCard], fromCache, firstFrameRendered = true
   }) {
     let quits = 0;
     const backendLaunches = [];
     const backend = { launchApp: (_, id, settings) => backendLaunches.push([id, settings.others_off]) };
     const sim = setup({
-      context: { defaultPrivacyMode: true, virtualDisplayReady: true },
+      context: { defaultPrivacyMode: true, virtualDisplayReady: true, remoteOs },
       appCards, hostCards: appCards, apps,
       launch(app, id, _, model) {
         app._lastStreamApp = model || (id === "1000" ? virtualModel : physicalModel);
@@ -5104,6 +5194,45 @@ async function checkPhysicalReturn() {
   assert.deepEqual(exclusionGens(firstFrame), [1]);
   await firstFrame.runTo(2000);
   assert.deepEqual(exclusionGens(firstFrame), [1]);
+
+  let attempts = 0;
+  let pollGen = 2;
+  const third = deferred();
+  const pending = await startVirtual({
+    remoteOs: "windows",
+    onAction({ action, enabled, includeCurtain }) {
+      if (action === "set_privacy_curtain" && enabled) return { ok: true, curtainActive: true, privacyGen: 1, backupReady: false };
+      if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: true, privacyGen: pollGen, physicalExcluded: false };
+      if (action === "exclude_privacy_physical") {
+        attempts++;
+        if (attempts === 3) return third.promise;
+        return { ok: true, backupReady: true, physicalExcluded: attempts === 2, privacyGen: 1 };
+      }
+    }
+  });
+  assert.equal(attempts, 1);
+  assert.equal(pending.confirmedGen(), 0);
+  await pending.runTo(6000);
+  assert.equal(attempts, 2);
+  assert.equal(pending.confirmedGen(), 1);
+  pollGen = 1;
+  await pending.runTo(10000);
+  assert.equal(attempts, 3);
+  assert.equal(pending.confirmedGen(), 0);
+  third.resolve({ ok: true, privacyGen: 1, physicalExcluded: true });
+  await new Promise(setImmediate);
+  assert.equal(pending.confirmedGen(), 1);
+
+  const unverified = await startVirtual({
+    onAction({ action, includeCurtain }) {
+      if (action === "exclude_privacy_physical") return { ok: true, physicalExcluded: true, privacyGen: 2 };
+      if (includeCurtain) return { ok: true, curtainActive: true };
+    }
+  });
+  await unverified.runTo(20000);
+  assert.equal(exclusionGens(unverified).length, 12);
+  assert.equal(unverified.confirmedGen(), 0);
+  assert.equal(unverified.elements.get("hl-toast").textContent, "物理屏尚未完全排除，隐私遮罩已保持覆盖");
 
   for (const networkFailure of [false, true]) {
     let attempts = 0;
@@ -5862,6 +5991,18 @@ async function checkPhysicalReturn() {
 }
 
 async function checkWindowState() {
+  const mac = setup({ context: { controllerOs: "macos" } });
+  await mac.runTo(300);
+  let refreshes = 0;
+  mac.app._startStreamView({ _firstFrameRendered: true, _invalidateMediaRect: () => refreshes++ });
+  mac.changePixelRatio(2);
+  mac.resize();
+  await mac.runTo(400);
+  assert.equal(refreshes, 1);
+  mac.changePixelRatio(1);
+  await mac.runTo(500);
+  assert.equal(refreshes, 2);
+
   let fullscreen = false;
   let monitors = 1;
   const sim = setup({

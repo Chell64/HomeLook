@@ -85,6 +85,18 @@ pub fn is_physical_display_excluded() -> bool {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_physical_exclusion_verified() -> bool {
+    #[cfg(windows)]
+    {
+        platform::is_physical_exclusion_verified()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivacyCurtainOutcome {
     pub curtain_active: bool,
@@ -177,6 +189,7 @@ fn idle_curtain_reports_no_backup_or_pending_layout() {
 #[test]
 fn physical_displays_are_not_excluded_on_non_windows() {
     assert!(!is_physical_display_excluded());
+    assert!(!is_physical_exclusion_verified());
 }
 
 pub fn clear_privacy_curtain_sync() {
@@ -2130,6 +2143,7 @@ mod platform {
     static DESIRED_ENABLED: AtomicBool = AtomicBool::new(false);
     static RECOVERY_AUTHORIZED: AtomicBool = AtomicBool::new(true);
     static ALLOW_TOPOLOGY_EXCLUDE: AtomicBool = AtomicBool::new(false);
+    static PREPARE_TOPOLOGY_BACKUP: AtomicBool = AtomicBool::new(false);
     static BACKUP_READY: AtomicBool = AtomicBool::new(false);
     static LAST_TOPOLOGY_RESTORED: AtomicBool = AtomicBool::new(false);
     static LAST_LAYOUT_COMPLETE: AtomicBool = AtomicBool::new(true);
@@ -2140,6 +2154,7 @@ mod platform {
     static CRT_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_TOPOLOGY_APPLY_MS: AtomicU64 = AtomicU64::new(0);
     static PHYSICAL_EXCLUDED_BY_HOMELOOK: AtomicBool = AtomicBool::new(false);
+    static PHYSICAL_EXCLUSION_VERIFIED: AtomicBool = AtomicBool::new(false);
     static RETAINED_FALLBACK_BACKUP: AtomicBool = AtomicBool::new(false);
     static CAPTURED_IN_CURRENT_SESSION: AtomicBool = AtomicBool::new(false);
     static SAVED_PHYSICAL_TOPOLOGY: Mutex<Option<TopologySnapshot>> = Mutex::new(None);
@@ -2626,6 +2641,10 @@ mod platform {
         Ok(ccd)
     }
 
+    fn ccd_confirms_physical_exclusion(ccd: &ActiveCcd) -> bool {
+        !ccd.virtual_paths.is_empty() && ccd.physical_paths.is_empty()
+    }
+
     fn distinct_physical_sources(ccd: &ActiveCcd) -> usize {
         ccd.physical_paths
             .iter()
@@ -2711,6 +2730,13 @@ mod platform {
         RETAINED_FALLBACK_BACKUP.store(false, Ordering::Release);
         CAPTURED_IN_CURRENT_SESSION.store(true, Ordering::Release);
         true
+    }
+
+    fn prepare_physical_backup(ccd: Option<&ActiveCcd>) {
+        let ready = ccd.is_some_and(|ccd| {
+            ccd.physical_paths.is_empty() || save_physical_topology(ccd)
+        });
+        BACKUP_READY.store(ready, Ordering::Release);
     }
 
     fn mark_exclusion_started_on_disk() -> bool {
@@ -3278,6 +3304,10 @@ mod platform {
         PHYSICAL_EXCLUDED_BY_HOMELOOK.load(Ordering::Acquire)
     }
 
+    pub(super) fn is_physical_exclusion_verified() -> bool {
+        PHYSICAL_EXCLUSION_VERIFIED.load(Ordering::Acquire)
+    }
+
     pub(super) fn curtain_status() -> PrivacyCurtainOutcome {
         let state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
         let curtain_active = is_privacy_curtain_active();
@@ -3312,6 +3342,8 @@ mod platform {
 
     fn disable_curtain(hwnd: isize) -> CurtainResult {
         disarm_curtain(hwnd);
+        PHYSICAL_EXCLUSION_VERIFIED.store(false, Ordering::Release);
+        PREPARE_TOPOLOGY_BACKUP.store(false, Ordering::Release);
         CAPTURED_IN_CURRENT_SESSION.store(false, Ordering::Release);
         CRT_DEADLINE_MS.store(0, Ordering::Release);
         set_curtain_active(false);
@@ -3333,7 +3365,11 @@ mod platform {
     }
 
     fn degrade_unverified_curtain() -> CurtainResult {
-        let live_physical_paths = query_active_ccd().ok().map(|ccd| ccd.physical_paths.len());
+        let ccd = query_active_ccd().ok();
+        if !ccd.as_ref().is_some_and(ccd_confirms_physical_exclusion) {
+            PHYSICAL_EXCLUSION_VERIFIED.store(false, Ordering::Release);
+        }
+        let live_physical_paths = ccd.as_ref().map(|ccd| ccd.physical_paths.len());
         RESYNC_FAILURE_STREAK.store(0, Ordering::Release);
         if should_preserve_curtain_on_coverage_failure(
             super::is_physical_display_excluded(),
@@ -3345,9 +3381,10 @@ mod platform {
         Err("persistent physical monitor coverage failure")
     }
 
-    fn exclude_physical_paths(ccd: &ActiveCcd, gen: u64) -> bool {
+    fn exclude_physical_paths(ccd: &mut ActiveCcd, gen: u64) -> bool {
         let now = unsafe { GetTickCount64() };
         if !ALLOW_TOPOLOGY_EXCLUDE.load(Ordering::Acquire)
+            || !BACKUP_READY.load(Ordering::Acquire)
             || now < CRT_DEADLINE_MS.load(Ordering::Acquire)
             || now.saturating_sub(LAST_TOPOLOGY_APPLY_MS.load(Ordering::Acquire))
                 < TOPOLOGY_APPLY_INTERVAL_MS
@@ -3359,7 +3396,6 @@ mod platform {
         }
         // A physical monitor may first appear after the initial virtual-only snapshot.
         if !save_physical_topology(ccd) {
-            ALLOW_TOPOLOGY_EXCLUDE.store(false, Ordering::Release);
             BACKUP_READY.store(false, Ordering::Release);
             return false;
         }
@@ -3368,18 +3404,24 @@ mod platform {
             return false;
         }
         if !mark_exclusion_started_on_disk() {
-            ALLOW_TOPOLOGY_EXCLUDE.store(false, Ordering::Release);
             BACKUP_READY.store(false, Ordering::Release);
             return false;
         }
+        // A topology apply can start changing the layout before it has been verified.
+        PHYSICAL_EXCLUDED_BY_HOMELOOK.store(true, Ordering::Release);
         let rc = apply_topology(&paths, &modes, true);
         if rc != 0 {
             eprintln!("排除 Windows 物理显示路径失败: {rc}");
             return false;
         }
-        PHYSICAL_EXCLUDED_BY_HOMELOOK.store(true, Ordering::Release);
         LAST_TOPOLOGY_APPLY_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
-        true
+        let readback = query_active_ccd().ok();
+        let verified = readback.as_ref().is_some_and(ccd_confirms_physical_exclusion);
+        PHYSICAL_EXCLUSION_VERIFIED.store(verified, Ordering::Release);
+        if let Some(active) = readback {
+            *ccd = active;
+        }
+        verified
     }
 
     fn precover_physical_restore() -> Result<(), &'static str> {
@@ -3412,6 +3454,7 @@ mod platform {
         restore_physical: bool,
         was_protected: bool,
     ) -> Result<(), &'static str> {
+        PHYSICAL_EXCLUSION_VERIFIED.store(false, Ordering::Release);
         if restore_physical {
             restore_saved_physical_topology(hwnd, false)?;
         }
@@ -3437,14 +3480,22 @@ mod platform {
     fn resync_curtain(hwnd: isize, gen: u64) -> CurtainResult {
         check_curtain_generation(gen)?;
         let mut ccd = query_active_ccd().ok();
-        if ALLOW_TOPOLOGY_EXCLUDE.load(Ordering::Acquire)
-            && BACKUP_READY.load(Ordering::Acquire)
-            && ccd.as_ref().is_some_and(|c| {
-                !c.physical_paths.is_empty() && exclude_physical_paths(c, gen)
-            })
-        {
-            ccd = query_active_ccd().ok();
+        let allow_exclude = ALLOW_TOPOLOGY_EXCLUDE.load(Ordering::Acquire);
+        if !ccd.as_ref().is_some_and(ccd_confirms_physical_exclusion) {
+            PHYSICAL_EXCLUSION_VERIFIED.store(false, Ordering::Release);
         }
+        if (allow_exclude || PREPARE_TOPOLOGY_BACKUP.load(Ordering::Acquire))
+            && !BACKUP_READY.load(Ordering::Acquire)
+        {
+            prepare_physical_backup(ccd.as_ref());
+        }
+        let exclusion_verified = allow_exclude
+            && BACKUP_READY.load(Ordering::Acquire)
+            && ccd.as_mut().is_some_and(|ccd| {
+                ccd_confirms_physical_exclusion(ccd)
+                    || (!ccd.physical_paths.is_empty() && exclude_physical_paths(ccd, gen))
+            });
+        PHYSICAL_EXCLUSION_VERIFIED.store(exclusion_verified, Ordering::Release);
         let bounds = collect_monitors(ccd.as_ref());
         let coverage = periodic_coverage(
             bounds.as_ref().ok().map(Vec::len),
@@ -3521,13 +3572,9 @@ mod platform {
         };
         prepare_curtain(hwnd, restore_physical, was_protected).map_err(on_failure)?;
         let ccd = query_active_ccd().ok();
+        PREPARE_TOPOLOGY_BACKUP.store(prepare_backup, Ordering::Release);
         if prepare_backup {
-            let ready = match ccd.as_ref() {
-                Some(c) if c.physical_paths.is_empty() => true,
-                Some(c) => save_physical_topology(c),
-                None => false,
-            };
-            BACKUP_READY.store(ready, Ordering::Release);
+            prepare_physical_backup(ccd.as_ref());
         }
         let physical = collect_monitors(ccd.as_ref()).map_err(on_failure)?;
         if !initial_curtain_coverage_confirmed(ccd.is_some(), physical.len()) {
@@ -3580,18 +3627,20 @@ mod platform {
         if Instant::now() >= expires {
             return Err("privacy curtain exclusion timed out");
         }
-        if !BACKUP_READY.load(Ordering::Acquire) {
-            return Ok(curtain_status());
-        }
         ALLOW_TOPOLOGY_EXCLUDE.store(true, Ordering::Release);
         let deadline = CRT_DEADLINE_MS.load(Ordering::Acquire);
         let now = unsafe { GetTickCount64() };
-        if now >= deadline {
-            return apply_curtain_on_worker_thread(hwnd, None, gen);
+        if now < deadline {
+            let delay = (deadline - now).min(CRT_DURATION_MS) as u32 + 10;
+            unsafe { SetTimer(hwnd, EXCL_TIMER_ID, delay, null()) };
         }
-        let delay = (deadline - now).min(CRT_DURATION_MS) as u32 + 10;
-        unsafe { SetTimer(hwnd, EXCL_TIMER_ID, delay, null()) };
-        Ok(curtain_status())
+        let outcome = resync_curtain(hwnd, gen)?;
+        check_curtain_generation(gen)?;
+        if super::is_physical_exclusion_verified() {
+            Ok(outcome)
+        } else {
+            Err("physical display exclusion was not verified")
+        }
     }
 
     fn run_command(hwnd: isize, action: CurtainAction, gen: u64) -> CurtainResult {
@@ -3974,17 +4023,27 @@ mod platform {
 
         #[test]
         fn physical_display_exclusion_query_reflects_the_atomic_state() {
-            use super::super::{is_physical_display_excluded, CURTAIN_TEST_LOCK};
+            use super::super::{
+                is_physical_display_excluded, is_physical_exclusion_verified, CURTAIN_TEST_LOCK,
+            };
 
             let _guard = CURTAIN_TEST_LOCK.lock().unwrap();
-            let previous = PHYSICAL_EXCLUDED_BY_HOMELOOK.swap(false, Ordering::AcqRel);
-            let initially_excluded = is_physical_display_excluded();
-            PHYSICAL_EXCLUDED_BY_HOMELOOK.store(true, Ordering::Release);
-            let subsequently_excluded = is_physical_display_excluded();
-            PHYSICAL_EXCLUDED_BY_HOMELOOK.store(previous, Ordering::Release);
-
-            assert!(!initially_excluded);
-            assert!(subsequently_excluded);
+            let previous_excluded = PHYSICAL_EXCLUDED_BY_HOMELOOK.load(Ordering::Acquire);
+            let previous_verified = PHYSICAL_EXCLUSION_VERIFIED.load(Ordering::Acquire);
+            for excluded in [false, true] {
+                for verified in [false, true] {
+                    PHYSICAL_EXCLUDED_BY_HOMELOOK.store(excluded, Ordering::Release);
+                    PHYSICAL_EXCLUSION_VERIFIED.store(verified, Ordering::Release);
+                    assert_eq!(is_physical_display_excluded(), excluded);
+                    assert_eq!(is_physical_exclusion_verified(), verified);
+                    assert_eq!(
+                        needs_topology_restore(is_physical_display_excluded(), false),
+                        excluded
+                    );
+                }
+            }
+            PHYSICAL_EXCLUDED_BY_HOMELOOK.store(previous_excluded, Ordering::Release);
+            PHYSICAL_EXCLUSION_VERIFIED.store(previous_verified, Ordering::Release);
         }
 
         #[test]
@@ -4261,6 +4320,22 @@ mod platform {
         }
 
         #[test]
+        fn exclusion_readback_requires_only_virtual_paths() {
+            let mut ccd = ActiveCcd::default();
+            assert!(!ccd_confirms_physical_exclusion(&ccd));
+
+            let path = DisplayConfigPathInfo::default();
+            ccd.add_path(path, "QSN-CBB", Some(false));
+            assert!(!ccd_confirms_physical_exclusion(&ccd));
+
+            ccd.add_path(path, "VDD by MTT", Some(true));
+            assert!(!ccd_confirms_physical_exclusion(&ccd));
+
+            ccd.physical_paths.clear();
+            assert!(ccd_confirms_physical_exclusion(&ccd));
+        }
+
+        #[test]
         fn unknown_target_identity_keeps_virtual_named_surfaces_physical() {
             let gdi_name = "VDD by MTT";
             let mut ccd = ActiveCcd::default();
@@ -4277,6 +4352,7 @@ mod platform {
             assert_eq!(ccd.physical_paths, vec![unknown_path]);
             assert_eq!(ccd.virtual_paths, vec![virtual_path]);
             assert!(!is_virtual_surface(Some(&ccd), gdi_name));
+        assert!(!ccd_confirms_physical_exclusion(&ccd));
         }
 
         #[test]

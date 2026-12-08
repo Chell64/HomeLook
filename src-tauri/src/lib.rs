@@ -1,8 +1,11 @@
+mod autostart;
 mod host;
 mod native_ui;
 mod protocol;
 mod proxy;
 mod tray;
+mod vdd_client;
+mod vdd_protocol;
 
 use crate::host::{
     apply_security_settings, apply_stream_settings_with_emit, open_host_permission,
@@ -13,7 +16,7 @@ use crate::host::{
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone)]
@@ -21,6 +24,8 @@ struct AppShared {
     host: Arc<Mutex<HostManager>>,
     sessions: Arc<Mutex<SessionManager>>,
     exit: Arc<ExitCoordinator>,
+    vdd_lifecycle: Arc<Mutex<()>>,
+    autostart_update: Arc<Mutex<()>>,
 }
 
 const RUNNING: u8 = 0;
@@ -119,13 +124,36 @@ async fn set_window_theme(app: AppHandle, dark: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn set_autostart(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    enabled: bool,
+) -> Result<UiState, String> {
+    let _update = shared.autostart_update.lock().await;
+    tokio::task::spawn_blocking(move || autostart::set_autostart_enabled(enabled))
+        .await
+        .map_err(|error| error.to_string())??;
+    let ui = shared.host.lock().await.ui_state();
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
+#[tauri::command]
 async fn save_security_settings(
     app: AppHandle,
     shared: State<'_, AppShared>,
     auto_lock_on_disconnect: bool,
     default_privacy_mode: bool,
+    default_virtual_display: Option<bool>,
 ) -> Result<UiState, String> {
-    apply_security_settings(&app, &shared.host, auto_lock_on_disconnect, default_privacy_mode).await
+    apply_security_settings(
+        &app,
+        &shared.host,
+        auto_lock_on_disconnect,
+        default_privacy_mode,
+        default_virtual_display,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -182,6 +210,19 @@ pub fn run() {
     };
     crate::protocol::install_crypto_provider();
 
+    let mut context = tauri::generate_context!();
+    if autostart::launched_from_autostart() {
+        // Set visibility before Tauri creates the window so login never flashes it.
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|win| win.label == "main")
+        {
+            main.visible = false;
+        }
+    }
     let shared_slot = Arc::new(OnceLock::<AppShared>::new());
     let setup_slot = shared_slot.clone();
     let app = tauri::Builder::default()
@@ -193,9 +234,11 @@ pub fn run() {
                 host: host.clone(),
                 sessions: SessionManager::new(),
                 exit: Arc::new(ExitCoordinator::default()),
+                vdd_lifecycle: Arc::new(Mutex::new(())),
+                autostart_update: Arc::new(Mutex::new(())),
             };
             let _ = setup_slot.set(shared.clone());
-            app.manage(shared);
+            app.manage(shared.clone());
 
             tray::setup_tray(&handle)?;
             native_ui::init_main_window_effects(&handle, true);
@@ -213,7 +256,31 @@ pub fn run() {
             start_focus_server(handle.clone(), host.clone(), focus);
             start_handshake_server(handle.clone(), host.clone(), handshake);
             tauri::async_runtime::spawn(async move {
+                if vdd_client::is_supported() {
+                    let _vdd = shared.vdd_lifecycle.lock().await;
+                    // shutdown_host takes the host lock before stopping the service.
+                    let host_state = shared.host.lock().await;
+                    if host_state.config_snapshot().host_enabled {
+                        let exit = shared.exit.clone();
+                        let started = tokio::task::spawn_blocking(move || {
+                            if exit.phase.load(Ordering::SeqCst) == RUNNING {
+                                vdd_client::ensure_service_started(std::process::id())?;
+                            }
+                            Ok::<(), String>(())
+                        })
+                        .await;
+                        match started {
+                            Ok(Ok(())) => (),
+                            Ok(Err(error)) => eprintln!("虚拟显示器服务启动失败: {error}"),
+                            Err(error) => eprintln!("虚拟显示器启动任务失败: {error}"),
+                        }
+                    }
+                }
+                if shared.exit.phase.load(Ordering::SeqCst) != RUNNING {
+                    return;
+                }
                 start_or_restart_host(&handle, &host).await;
+                let _ = handle.emit("homelook://state", host.lock().await.ui_state());
                 spawn_monitor_loop(handle, host);
             });
 
@@ -226,13 +293,14 @@ pub fn run() {
             set_custom_passcode,
             save_stream_settings,
             set_window_theme,
+            set_autostart,
             save_security_settings,
             open_permission_settings,
             save_bootstrap_peers,
             remove_recent_peer,
             connect_remote
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building HomeLook");
 
     let handle = app.handle().clone();

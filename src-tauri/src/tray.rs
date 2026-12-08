@@ -1,6 +1,6 @@
 use crate::host::{resume_host_after_failed_shutdown, shutdown_host, update_host};
 use crate::proxy::shutdown_all_sessions;
-use crate::{AppShared, CLEANING_UP, EXIT_APPROVED, RUNNING};
+use crate::{vdd_client, AppShared, CLEANING_UP, EXIT_APPROVED, RUNNING};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -125,5 +125,11 @@ pub(crate) async fn cleanup_for_exit(shared: &AppShared) -> Result<(), String> {
         (Ok(()), Ok(())) => Err("仍有被控进程在运行".into()),
         (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
         (Err(host), Err(sessions)) => Err(format!("{host}；{sessions}")),
-    }
+    }?;
+
+    // Finish startup first. Shutdown asks the service to release its lease before exiting.
+    let _vdd = shared.vdd_lifecycle.lock().await;
+    tokio::task::spawn_blocking(vdd_client::stop_service)
+        .await
+        .map_err(|error| error.to_string())?
 }

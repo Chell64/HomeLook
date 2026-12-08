@@ -53,6 +53,7 @@ enum SessionPhase {
         session_id: String,
         end_notified: AtomicBool,
         last_privacy_gen: Arc<AtomicU64>,
+        vdd_needs_exit: Arc<AtomicBool>,
     },
     Stopping(Option<JoinHandle<()>>),
 }
@@ -68,6 +69,8 @@ struct SessionProxyMeta {
     stream_context: Value,
     window_token: String,
     last_privacy_gen: Arc<AtomicU64>,
+    vdd_action_lock: Mutex<()>,
+    vdd_needs_exit: Arc<AtomicBool>,
     session_id: String,
     session_state: Arc<Mutex<SessionManager>>,
     host_state: Arc<Mutex<HostManager>>,
@@ -89,7 +92,24 @@ impl SessionProxyMeta {
     }
 }
 
-type SessionEndNotification = (u16, String, String, u64);
+struct SessionEndNotification {
+    port: u16,
+    passcode: String,
+    session_id: String,
+    privacy_gen: u64,
+    vdd_needs_exit: bool,
+}
+
+impl SessionEndNotification {
+    async fn send(self) {
+        if self.vdd_needs_exit {
+            let _ = send_host_action_json(
+                self.port, &self.passcode, &self.session_id, "vdd_exit", SESSION_END_TIMEOUT,
+            ).await;
+        }
+        send_session_end(self.port, &self.passcode, &self.session_id, self.privacy_gen, true).await;
+    }
+}
 
 struct SessionHandle {
     generation: u64,
@@ -113,6 +133,7 @@ impl SessionHandle {
             session_id,
             end_notified,
             last_privacy_gen,
+            vdd_needs_exit,
         } = std::mem::replace(&mut self.phase, SessionPhase::Stopping(None)) {
             let gen = last_privacy_gen.load(Ordering::Acquire);
             proxy_task.abort();
@@ -122,7 +143,10 @@ impl SessionHandle {
             }
             let _ = primary_window.close();
             if !end_notified.swap(true, Ordering::AcqRel) {
-                return Some((port, passcode, session_id, gen));
+                return Some(SessionEndNotification {
+                    port, passcode, session_id, privacy_gen: gen,
+                    vdd_needs_exit: vdd_needs_exit.load(Ordering::Acquire),
+                });
             }
         }
         None
@@ -203,8 +227,8 @@ impl SessionManager {
         let Some(session) = self.sessions.get_mut(device_id) else {
             return Ok(());
         };
-        if let Some((port, passcode, session_id, gen)) = session.stop_and_take_end_notification().await {
-            send_session_end(port, &passcode, &session_id, gen, true).await;
+        if let Some(notification) = session.stop_and_take_end_notification().await {
+            notification.send().await;
         }
         let kill_error = session.start_kill().err();
         session.finish_stopping(tokio::time::Instant::now() + STOP_TIMEOUT, kill_error).await?;
@@ -246,11 +270,11 @@ pub async fn shutdown_all_sessions(state: &Arc<Mutex<SessionManager>>) -> Result
     let mut manager = state.lock().await;
     let mut notifications = JoinSet::new();
     for session in manager.sessions.values_mut() {
-        if let Some((port, passcode, session_id, gen)) = session.stop_and_take_end_notification().await {
-            notifications.spawn(async move { send_session_end(port, &passcode, &session_id, gen, true).await });
+        if let Some(notification) = session.stop_and_take_end_notification().await {
+            notifications.spawn(notification.send());
         }
     }
-    let _ = tokio::time::timeout(SESSION_END_TIMEOUT * 2, async {
+    let _ = tokio::time::timeout(SESSION_END_TIMEOUT * 3, async {
         while notifications.join_next().await.is_some() {}
     }).await;
     notifications.abort_all();
@@ -301,7 +325,7 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
     }
 }
 
-async fn send_host_action_status_json(
+async fn request_host_action(
     port: u16,
     passcode: &str,
     session_id: &str,
@@ -323,8 +347,19 @@ async fn send_host_action_status_json(
     if !status.is_success() {
         return (Some(status.as_u16()), None);
     }
-    let body = resp.json::<Value>().await.ok().filter(|body| body["ok"].as_bool() == Some(true));
+    let body = resp.json::<Value>().await.ok();
     (Some(status.as_u16()), body)
+}
+
+async fn send_host_action_status_json(
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    action: &str,
+    timeout: Duration,
+) -> (Option<u16>, Option<Value>) {
+    let (status, body) = request_host_action(port, passcode, session_id, action, timeout).await;
+    (status, body.filter(|body| body["ok"].as_bool() == Some(true)))
 }
 
 async fn send_host_action_json(
@@ -684,7 +719,10 @@ pub async fn connect_to_remote(
             session_state, device_id, generation, fwd_hs, passcode, &session_id, &mut cancel_rx,
         ).await?;
         // Publish cleanup before any further await so stopping can notify through the live tunnel.
-        let _ = pending_end_tx.send((fwd_hs, passcode.to_owned(), session_id.clone(), 0));
+        let _ = pending_end_tx.send(SessionEndNotification {
+            port: fwd_hs, passcode: passcode.to_owned(), session_id: session_id.clone(),
+            privacy_gen: 0, vdd_needs_exit: false,
+        });
         let expected_sha256: [u8; 32] = hex::decode(hs.cert_sha256.trim())
             .map_err(|_| "远端证书指纹格式无效".to_string())?
             .try_into()
@@ -706,6 +744,7 @@ pub async fn connect_to_remote(
         };
         let window_token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
         let last_privacy_gen = Arc::new(AtomicU64::new(0));
+        let vdd_needs_exit = Arc::new(AtomicBool::new(false));
         let meta = Arc::new(SessionProxyMeta {
             device_id: device_id.to_owned(),
             generation,
@@ -725,12 +764,16 @@ pub async fn connect_to_remote(
                 "rawStreamSettings": cfg.stream_settings,
                 "certSha256": hex::encode(expected_sha256),
                 "defaultPrivacyMode": cfg.default_privacy_mode || hs.default_privacy_mode,
+                "virtualDisplayReady": hs.virtual_display_ready,
+                "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
                 "origin": format!("http://localhost:{local_port}"),
                 "windowToken": window_token,
             }),
             window_token,
             last_privacy_gen: Arc::clone(&last_privacy_gen),
+            vdd_action_lock: Mutex::new(()),
+            vdd_needs_exit: Arc::clone(&vdd_needs_exit),
             session_id: session_id.clone(),
             session_state: Arc::clone(session_state),
             host_state: Arc::clone(host_state),
@@ -782,6 +825,7 @@ pub async fn connect_to_remote(
             end_lock_meta: (fwd_hs, passcode.to_owned()),
             end_notified: AtomicBool::new(false),
             last_privacy_gen,
+            vdd_needs_exit,
             session_id,
         };
         Ok((hs, label, local_url))
@@ -1016,9 +1060,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
   const {{ safePin, hostName }} = ctx;
 
-  function postWindowAction(action, fields = {{}}) {{
+  function postWindowAction(action, fields = {{}}, keepalive = false) {{
     return fetch("/__homelook__/window", {{
       method: "POST",
+      keepalive,
       headers: {{ "Content-Type": "application/json", "X-HomeLook-Window": ctx.windowToken }},
       body: JSON.stringify({{ ...fields, action, windowLabel: ctx.windowLabel }})
     }}).then(r => r.json()).catch(() => null);
@@ -1030,16 +1075,24 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     return splitOpen;
   }}
 
+  const vddNamePattern = /mtt1337|vdd\s+by\s+mtt|moonlightweb\s+virtual|mttvdd/i;
+
+  function displayNameText(model, name) {{
+    return [name, model?.displayName, model?.name, model?.device?.model, model?.device?.key]
+      .filter(Boolean).join(" ");
+  }}
+
   function isVirtualDisplay(model, id, name) {{
     if (typeof model?.device?.screen === "string" || model?.isHostApp || model?.is_host_app || model?.hostApp) return false;
-    const text = [name, model?.displayName, model?.name, model?.device?.model, model?.device?.key]
-      .filter(Boolean).join(" ");
+    const text = displayNameText(model, name);
     return String(id) === "1000"
+      || model?.isVirtualDisplay === true
       || model?.isMadeForStream === true
       || model?.device?.display === "virtual"
       || model?.device?.virtual === true
       || model?.device?.key === "moonlightweb-virtual-display"
-      || /moonlightweb\s+virtual|vdd\s+by\s+mtt|mtt1337|mttvdd|idddesk|iddesk|iddsample|iddcx|parsecvda|amyuni|gameviewer|virtual[\s_-]*(desktop|display|monitor|screen|adapter|driver)|虚拟(?:桌面|显示器|屏幕|屏)|串流专属/i.test(text);
+      || vddNamePattern.test(text)
+      || /idddesk|iddesk|iddsample|iddcx|parsecvda|amyuni|gameviewer|virtual[\s_-]*(desktop|display|monitor|screen|adapter|driver)|虚拟(?:桌面|显示器|屏幕|屏)|串流专属/i.test(text);
   }}
 
   function isAppModelVirtual(model) {{
@@ -1148,6 +1201,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
         <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-lock">锁屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-clip">剪贴板</button>
@@ -1219,6 +1273,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     }}
 
     const privacyButton = document.getElementById("hl-cap-privacy");
+    const vddButton = document.getElementById("hl-cap-vdd");
+    const vddAvailable = Boolean(ctx.virtualDisplayReady) && !isSplitWindow;
+    vddButton.style.display = vddAvailable ? "inline-flex" : "none";
     const splitButton = document.getElementById("hl-cap-split");
     const permBanner = document.getElementById("hl-perm-banner");
     const toast = document.getElementById("hl-toast");
@@ -1320,6 +1377,13 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let launchEpoch = 0;
     let lastLaunchEpoch = 0;
     let pendingSwitch = null;
+    const vddDiscoveryTimeout = 26000;
+    let vddState = "off";
+    const vddBusy = () => vddState === "entering" || vddState === "exiting";
+    let defaultVddPending = vddAvailable && ctx.defaultVirtualDisplay === true;
+    let previousPhysicalDisplayId = null;
+    let vddTransition = null;
+    let vddCleanup = null;
     const guardedApps = new WeakSet();
     const scaledViews = new WeakSet();
     let draftStreamSettings = ctx.rawStreamSettings || {{}};
@@ -1381,7 +1445,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         key !== "scale_mode" && nextSettings[key] !== draftStreamSettings[key]);
       if (!coreChanged && nextSettings.scale_mode === displayScale) return closePopover();
       const app = window.__HOMELOOK_APP__;
-      if (coreChanged && (!canSwitch(app) || openingSplit)) return showToast("请在画面稳定后重试");
+      if (coreChanged && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
 
       const previousScale = displayScale;
       applyButton.disabled = true;
@@ -1515,6 +1579,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     function refreshScreenButton() {{
       const btn = document.getElementById("hl-cap-screen");
       if (!btn) return;
+      btn.disabled = vddState !== "off";
       const physicals = physicalDisplaysOf();
       const activeCard = cachedDisplays[currentDisplayIdx];
       const rawIdx = physicals.findIndex(card => card.id === activeCard?.id);
@@ -1596,6 +1661,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           return seamless.call(this, index);
         }};
       }}
+      const screenChanged = app._onClientScreenChanged;
+      if (typeof screenChanged === "function") {{
+        app._onClientScreenChanged = function(...args) {{
+          if (vddState === "off") return screenChanged.apply(this, args);
+        }};
+      }}
       const restore = app._restoreLiveQuality;
       if (typeof restore === "function") {{
         app._restoreLiveQuality = function(...args) {{
@@ -1668,6 +1739,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         stopForRecovery(app);
         return;
       }}
+      if (vddState === "entering") return failVirtualDisplay(app, vddTransition);
+      if (vddState === "active" && cachedDisplays[currentDisplayIdx]?.virtual) return exitVirtualDisplay(app);
       const latest = queryDisplayCards(app);
       const physicalStillPresent = latest.length === 0 || latest.some(card => !card.virtual);
       const cards = physicalStillPresent
@@ -1681,6 +1754,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         queuedDisplayId = next.id;
         showVeil("正在开启桌面画面", next.label, false);
       }} else {{
+        disconnectVirtualDisplay();
         stopWatchdog();
         showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
       }}
@@ -1715,7 +1789,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         }});
         return;
       }}
-      if (app.state === "streaming" && typeof app._relaunchTransport === "function" && nextModel) {{
+      if (app.state === "streaming" && !app._relaunching && typeof app._relaunchTransport === "function" && nextModel) {{
         pendingSwitch = null;
         switchingScreen = true;
         launchAttemptAt = relaunchStartedAt = Date.now();
@@ -1724,7 +1798,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         applyLaunchOverrides();
         scheduleTick();
         showToast("正在切换至 " + nextCard.label);
-        void app._relaunchTransport(index);
+        void Promise.resolve(app._relaunchTransport(index)).catch(() => {{}});
         return;
       }}
       switchingScreen = true;
@@ -1743,13 +1817,130 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }}
 
+    function setVddState(state) {{
+      vddState = state;
+      vddButton.disabled = vddBusy();
+      const pressed = state === "active" || state === "exiting";
+      vddButton.classList.toggle("is-active", pressed);
+      vddButton.setAttribute("aria-pressed", String(pressed));
+      refreshScreenButton();
+    }}
+
+    function releaseVirtualDisplay() {{
+      if (vddCleanup) return vddCleanup;
+      const needsExit = vddState === "active" || vddState === "exiting" || vddTransition?.requested;
+      clearTimeout(vddTransition?.timeout);
+      vddTransition = null;
+      setVddState(needsExit ? "exiting" : "off");
+      if (!needsExit) return;
+      vddCleanup = postWindowAction("vdd_exit", {{}}, true).then(result => {{
+        if (result?.ok === true) {{
+          setVddState("off");
+        }} else {{
+          setVddState("active");
+          showToast("虚拟屏退出未确认，请点击重试");
+        }}
+      }}).finally(() => {{ vddCleanup = null; }});
+      return vddCleanup;
+    }}
+
+    function switchVddStream(app, cards, display) {{
+      if (vddTransition) {{
+        vddTransition.displayId = display.id;
+        vddTransition.view = app.streamView;
+      }}
+      cachedDisplays = cards;
+      fastSwitchDisplay(app, display, true);
+    }}
+
+    function restorePhysicalDisplay(app) {{
+      const latest = queryDisplayCards(app);
+      const cards = physicalDisplaysOf(latest).length ? latest : cachedDisplays;
+      const physicals = physicalDisplaysOf(cards);
+      const display = physicals.find(card => card.id === previousPhysicalDisplayId) || physicals[0];
+      if (display) switchVddStream(app, cards, display);
+      return Boolean(display);
+    }}
+
+    function failVirtualDisplay(app, transition, rejected = false) {{
+      if (transition !== vddTransition) return;
+      void releaseVirtualDisplay();
+      if (transition.displayId) restorePhysicalDisplay(app);
+      showToast(rejected ? "无法开启虚拟屏，已保留物理屏" : "虚拟屏启动超时，已保留物理屏");
+    }}
+
+    async function enterVirtualDisplay(app) {{
+      if (!vddAvailable || vddState !== "off" || vddCleanup || openingSplit || !canSwitch(app)) return;
+      defaultVddPending = false;
+      const transition = vddTransition = {{}};
+      setVddState("entering");
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (vddTransition !== transition) return;
+      transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), vddDiscoveryTimeout);
+      const ratio = window.devicePixelRatio || 1;
+      const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
+      const width = evenClamped(window.innerWidth, 1280, 3840);
+      const height = evenClamped(window.innerHeight, 720, 2400);
+      const streamFps = Number(app._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
+      const fps = Math.max(30, Math.min(120, Math.round(streamFps)));
+      try {{
+        transition.requested = true;
+        const result = await postWindowAction(`vdd_enter:${{width}}x${{height}}@${{fps}}`);
+        if (result?.ok !== true) return failVirtualDisplay(app, transition, result?.ok === false);
+        while (vddTransition === transition) {{
+          const entry = await app.hostListView?._refreshApps?.(nativeHostUuid);
+          if (vddTransition !== transition) return;
+          const cards = queryDisplayCards(app);
+          const models = new Map((entry?.fromCache === true ? [] : entry?.apps ?? [])
+            .map(model => [String(model.id), model]));
+          // The built-in virtual display card can be present before the VDD lease starts.
+          const display = cards.find(card => card.virtual && card.id !== "1000" && models.has(card.id)
+            && vddNamePattern.test(displayNameText(models.get(card.id), card.label)));
+          if (display && canSwitch(app)) {{
+            const current = cachedDisplays[currentDisplayIdx];
+            previousPhysicalDisplayId = current && !current.virtual ? current.id : physicalDisplaysOf(cards)[0]?.id;
+            clearTimeout(transition.timeout);
+            transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), connectTimeout);
+            switchVddStream(app, cards, display);
+            return;
+          }}
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }}
+      }} catch (_) {{
+        failVirtualDisplay(app, transition);
+      }}
+    }}
+
+    function exitVirtualDisplay(app) {{
+      if (vddState !== "active" || closingSent) return;
+      if (!cachedDisplays[currentDisplayIdx]?.virtual) return releaseVirtualDisplay();
+      setVddState("exiting");
+      vddTransition = {{}};
+      if (!restorePhysicalDisplay(app)) return releaseVirtualDisplay();
+      vddTransition.timeout = setTimeout(releaseVirtualDisplay, connectTimeout);
+    }}
+
+    function disconnectVirtualDisplay() {{
+      defaultVddPending = false;
+      if (vddState !== "off") void releaseVirtualDisplay();
+    }}
+
+    setVddState("off");
+    vddButton.onclick = () => {{
+      const app = window.__HOMELOOK_APP__;
+      if (vddState === "active") return exitVirtualDisplay(app);
+      return enterVirtualDisplay(app);
+    }};
+    window.addEventListener("pagehide", disconnectVirtualDisplay);
+    window.addEventListener("beforeunload", disconnectVirtualDisplay);
+
     async function switchDisplay() {{
       const app = window.__HOMELOOK_APP__;
       const physicals = physicalDisplaysOf();
-      if (!canSwitch(app) || physicals.length < 2 || openingSplit) return;
+      if (!canSwitch(app) || physicals.length < 2 || openingSplit || vddState !== "off") return;
       if (splitOpen) await refreshSplitStatus();
       const nextPhysicals = physicalDisplaysOf();
-      if (!canSwitch(app) || openingSplit || nextPhysicals.length < 2) return;
+      if (!canSwitch(app) || openingSplit || nextPhysicals.length < 2 || vddState !== "off") return;
       const activeCard = cachedDisplays[currentDisplayIdx];
       const rawIdx = nextPhysicals.findIndex(card => card.id === activeCard?.id);
       const physIdx = rawIdx >= 0 ? rawIdx : 0;
@@ -1761,7 +1952,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const app = window.__HOMELOOK_APP__;
       if (!(ctx.controllerMonitors >= 2)) return showToast("控制端仅有一台显示器，无法开启分屏");
       const physicals = physicalDisplaysOf();
-      if (isSplitWindow || openingSplit || !canSwitch(app) || physicals.length < 2) return;
+      if (isSplitWindow || openingSplit || !canSwitch(app) || physicals.length < 2 || vddBusy()) return;
       openingSplit = true;
       try {{
         await refreshSplitStatus();
@@ -1869,7 +2060,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     function refreshViewport() {{
       const app = window.__HOMELOOK_APP__;
       app?.streamView?._invalidateMediaRect?.();
-      app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
+      if (vddState === "off") app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
     }}
     function applyPrivacyStatus(state, privacySeq) {{
       if (closingSent || privacySeq !== clientPrivacySeq || !privacyModeActive || privacyChanging) return;
@@ -1947,6 +2138,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       switchingScreen = false;
       everStreamed = true;
       closingSent = true;
+      disconnectVirtualDisplay();
       stopWatchdog();
       showVeil("正在断开连接", "", false);
       const app = window.__HOMELOOK_APP__;
@@ -2055,6 +2247,17 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         streamViewEnteredAt = now;
         viewConnectedAt = viewGapStartedAt = relaunchStartedAt = reconnectViewCount = 0;
         hideVeil();
+        if (vddTransition?.displayId && vddTransition.displayId === cachedDisplays[currentDisplayIdx]?.id
+            && view !== vddTransition.view) {{
+          if (vddState === "entering") {{
+            clearTimeout(vddTransition.timeout);
+            vddTransition = null;
+            setVddState("active");
+          }} else if (vddState === "exiting") {{
+            void releaseVirtualDisplay();
+          }}
+        }}
+        if (defaultVddPending) void enterVirtualDisplay(app);
         return;
       }}
 
@@ -2108,6 +2311,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         if (streamEndedInDisplayList) {{
           if (!closingSent) {{
             closingSent = true;
+            disconnectVirtualDisplay();
             stopWatchdog();
             showVeil("远控已结束", "", false);
             void postWindowAction("close");
@@ -2618,6 +2822,13 @@ async fn handle_window_control_action(
     body: &Value,
 ) -> Value {
     let action = body["action"].as_str().unwrap_or_default();
+    let vdd_enter = valid_vdd_enter_action(action);
+    let vdd_action = vdd_enter || action == "vdd_exit";
+    let _vdd_action_guard = if vdd_action {
+        Some(meta.vdd_action_lock.lock().await)
+    } else {
+        None
+    };
     let controller_monitors = if matches!(action, "window_state" | "toggle_fullscreen" | "open_split") {
         controller_monitor_count(app).await
     } else {
@@ -2631,7 +2842,7 @@ async fn handle_window_control_action(
         }) = manager.session_mut(&meta.device_id, meta.generation) else {
             return json!({ "ok": false });
         };
-        if win_label == primary_window.label() {
+        let window = if win_label == primary_window.label() {
             match action {
                 "split_status" => return json!({ "ok": true, "open": !split_windows.is_empty() }),
                 "open_split" => {
@@ -2675,9 +2886,29 @@ async fn handle_window_control_action(
             (window.clone(), true)
         } else {
             return json!({ "ok": false });
+        };
+        if vdd_action && (window.1 || meta.stream_context["virtualDisplayReady"].as_bool() != Some(true)) {
+            return json!({ "ok": false });
         }
+        // Record the lease request before close_session can tear down the proxy.
+        if vdd_enter {
+            meta.vdd_needs_exit.store(true, Ordering::Release);
+        }
+        window
     };
     match action {
+        _ if vdd_action => {
+            let timeout = Duration::from_secs(if vdd_enter { 26 } else { 12 });
+            let (_, result) = request_host_action(
+                meta.fwd_hs, &meta.passcode, &meta.session_id, action, timeout,
+            ).await;
+            let ok = result.as_ref().and_then(|body| body["ok"].as_bool());
+            // An enter failure can leave a lease that still needs to be released.
+            if !vdd_enter && ok == Some(true) {
+                meta.vdd_needs_exit.store(false, Ordering::Release);
+            }
+            result.unwrap_or(Value::Null)
+        }
         "window_state" => {
             let status = if !is_split && body["includeCurtain"].as_bool() == Some(true) {
                 send_host_action_json(
@@ -2802,6 +3033,19 @@ async fn handle_window_control_action(
         },
         _ => json!({ "ok": false }),
     }
+}
+
+fn valid_vdd_enter_action(action: &str) -> bool {
+    let Some((size, fps)) = action.strip_prefix("vdd_enter:").and_then(|mode| mode.split_once('@')) else {
+        return false;
+    };
+    let Some((width, height)) = size.split_once('x') else { return false };
+    let in_range = |value: &str, min, max, even| {
+        value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|value| {
+            (min..=max).contains(&value) && (!even || value % 2 == 0)
+        })
+    };
+    in_range(width, 1280, 3840, true) && in_range(height, 720, 2400, true) && in_range(fps, 30, 120, false)
 }
 
 #[cfg(windows)]
@@ -3510,7 +3754,7 @@ function setup({
   storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
-  const launches = [], actions = [], stopped = [];
+  const launches = [], actions = [], stopped = [], keepaliveActions = [];
   let now = 1;
   let nextTimer = 0;
   let mockPrivacyGen = 0;
@@ -3659,6 +3903,7 @@ function setup({
       }
       const data = JSON.parse(opts.body);
       actions.push(data.action);
+      if (opts.keepalive) keepaliveActions.push(data.action);
       requests.push(data);
       return Promise.resolve({ json: async () => onAction?.(data) ?? defaultAction(data) });
     }
@@ -3666,9 +3911,10 @@ function setup({
   vm.runInContext(initScript, sandbox);
 
   return {
-    app, window, body, launches, actions, requests, delays, elements, element, stopped, storage,
+    app, window, body, launches, actions, requests, delays, elements, element, stopped, storage, keepaliveActions,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
     resize: () => listeners.get("resize")(),
+    emit: name => listeners.get(name)(),
     changePixelRatio(ratio) {
       const query = "(resolution: " + window.devicePixelRatio + "dppx)";
       window.devicePixelRatio = ratio;
@@ -4082,6 +4328,267 @@ async function checkCurtainPrivacy() {
   assert.deepEqual(fallback.launches, ["1", "3"]);
 }
 
+async function checkVirtualDisplay() {
+  const nativeHost = "moonlightweb-native-host";
+  const builtIn = { id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true };
+  const gameViewer = { id: 6, name: "GameViewer Virtual Display" };
+  const mtt = { id: 7, name: "VDD by MTT", device: { model: "VDD by MTT" } };
+  const enterAction = "vdd_enter:3024x1964@120";
+  const failureToast = "虚拟屏启动超时，已保留物理屏";
+  const retryToast = "虚拟屏退出未确认，请点击重试";
+  const vddActions = sim => sim.actions.filter(action => action.startsWith("vdd_"));
+
+  function streaming({
+    context, search, onAction, existingDisplays = [gameViewer], discoveredDisplay = mtt, frameReady = () => true
+  } = {}) {
+    const apps = [models[1], models[3], builtIn, ...existingDisplays];
+    const sim = setup({
+      context: { virtualDisplayReady: true, controllerOs: "macos", ...context }, search, onAction,
+      appCards: [physical, secondPhysical], hostCards: [physical, secondPhysical], apps,
+      launch(app, id) {
+        app._lastStreamHost = { uuid: nativeHost };
+        app._lastStreamApp = apps.find(model => String(model.id) === id);
+        app._lastStreamingSettings = { stream_fps: 144 };
+        app._startStreamView({ _firstFrameRendered: true });
+      }
+    });
+    const switches = [];
+    let refreshes = 0;
+    let redraws = 0;
+    sim.window.innerWidth = 1512;
+    sim.window.innerHeight = 982;
+    sim.changePixelRatio(2);
+    sim.app._onClientScreenChanged = () => assert.fail("viewport changes relaunched an enabled VDD");
+    sim.app.hostListView._refreshApps = async uuid => {
+      assert.equal(uuid, nativeHost);
+      const refreshed = { apps: discoveredDisplay && ++refreshes > 1
+        ? [...apps.filter(model => model.id !== discoveredDisplay.id), discoveredDisplay] : apps };
+      sim.app.hostListView.appsByHost[uuid] = refreshed;
+      return refreshed;
+    };
+    sim.app._dualSupported = false;
+    sim.app._relaunchTransport = function() {
+      const id = this._lastStreamApp.id;
+      switches.push(id);
+      this._startStreamView({
+        _firstFrameRendered: frameReady(id), _invalidateMediaRect: () => redraws++
+      });
+    };
+    return { ...sim, switches, redraws: () => redraws, button: sim.elements.get("hl-cap-vdd") };
+  }
+
+  for (const options of [
+    { context: { virtualDisplayReady: false, defaultVirtualDisplay: true } },
+    { context: { defaultVirtualDisplay: true }, search: "?hl_display=3&hl_slot=1" }
+  ]) {
+    const hidden = streaming(options);
+    assert.equal(hidden.button.style.display, "none");
+    await hidden.runTo(2000);
+    assert.deepEqual(vddActions(hidden), []);
+  }
+
+  let physicalFrameReady = true;
+  const exitReply = deferred();
+  let exitAttempts = 0;
+  const mac = streaming({
+    frameReady: id => id === mtt.id || physicalFrameReady,
+    onAction: ({ action }) => action === "vdd_exit" && ++exitAttempts === 1 ? exitReply.promise : undefined
+  });
+  assert.equal(mac.button.style.display, "inline-flex");
+  await mac.runTo(500);
+  assert.deepEqual(vddActions(mac), []);
+  await mac.elements.get("hl-cap-screen").onclick();
+  await mac.runTo(700);
+  mac.window.innerHeight = 950;
+  const entering = mac.button.onclick();
+  await mac.runTo(900);
+  mac.window.innerHeight = 982;
+  mac.resize();
+  await mac.button.onclick();
+  await mac.runTo(1049);
+  assert.deepEqual(vddActions(mac), []);
+  await mac.runTo(1500);
+  await entering;
+  assert.deepEqual(vddActions(mac), [enterAction]);
+  assert.deepEqual(mac.switches, [3, mtt.id]);
+  assert.equal(mac.button.attributes.get("aria-pressed"), "true");
+  assert.equal(mac.elements.get("hl-cap-privacy").attributes.get("aria-pressed"), "false");
+
+  const redrawsBeforeNotch = mac.redraws();
+  mac.window.innerHeight = 949;
+  mac.resize();
+  await mac.runTo(1700);
+  mac.changePixelRatio(1);
+  await mac.runTo(1850);
+  assert.equal(mac.redraws() - redrawsBeforeNotch, 2);
+  assert.deepEqual(vddActions(mac), [enterAction]);
+  await mac.elements.get("hl-cap-privacy").onclick();
+  assert.equal(mac.button.attributes.get("aria-pressed"), "true");
+  physicalFrameReady = false;
+  mac.button.onclick();
+  assert.deepEqual(mac.switches, [3, mtt.id, 3]);
+  await mac.runTo(14500);
+  assert.deepEqual(vddActions(mac), [enterAction]);
+  mac.app.streamView._firstFrameRendered = true;
+  await mac.runTo(14800);
+  assert.deepEqual(vddActions(mac), [enterAction, "vdd_exit"]);
+  assert.equal(mac.button.attributes.get("aria-pressed"), "true");
+  assert.equal(mac.button.disabled, true);
+  exitReply.resolve({ ok: false });
+  await new Promise(setImmediate);
+  assert.equal(mac.button.attributes.get("aria-pressed"), "true");
+  assert.equal(mac.button.disabled, false);
+  assert.equal(mac.app._lastStreamApp.id, 3);
+  assert.equal(mac.elements.get("hl-toast").textContent, retryToast);
+  await mac.button.onclick();
+  assert.deepEqual(mac.switches, [3, mtt.id, 3]);
+  assert.deepEqual(vddActions(mac), [enterAction, "vdd_exit", "vdd_exit"]);
+  assert.equal(mac.button.attributes.get("aria-pressed"), "false");
+  assert.equal(mac.elements.get("hl-cap-privacy").attributes.get("aria-pressed"), "true");
+
+  const available = streaming({ existingDisplays: [gameViewer, mtt], discoveredDisplay: null });
+  await available.runTo(500);
+  void available.button.onclick();
+  await available.runTo(1500);
+  assert.deepEqual(available.switches, [mtt.id]);
+  assert.equal(available.button.attributes.get("aria-pressed"), "true");
+
+  const delayedActivation = deferred();
+  const delayed = streaming({
+    onAction: ({ action }) => action === enterAction ? delayedActivation.promise : undefined
+  });
+  await delayed.runTo(500);
+  void delayed.button.onclick();
+  await delayed.runTo(24850);
+  assert.deepEqual(vddActions(delayed), [enterAction]);
+  delayedActivation.resolve({ ok: true });
+  await new Promise(setImmediate);
+  await delayed.runTo(26000);
+  assert.deepEqual(vddActions(delayed), [enterAction]);
+  assert.deepEqual(delayed.switches, [mtt.id]);
+  assert.equal(delayed.button.attributes.get("aria-pressed"), "true");
+
+  const refused = streaming({ onAction: ({ action }) => action.startsWith("vdd_enter:") ? { ok: false } : undefined });
+  await refused.runTo(500);
+  refused.window.innerWidth = 2001;
+  refused.window.innerHeight = 351;
+  void refused.button.onclick();
+  await refused.runTo(900);
+  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@120", "vdd_exit"]);
+  assert.deepEqual(refused.switches, []);
+  assert.equal(refused.button.disabled, false);
+  assert.equal(refused.button.attributes.get("aria-pressed"), "false");
+  assert.equal(refused.elements.get("hl-toast").textContent, "无法开启虚拟屏，已保留物理屏");
+  const screenButton = refused.elements.get("hl-cap-screen");
+  assert.equal(screenButton.disabled, false);
+  await screenButton.onclick();
+  assert.deepEqual(refused.switches, [3]);
+  refused.emit("pagehide");
+  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@120", "vdd_exit"]);
+
+  const cancelled = streaming();
+  await cancelled.runTo(500);
+  void cancelled.button.onclick();
+  cancelled.emit("pagehide");
+  await cancelled.runTo(900);
+  assert.deepEqual(vddActions(cancelled), []);
+  assert.equal(cancelled.button.attributes.get("aria-pressed"), "false");
+
+  for (const failedReply of [{ ok: false }, null]) {
+    let exitAttempts = 0;
+    const unconfirmed = streaming({
+      onAction({ action }) {
+        if (action === enterAction || (action === "vdd_exit" && ++exitAttempts === 1)) {
+          return Promise.resolve(failedReply);
+        }
+      }
+    });
+    await unconfirmed.runTo(500);
+    void unconfirmed.button.onclick();
+    await unconfirmed.runTo(900);
+    assert.deepEqual(vddActions(unconfirmed), [enterAction, "vdd_exit"]);
+    assert.equal(unconfirmed.button.disabled, false);
+    assert.equal(unconfirmed.button.attributes.get("aria-pressed"), "true");
+    assert.equal(unconfirmed.elements.get("hl-toast").textContent, retryToast);
+    await unconfirmed.button.onclick();
+    assert.deepEqual(vddActions(unconfirmed), [enterAction, "vdd_exit", "vdd_exit"]);
+    assert.deepEqual(unconfirmed.switches, []);
+    assert.equal(unconfirmed.button.attributes.get("aria-pressed"), "false");
+    assert.equal(unconfirmed.elements.get("hl-cap-screen").disabled, false);
+  }
+
+  const hostReply = deferred();
+  const newVirtual = { id: 8, name: "Display 8", isVirtualDisplay: true };
+  for (const options of [
+    { onAction: ({ action }) => action.startsWith("vdd_enter:") ? hostReply.promise : undefined },
+    { discoveredDisplay: null },
+    { discoveredDisplay: newVirtual }
+  ]) {
+    const stalled = streaming(options);
+    await stalled.runTo(500);
+    void stalled.button.onclick();
+    await stalled.runTo(26849);
+    assert.deepEqual(vddActions(stalled), [enterAction]);
+    await stalled.runTo(26850);
+    assert.deepEqual(vddActions(stalled), [enterAction, "vdd_exit"]);
+    assert.equal(stalled.button.disabled, false);
+    assert.equal(stalled.button.attributes.get("aria-pressed"), "false");
+    assert.equal(stalled.app._lastStreamApp.id, 1);
+    assert.equal(stalled.elements.get("hl-toast").textContent, failureToast);
+    assert.deepEqual(stalled.switches, []);
+    if (options.onAction) {
+      hostReply.resolve({ ok: true });
+      await stalled.runTo(27500);
+      assert.deepEqual(stalled.switches, []);
+    }
+  }
+
+  for (const receivesFrame of [true, false]) {
+    const slow = streaming({ frameReady: id => id !== mtt.id });
+    await slow.runTo(500);
+    void slow.button.onclick();
+    await slow.runTo(receivesFrame ? 25000 : 26099);
+    assert.deepEqual(slow.switches, [mtt.id]);
+    assert.deepEqual(vddActions(slow), [enterAction]);
+    assert.equal(slow.button.disabled, true);
+    if (receivesFrame) {
+      slow.app.streamView._firstFrameRendered = true;
+      await slow.runTo(26400);
+      assert.deepEqual(slow.switches, [mtt.id]);
+      assert.deepEqual(vddActions(slow), [enterAction]);
+      assert.equal(slow.button.attributes.get("aria-pressed"), "true");
+    } else {
+      await slow.runTo(26100);
+      assert.deepEqual(slow.switches, [mtt.id, 1]);
+      assert.deepEqual(vddActions(slow), [enterAction, "vdd_exit"]);
+      assert.equal(slow.button.attributes.get("aria-pressed"), "false");
+      assert.equal(slow.elements.get("hl-toast").textContent, failureToast);
+    }
+  }
+
+  for (const disconnect of ["quit", "app_list", "pagehide", "beforeunload"]) {
+    const automatic = streaming({ context: { defaultVirtualDisplay: true } });
+    await automatic.runTo(500);
+    assert.deepEqual(vddActions(automatic), []);
+    await automatic.runTo(1500);
+    assert.deepEqual(vddActions(automatic), [enterAction]);
+    assert.equal(automatic.button.attributes.get("aria-pressed"), "true");
+    if (disconnect === "quit") await automatic.elements.get("hl-cap-quit").onclick();
+    else if (disconnect === "app_list") {
+      automatic.app.transition("app_list");
+      automatic.app.streamView = null;
+      await automatic.runTo(2800);
+    } else automatic.emit(disconnect);
+    automatic.emit("beforeunload");
+    automatic.emit("pagehide");
+    assert.deepEqual(vddActions(automatic), [enterAction, "vdd_exit"]);
+    assert.deepEqual(automatic.keepaliveActions, ["vdd_exit"]);
+    if (automatic.actions.includes("close")) {
+      assert.ok(automatic.actions.indexOf("vdd_exit") < automatic.actions.indexOf("close"));
+    }
+  }
+}
+
 async function checkWindowState() {
   const mac = setup({ context: { controllerOs: "macos" } });
   await mac.runTo(300);
@@ -4357,7 +4864,7 @@ let simulationCompleted = false;
 process.once("beforeExit", () => {
   if (!process.exitCode) assert.ok(simulationCompleted, "display simulation did not finish");
 });
-run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkWindowState)
+run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDisplay).then(checkWindowState)
   .then(checkPrivacyAcknowledgement).then(checkStreamSettings)
   .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });
@@ -4549,7 +5056,10 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
 
         let host = async {
             assert!(cancel_rx.await.is_err());
-            pending_end_tx.send((port, "passcode".into(), "test-session".into(), 0)).unwrap();
+            assert!(pending_end_tx.send(SessionEndNotification {
+                port, passcode: "passcode".into(), session_id: "test-session".into(),
+                privacy_gen: 0, vdd_needs_exit: false,
+            }).is_ok());
             for (status, body) in [("503 Service Unavailable", ""), ("200 OK", r#"{"ok":true}"#)] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);

@@ -72,6 +72,11 @@ jobs:
 
           Get-ChildItem -Recurse "src-tauri/resources/bin" | Select-Object FullName, Length
 
+      - name: Build HomeLook VDD Service
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --bin homelook-vdd-service
+          Copy-Item "src-tauri/target/release/homelook-vdd-service.exe" -Destination "src-tauri/resources/bin/homelook-vdd-service.exe" -Force
+
       - name: Build Windows NSIS installer
         run: cargo tauri build --bundles nsis
 

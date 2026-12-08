@@ -3,6 +3,8 @@ use crate::protocol::{
     is_fake_ip, is_usable_public_ip, sanitize_bootstrap_peers, verify_handshake,
     verify_host_action, DEFAULT_BOOTSTRAP_PEERS,
 };
+use crate::vdd_protocol::{sanitize_dimensions, VddStatus, DEFAULT_LEASE_TTL_SECS};
+use hmac::{Hmac, Mac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -14,7 +16,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener as StdListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,6 +42,7 @@ const MAX_LIVE_SESSIONS: usize = 16;
 const MAX_ENDED_SESSIONS: usize = 32;
 const LIVE_SESSION_TTL: Duration = Duration::from_secs(90);
 const PRIVACY_ACTION_TIMEOUT: Duration = Duration::from_millis(3600);
+const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
 const APP_IDENTIFIER: &str = "io.homelook.app";
 
 fn local_hostname() -> String {
@@ -156,6 +159,8 @@ pub struct PersistedConfig {
     pub stream_settings: StreamSettings,
     pub auto_lock_on_disconnect: bool,
     pub default_privacy_mode: bool,
+    #[serde(default)]
+    pub default_virtual_display: bool,
     pub migrated_v023_defaults: bool,
 }
 
@@ -170,6 +175,7 @@ impl Default for PersistedConfig {
             stream_settings: StreamSettings::default(),
             auto_lock_on_disconnect: true,
             default_privacy_mode: false,
+            default_virtual_display: false,
             migrated_v023_defaults: false,
         }
     }
@@ -206,6 +212,8 @@ pub struct UiState {
     pub last_error: Option<String>,
     pub auto_lock_on_disconnect: bool,
     pub default_privacy_mode: bool,
+    pub default_virtual_display: bool,
+    pub autostart_enabled: bool,
     pub screen_recording_ok: bool,
     pub accessibility_ok: bool,
     pub virtual_display_supported: bool,
@@ -225,6 +233,8 @@ pub struct HandshakeResponse {
     pub virtual_display_ready: bool,
     #[serde(default)]
     pub default_privacy_mode: bool,
+    #[serde(default)]
+    pub default_virtual_display: bool,
 }
 
 fn default_true() -> bool {
@@ -251,6 +261,10 @@ pub struct HostManager {
     accessibility_ok: bool,
     virtual_display_supported: bool,
     virtual_display_installed: bool,
+    vdd_lease_id: Option<String>,
+    vdd_lease_owner_session: Option<String>,
+    vdd_heartbeat_cancel: Option<watch::Sender<bool>>,
+    vdd_pending_release: Option<String>,
     handshake_bound: bool,
     focus_token: String,
     last_issued_pin: Option<(String, Instant)>,
@@ -352,6 +366,10 @@ impl HostManager {
             accessibility_ok: !cfg!(target_os = "macos"),
             virtual_display_supported: false,
             virtual_display_installed: false,
+            vdd_lease_id: None,
+            vdd_lease_owner_session: None,
+            vdd_heartbeat_cancel: None,
+            vdd_pending_release: None,
             handshake_bound,
             focus_token,
             last_issued_pin: None,
@@ -407,6 +425,17 @@ impl HostManager {
             self.live_sessions.iter().any(|(sid, _)| sid == owner)
         });
         self.active_remote_session = self.live_sessions.last().map(|(sid, _)| sid.clone());
+        let vdd_owner_is_live = match self.vdd_lease_owner_session.as_deref() {
+            Some(owner) => self.live_sessions.iter().any(|(sid, _)| sid == owner),
+            None => self.legacy_session_seen_at.is_some(),
+        };
+        if self.vdd_lease_id.is_some() && !vdd_owner_is_live {
+            self.cancel_active_vdd_lease();
+        }
+    }
+
+    fn has_live_sessions(&self) -> bool {
+        !self.live_sessions.is_empty() || self.legacy_session_seen_at.is_some()
     }
 
     fn record_session_handshake(&mut self, req_session: Option<&str>) {
@@ -567,6 +596,8 @@ impl HostManager {
             last_error: self.last_error.clone(),
             auto_lock_on_disconnect: self.config.auto_lock_on_disconnect,
             default_privacy_mode: self.config.default_privacy_mode,
+            default_virtual_display: self.config.default_virtual_display,
+            autostart_enabled: crate::autostart::is_autostart_enabled(),
             screen_recording_ok: self.screen_recording_ok,
             accessibility_ok: self.accessibility_ok,
             virtual_display_supported: self.virtual_display_supported,
@@ -576,14 +607,69 @@ impl HostManager {
 
     fn apply_capabilities(&mut self, caps: HostCapabilities) -> bool {
         let changed = self.screen_recording_ok != caps.screen_recording_ok
-            || self.accessibility_ok != caps.accessibility_ok
-            || self.virtual_display_supported != caps.virtual_display_supported
-            || self.virtual_display_installed != caps.virtual_display_installed;
+            || self.accessibility_ok != caps.accessibility_ok;
         self.screen_recording_ok = caps.screen_recording_ok;
         self.accessibility_ok = caps.accessibility_ok;
-        self.virtual_display_supported = caps.virtual_display_supported;
-        self.virtual_display_installed = caps.virtual_display_installed;
+        if !crate::vdd_client::is_supported() {
+            let vdd_changed = self.set_vdd_capabilities(
+                caps.virtual_display_supported,
+                Some(caps.virtual_display_installed),
+            );
+            return changed || vdd_changed;
+        }
         changed
+    }
+
+    fn set_vdd_capabilities(&mut self, supported: bool, installed: Option<bool>) -> bool {
+        let installed = installed.unwrap_or(self.virtual_display_installed);
+        let changed = self.virtual_display_supported != supported
+            || self.virtual_display_installed != installed;
+        self.virtual_display_supported = supported;
+        self.virtual_display_installed = installed;
+        changed
+    }
+
+    fn has_vdd_lease(&self) -> bool {
+        self.vdd_lease_id.is_some() || self.vdd_pending_release.is_some()
+    }
+
+    fn authorized_vdd_session<'a>(
+        &'a self,
+        req_session: Option<&'a str>,
+    ) -> Result<Option<&'a str>, String> {
+        let caller = req_session.or(self.active_remote_session.as_deref());
+        if self.vdd_lease_id.is_some() && self.vdd_lease_owner_session.as_deref() != caller {
+            return Err("虚拟屏正被其他会话使用".into());
+        }
+        Ok(caller)
+    }
+
+    fn cancel_active_vdd_lease(&mut self) {
+        self.vdd_heartbeat_cancel.take();
+        self.vdd_lease_owner_session = None;
+        if let Some(lease_id) = self.vdd_lease_id.take() {
+            self.vdd_pending_release = Some(lease_id);
+        }
+    }
+
+    async fn release_active_vdd_lease(&mut self) -> Result<(), String> {
+        self.cancel_active_vdd_lease();
+        if let Some(lease_id) = self.vdd_pending_release.clone() {
+            tokio::task::spawn_blocking(move || crate::vdd_client::release(lease_id))
+                .await
+                .map_err(|error| error.to_string())??;
+            self.vdd_pending_release = None;
+        }
+        Ok(())
+    }
+
+    async fn restore_host_display(&mut self) -> Result<(), String> {
+        let release = self.release_active_vdd_lease().await;
+        if let Err(error) = &release {
+            eprintln!("释放虚拟显示器失败: {error}");
+        }
+        crate::native_ui::clear_privacy_curtain_sync();
+        release
     }
 
     fn update_permission_status(&mut self, health: NativeHealth) -> bool {
@@ -664,7 +750,9 @@ impl HostManager {
 
     pub fn stop_children_sync(&mut self) {
         self.request_shutdown();
-        crate::native_ui::clear_privacy_curtain_sync();
+        if !self.has_vdd_lease() {
+            crate::native_ui::clear_privacy_curtain_sync();
+        }
         let mut stopped = true;
         for slot in [&mut self.moonlight_child, &mut self.easytier_child] {
             if let Some(managed) = slot {
@@ -908,18 +996,20 @@ pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
 }
 
 pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettings) -> io::Result<()> {
-    let mut map: Map<String, Value> = std::fs::read_to_string(mw_cfg)
+    let map = std::fs::read_to_string(mw_cfg)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
+    let settings = build_moonlight_settings(map, stream_settings);
+    fs::write(mw_cfg, serde_json::to_vec_pretty(&settings)?)
+}
 
+fn build_moonlight_settings(mut map: Map<String, Value>, stream_settings: &StreamSettings) -> Value {
     map.insert("http_port".to_string(), json!(MOONLIGHT_HTTP_PORT));
     map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
     map.insert("setup_completed".to_string(), json!(true));
     map.insert("native_host_enabled".to_string(), json!(true));
-    map.insert("virtual_display_enabled".to_string(), json!(false));
-    map.insert("virtual_display_exclusive".to_string(), json!(false));
 
     // Strictly run MoonlightWeb as headless local core: disable public rendezvous, tray notices & telemetry
     map.insert("internet_access_enabled".to_string(), json!(false));
@@ -934,8 +1024,10 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     for (k, v) in stream_settings.to_moonlight_json() {
         map.insert(k, v);
     }
+    map.insert("virtual_display_enabled".to_string(), json!(false));
+    map.insert("virtual_display_exclusive".to_string(), json!(false));
 
-    fs::write(mw_cfg, serde_json::to_vec_pretty(&Value::Object(map))?)
+    Value::Object(map)
 }
 
 fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Result<Child, String> {
@@ -2188,9 +2280,6 @@ async fn child_running_fast(child: &Option<Arc<ManagedChild>>) -> bool {
 }
 
 async fn stop_children(state: &Arc<Mutex<HostManager>>, moonlight_only: bool) -> Result<(), String> {
-    if !moonlight_only {
-        crate::native_ui::clear_privacy_curtain_sync();
-    }
     invalidate_admin_key_cache();
     let (mw, et) = {
         let mgr = state.lock().await;
@@ -2339,7 +2428,23 @@ pub async fn probe_local_cert_sha256(port: u16) -> Result<String, String> {
     Ok(fp)
 }
 
+pub async fn refresh_vdd_capabilities(app: &AppHandle, host: &Arc<Mutex<HostManager>>) {
+    if !crate::vdd_client::is_supported() {
+        return;
+    }
+    let installed = tokio::task::spawn_blocking(crate::vdd_client::status)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|status| status.mttvdd_installed);
+    let mut mgr = host.lock().await;
+    if !mgr.shutting_down && mgr.set_vdd_capabilities(true, installed) {
+        let _ = app.emit("homelook://state", mgr.ui_state());
+    }
+}
+
 pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
+    refresh_vdd_capabilities(app, state).await;
     let generation = state.lock().await.lifecycle_generation;
     restart_generation(app, state, generation, false, false).await;
 }
@@ -2358,9 +2463,6 @@ pub async fn update_host(
         update(&mut mgr)?;
         mgr.invalidate_startup();
         let enabled = mgr.config.host_enabled;
-        if !enabled {
-            crate::native_ui::clear_privacy_curtain_sync();
-        }
         #[cfg(windows)]
         if sweep_disabled && !enabled {
             mgr.sweep_when_disabled = true;
@@ -2388,9 +2490,6 @@ async fn restart_generation(
             return;
         }
         let enabled = mgr.config.host_enabled;
-        if !enabled {
-            crate::native_ui::clear_privacy_curtain_sync();
-        }
         mgr.reset_status(if enabled { "starting" } else { "stopped" });
         let _ = app.emit("homelook://state", mgr.ui_state());
     }
@@ -2418,6 +2517,15 @@ async fn restart_processes(
         let mgr = state.lock().await;
         (mgr.config_snapshot(), mgr.easytier_ports, mgr.generation_changed.subscribe())
     };
+    if !moonlight_only {
+        let lock = state.lock().await.curtain_action_lock.clone();
+        let _curtain_action = lock.lock().await;
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return Ok(());
+        }
+        let _ = mgr.restore_host_display().await;
+    }
     stop_children(state, moonlight_only).await?;
 
     #[cfg(windows)]
@@ -2675,10 +2783,14 @@ pub async fn apply_security_settings(
     state: &Arc<Mutex<HostManager>>,
     auto_lock_on_disconnect: bool,
     default_privacy_mode: bool,
+    default_virtual_display: impl Into<Option<bool>>,
 ) -> Result<UiState, String> {
     let mut mgr = state.lock().await;
     mgr.config.auto_lock_on_disconnect = auto_lock_on_disconnect;
     mgr.config.default_privacy_mode = default_privacy_mode;
+    if let Some(enabled) = default_virtual_display.into() {
+        mgr.config.default_virtual_display = enabled;
+    }
     mgr.save_sync();
     let ui = mgr.ui_state();
     let _ = app.emit("homelook://state", &ui);
@@ -2769,35 +2881,56 @@ async fn apply_pending_settings(state: &Arc<Mutex<HostManager>>) {
 }
 
 pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String> {
-    crate::native_ui::clear_privacy_curtain_sync();
-    let lifecycle = {
+    let (lifecycle, curtain_lock) = {
         let mut mgr = state.lock().await;
         mgr.request_shutdown();
-        mgr.lifecycle_lock.clone()
+        (mgr.lifecycle_lock.clone(), mgr.curtain_action_lock.clone())
     };
     let _operation = lifecycle.lock().await;
-    stop_children(state, false).await?;
-    #[cfg(windows)]
-    {
-        let recovery = {
-            let mgr = state.lock().await;
-            mgr.recover_on_shutdown.then(|| mgr.recovery.clone())
-        };
-        if let Some(recovery) = recovery {
-            tokio::task::spawn_blocking(move || recovery.recover(true, true))
-                .await.map_err(|e| e.to_string())?
-                .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+    let _curtain_action = curtain_lock.lock().await;
+    let display = state.lock().await.restore_host_display().await;
+    let children = async {
+        stop_children(state, false).await?;
+        #[cfg(windows)]
+        {
+            let recovery = {
+                let mgr = state.lock().await;
+                mgr.recover_on_shutdown.then(|| mgr.recovery.clone())
+            };
+            if let Some(recovery) = recovery {
+                tokio::task::spawn_blocking(move || recovery.recover(true, true))
+                    .await.map_err(|e| e.to_string())?
+                    .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+            }
         }
+        let mut mgr = state.lock().await;
+        #[cfg(windows)]
+        {
+            save_process_records(&mgr)?;
+            mgr.recover_on_shutdown = false;
+        }
+        mgr.easytier_ports = None;
+        mgr.reset_status("stopped");
+        Ok::<(), String>(())
     }
-    let mut mgr = state.lock().await;
-    #[cfg(windows)]
+    .await;
+    let service = match timeout(
+        STOP_TIMEOUT,
+        tokio::task::spawn_blocking(crate::vdd_client::stop_service),
+    )
+    .await
     {
-        save_process_records(&mgr)?;
-        mgr.recover_on_shutdown = false;
+        Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
+        Err(_) => Err("等待 HomeLookVddService 停止超时".into()),
+    };
+    if let Err(error) = display {
+        if let Err(stop_error) = &service {
+            return Err(format!("释放虚拟显示器失败: {error}；{stop_error}"));
+        }
+        state.lock().await.vdd_pending_release = None;
+        crate::native_ui::clear_privacy_curtain_sync();
     }
-    mgr.easytier_ports = None;
-    mgr.reset_status("stopped");
-    Ok(())
+    children.and(service)
 }
 
 pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, message: &str) {
@@ -2810,6 +2943,7 @@ pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, 
 
 pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
+        let curtain_lock = state.lock().await.curtain_action_lock.clone();
         let mut unhealthy_ticks = 0u8;
         let mut no_peer_curtain_ticks = 0u8;
         let mut observed_generation = None;
@@ -2828,7 +2962,7 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 _ = curtain_rx.changed() => {}
             }
 
-            let (generation, mw, et, ports, subnet, prev_p2p, prev_relay, recent_activity) = {
+            let (generation, mw, et, ports, subnet, prev_p2p, prev_relay) = {
                 let mgr = state.lock().await;
                 if !mgr.config.host_enabled || mgr.shutting_down || mgr.host_status == "starting" {
                     unhealthy_ticks = 0;
@@ -2845,7 +2979,6 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     subnet,
                     mgr.p2p_active,
                     mgr.relay_online,
-                    mgr.last_remote_activity,
                 )
             };
             if observed_generation != Some(generation) {
@@ -2878,7 +3011,8 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 None => (prev_p2p, prev_relay),
             };
             let health = caps.health;
-            let (restart, moonlight_only, pending) = {
+            let (restart, moonlight_only, pending, retry_vdd_probe) = {
+                let _curtain_action = curtain_lock.lock().await;
                 let mut mgr = state.lock().await;
                 if mgr.shutting_down || mgr.lifecycle_generation != generation || mgr.host_status == "starting"
                     || !same_child(&mgr.moonlight_child, &mw) || !same_child(&mgr.easytier_child, &et)
@@ -2887,21 +3021,24 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     no_peer_curtain_ticks = 0;
                     continue;
                 }
-                if !mw_running || !et_running {
+                mgr.prune_stale_live_sessions(Instant::now());
+                let curtain_active = crate::native_ui::is_privacy_curtain_active();
+                let child_dead = !mw_running || !et_running;
+                let mut restore_display =
+                    mgr.has_vdd_lease() && (child_dead || !mgr.has_live_sessions());
+                if child_dead {
                     no_peer_curtain_ticks = 0;
-                    if crate::native_ui::is_privacy_curtain_active() {
-                        crate::native_ui::clear_privacy_curtain_sync();
-                    }
-                } else if crate::native_ui::is_privacy_curtain_active() {
+                    restore_display |= curtain_active;
+                } else if curtain_active {
                     match et_status {
                         Some((_, _, true)) => no_peer_curtain_ticks = 0,
                         Some((_, _, false)) => {
-                            let recent_remote = recent_activity
+                            let recent_remote = mgr.last_remote_activity
                                 .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
                             if !recent_remote {
                                 no_peer_curtain_ticks = no_peer_curtain_ticks.saturating_add(1);
                                 if no_peer_curtain_ticks >= 4 {
-                                    crate::native_ui::clear_privacy_curtain_sync();
+                                    restore_display = true;
                                     no_peer_curtain_ticks = 0;
                                 }
                             }
@@ -2911,13 +3048,19 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 } else {
                     no_peer_curtain_ticks = 0;
                 }
+                if restore_display {
+                    let _ = mgr.restore_host_display().await;
+                } else if mgr.vdd_pending_release.is_some() {
+                    if let Err(error) = mgr.release_active_vdd_lease().await {
+                        eprintln!("释放虚拟显示器失败: {error}");
+                    }
+                }
                 if !mw_running || health.is_alive() {
                     unhealthy_ticks = 0;
                 } else {
                     unhealthy_ticks = unhealthy_ticks.saturating_add(1);
                 }
                 let cooled_down = mgr.retry_after.is_none_or(|after| Instant::now() >= after);
-                let child_dead = !mw_running || !et_running;
                 let restart = cooled_down && (child_dead || unhealthy_ticks >= 3
                     || (mgr.host_status == "error" && health == NativeHealth::Ready));
                 let caps_changed = health != NativeHealth::Unavailable && mgr.apply_capabilities(caps);
@@ -2935,7 +3078,12 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     let _ = app.emit("homelook://state", mgr.ui_state());
                 }
                 let moonlight_only = et_running && (!mw_running || unhealthy_ticks >= 3);
-                (restart, moonlight_only, mgr.pending_settings && health == NativeHealth::Ready)
+                (
+                    restart,
+                    moonlight_only,
+                    mgr.pending_settings && health == NativeHealth::Ready,
+                    mgr.virtual_display_supported && !mgr.virtual_display_installed,
+                )
             };
             if restart {
                 unhealthy_ticks = 0;
@@ -2945,6 +3093,9 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 if let Ok(_operation) = lifecycle.try_lock() {
                     apply_pending_settings(&state).await;
                 };
+            }
+            if retry_vdd_probe {
+                refresh_vdd_capabilities(&app, &state).await;
             }
         }
     });
@@ -3155,7 +3306,7 @@ async fn serve_listener(app: AppHandle, state: Arc<Mutex<HostManager>>, listener
             Ok((mut socket, peer)) => {
                 let (app, state) = (app.clone(), state.clone());
                 tokio::spawn(async move {
-                    let _ = timeout(Duration::from_secs(5), serve_request(&app, &state, &mut socket, peer, handshake)).await;
+                    let _ = serve_request(&app, &state, &mut socket, peer, handshake).await;
                 });
             }
             Err(_) => sleep(Duration::from_millis(100)).await,
@@ -3238,15 +3389,21 @@ async fn serve_request(
     peer: SocketAddr,
     handshake: bool,
 ) -> io::Result<()> {
-    let mut request = Vec::new();
-    let mut chunk = [0; 1024];
-    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
-        let read = socket.read(&mut chunk).await?;
-        if read == 0 || request.len() + read > 8192 {
-            return Ok(());
+    let receive = async {
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await?;
+            if read == 0 || request.len() + read > 8192 {
+                return Ok(None);
+            }
+            request.extend_from_slice(&chunk[..read]);
         }
-        request.extend_from_slice(&chunk[..read]);
-    }
+        Ok::<_, io::Error>(Some(request))
+    };
+    let Some(request) = timeout(Duration::from_secs(5), receive).await.unwrap_or(Ok(None))? else {
+        return Ok(());
+    };
     let request = String::from_utf8_lossy(&request);
     let mut first = request.lines().next().unwrap_or_default().split_whitespace();
     let method = first.next();
@@ -3281,8 +3438,8 @@ async fn serve_request(
         }
         "/api/host-action" if handshake => {
             match serve_host_action(app, state, query).await {
-                Ok((locked, outcome)) => {
-                    let body = host_action_payload(locked, outcome).to_string();
+                Ok(payload) => {
+                    let body = payload.to_string();
                     respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
                 }
                 Err(status) => respond(socket, status, "", "").await,
@@ -3308,7 +3465,9 @@ fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOu
 
 async fn respond(socket: &mut TcpStream, status: &str, headers: &str, body: &str) -> io::Result<()> {
     let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    socket.write_all(response.as_bytes()).await
+    timeout(Duration::from_secs(5), socket.write_all(response.as_bytes()))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: SocketAddr, query: &str) -> bool {
@@ -3343,6 +3502,8 @@ enum HostAction {
     SessionEndGen(Option<u64>),
     PrivacyStatus,
     Privacy(PrivacyAction),
+    VddEnter { width: u32, height: u32, refresh_hz: u32 },
+    VddExit,
 }
 
 fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
@@ -3376,8 +3537,209 @@ fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
         ("privacy_exclude_physical", Some(value)) => {
             Ok(Privacy(PrivacyAction::Exclude(parse_generation(value)?)))
         }
+        ("vdd_enter", Some(mode)) => {
+            const BAD_REQUEST: &str = "400 Bad Request";
+            let (dimensions, refresh_hz) = mode.split_once('@').ok_or(BAD_REQUEST)?;
+            let (width, height) = dimensions.split_once('x').ok_or(BAD_REQUEST)?;
+            let parse = |value: &str| {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(BAD_REQUEST);
+                }
+                value.parse::<u32>().map_err(|_| BAD_REQUEST)
+            };
+            let (width, height, refresh_hz) =
+                sanitize_dimensions(parse(width)?, parse(height)?, parse(refresh_hz)?);
+            Ok(HostAction::VddEnter { width, height, refresh_hz })
+        }
+        ("vdd_exit", None) => Ok(HostAction::VddExit),
         _ => Err("400 Bad Request"),
     }
+}
+
+fn verify_host_action_request(passcode: &str, action: &str, ts: u64, sig: &str, now: u64) -> bool {
+    // These actions sign the full argument as part of the existing host-action message.
+    if !action.starts_with("vdd_enter:") && !action.starts_with("session_end:") {
+        return verify_host_action(passcode, action, ts, sig, now);
+    }
+    if now.abs_diff(ts) > 120 {
+        return false;
+    }
+    let Ok(signature) = hex::decode(sig.trim()) else {
+        return false;
+    };
+    let key = passcode.trim().to_uppercase();
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key.as_bytes()) else {
+        return false;
+    };
+    mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
+    mac.verify_slice(&signature).is_ok()
+}
+
+async fn enter_vdd(
+    state: &Arc<Mutex<HostManager>>,
+    req_session: Option<&str>,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+) -> Result<Value, String> {
+    let (generation, owner_session) = {
+        let mut mgr = state.lock().await;
+        let owner_session = mgr.authorized_vdd_session(req_session)?.map(str::to_owned);
+        if !crate::vdd_client::is_supported() {
+            return Err("当前系统不支持虚拟显示器服务".into());
+        }
+        if mgr.shutting_down || mgr.host_status != "ready" {
+            return Err("被控服务尚未就绪".into());
+        }
+        mgr.cancel_active_vdd_lease();
+        (mgr.lifecycle_generation, owner_session)
+    };
+    let owner_pid = std::process::id();
+    tokio::task::spawn_blocking(move || {
+        if crate::vdd_client::status().is_err() {
+            crate::vdd_client::ensure_service_started(owner_pid)?;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    {
+        let mut mgr = state.lock().await;
+        mgr.release_active_vdd_lease().await?;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return Err("被控服务状态已更新".into());
+        }
+    }
+
+    let lease_id = hex::encode(rand::random::<[u8; 16]>());
+    let acquire_id = lease_id.clone();
+    // The pipe client bounds each RPC. Wait for acquire to finish before sending cleanup.
+    let acquired = tokio::task::spawn_blocking(move || {
+        crate::vdd_client::acquire(
+            acquire_id,
+            owner_pid,
+            width,
+            height,
+            refresh_hz,
+            DEFAULT_LEASE_TTL_SECS,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result);
+
+    let mut mgr = state.lock().await;
+    let result = acquired.and_then(|status| {
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return Err("被控服务状态已更新".into());
+        }
+        if !status.virtual_active || status.active_lease_id.as_deref() != Some(lease_id.as_str()) {
+            return Err("虚拟显示器未激活".into());
+        }
+        Ok(status)
+    });
+    match result {
+        Ok(status) => {
+            mgr.set_vdd_capabilities(true, Some(status.mttvdd_installed));
+        }
+        Err(error) => {
+            mgr.vdd_pending_release = Some(lease_id);
+            return match mgr.release_active_vdd_lease().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}；释放虚拟显示器失败: {cleanup}")),
+            };
+        }
+    }
+    let (cancel, rx) = watch::channel(false);
+    mgr.vdd_lease_id = Some(lease_id.clone());
+    mgr.vdd_lease_owner_session = owner_session;
+    mgr.vdd_heartbeat_cancel = Some(cancel);
+    tokio::spawn(heartbeat_vdd(
+        Arc::downgrade(state),
+        lease_id.clone(),
+        owner_pid,
+        rx,
+    ));
+    Ok(json!({
+        "ok": true,
+        "virtual_active": true,
+        "lease_id": lease_id,
+        "width": width,
+        "height": height,
+        "refresh_hz": refresh_hz,
+    }))
+}
+
+async fn heartbeat_vdd(
+    state: Weak<Mutex<HostManager>>,
+    lease_id: String,
+    owner_pid: u32,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let first_tick = tokio::time::Instant::now() + VDD_HEARTBEAT_INTERVAL;
+    let mut ticks = tokio::time::interval_at(first_tick, VDD_HEARTBEAT_INTERVAL);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => return,
+            _ = ticks.tick() => {}
+        }
+
+        let heartbeat_lease_id = lease_id.clone();
+        let heartbeat = tokio::task::spawn_blocking(move || {
+            crate::vdd_client::heartbeat(heartbeat_lease_id, owner_pid, DEFAULT_LEASE_TTL_SECS)
+        })
+        .await;
+        let heartbeat = match heartbeat {
+            Ok(heartbeat) => heartbeat,
+            Err(error) => {
+                eprintln!("虚拟显示器租约续期失败: {error}");
+                continue;
+            }
+        };
+        if !vdd_heartbeat_lost_lease(&lease_id, heartbeat) {
+            continue;
+        }
+
+        if let Some(state) = state.upgrade() {
+            let mut mgr = state.lock().await;
+            if mgr.vdd_lease_id.as_deref() == Some(lease_id.as_str()) {
+                mgr.vdd_lease_id = None;
+                mgr.vdd_lease_owner_session = None;
+                mgr.vdd_heartbeat_cancel = None;
+            }
+        }
+        break;
+    }
+}
+
+fn vdd_heartbeat_lost_lease(lease_id: &str, heartbeat: Result<VddStatus, String>) -> bool {
+    match heartbeat {
+        Ok(status) => !status.virtual_active || status.active_lease_id.as_deref() != Some(lease_id),
+        Err(error) => {
+            eprintln!("虚拟显示器租约续期失败: {error}");
+            // The pipe client returns transport errors and service rejections as strings.
+            let retryable_prefixes = [
+                "连接 ",
+                "发送虚拟显示器请求失败: ",
+                "读取虚拟显示器响应失败: ",
+                "虚拟显示器响应无效: ",
+                "read VDD request: ",
+            ];
+            !retryable_prefixes.iter().any(|prefix| error.starts_with(*prefix))
+                && !matches!(
+                    error.as_str(),
+                    "虚拟显示器请求写入不完整"
+                        | "虚拟显示器响应提前结束"
+                        | "虚拟显示器响应过长"
+                        | "VDD pipe request timed out"
+                )
+        }
+    }
+}
+
+fn vdd_fallback(error: String) -> Value {
+    json!({ "ok": false, "virtual_active": false, "fallback": "physical", "error": error })
 }
 
 fn parse_session_param(query: &str) -> Option<&str> {
@@ -3598,6 +3960,10 @@ async fn retry_session_end_lock(
             if !try_lock_workstation().await {
                 continue;
             }
+            if let Err(error) = mgr.release_active_vdd_lease().await {
+                eprintln!("锁屏后释放虚拟显示器失败: {error}");
+                continue;
+            }
             mgr.clear_remote_session();
         }
         let restored = timeout(
@@ -3617,7 +3983,7 @@ async fn serve_host_action(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-) -> Result<(bool, crate::native_ui::PrivacyCurtainOutcome), &'static str> {
+) -> Result<Value, &'static str> {
     let mut action = None;
     let mut ts = None;
     let mut sig = None;
@@ -3634,10 +4000,11 @@ async fn serve_host_action(
         return Err("401 Unauthorized");
     };
     let parsed_action = parse_host_action(action);
-    // Keep ownership checks ordered with the native operations that change the curtain.
+    // Serialize display changes with privacy operations and session teardown.
     let _curtain_action = if matches!(
         parsed_action,
-        Ok(HostAction::LockScreen | HostAction::SessionEndGen(_) | HostAction::Privacy(_))
+        Ok(HostAction::LockScreen | HostAction::SessionEndGen(_) | HostAction::Privacy(_)
+            | HostAction::VddEnter { .. } | HostAction::VddExit)
     ) {
         let lock = state.lock().await.curtain_action_lock.clone();
         Some(lock.lock_owned().await)
@@ -3647,20 +4014,27 @@ async fn serve_host_action(
     let (locked, privacy_action, session_end, pending_owner) = {
         let mut mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
-            || !verify_host_action(&mgr.config.passcode, action, ts, sig, unix_now())
+            || !verify_host_action_request(&mgr.config.passcode, action, ts, sig, unix_now())
         {
             return Err("401 Unauthorized");
         }
         let parsed_action = parsed_action?;
         if !mgr.accept_action_session(&parsed_action, req_session, Instant::now()) {
-            return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
+            return Ok(match parsed_action {
+                HostAction::VddEnter { .. } => vdd_fallback("远程会话已结束".into()),
+                HostAction::VddExit if mgr.has_vdd_lease() => {
+                    json!({"ok": false, "error": "远程会话已结束"})
+                }
+                HostAction::VddExit => json!({ "ok": true, "virtual_active": false }),
+                _ => host_action_payload(false, crate::native_ui::privacy_curtain_status_detailed()),
+            });
         }
         let mut session_end = None;
         let (should_lock, privacy_action) = match parsed_action {
             HostAction::LockScreen => (true, PrivacyAction::Disable(None)),
             HostAction::SessionEndGen(expected_gen) => {
                 let Some(end) = mgr.prepare_session_end(req_session, expected_gen) else {
-                    return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
+                    return Ok(host_action_payload(false, crate::native_ui::privacy_curtain_status_detailed()));
                 };
                 let action = (end.should_lock, PrivacyAction::Disable(end.disable_gen));
                 session_end = Some(end);
@@ -3668,7 +4042,7 @@ async fn serve_host_action(
             }
             HostAction::PrivacyStatus => {
                 mgr.last_remote_activity = Some(Instant::now());
-                return Ok((false, crate::native_ui::privacy_curtain_status_detailed()));
+                return Ok(host_action_payload(false, crate::native_ui::privacy_curtain_status_detailed()));
             }
             HostAction::Privacy(PrivacyAction::Disable(expected_gen)) => {
                 mgr.last_remote_activity = Some(Instant::now());
@@ -3676,7 +4050,7 @@ async fn serve_host_action(
                 let Some(privacy_action) =
                     mgr.prepare_manual_privacy_disable(req_session, expected_gen, status.privacy_gen)
                 else {
-                    return Ok((false, status));
+                    return Ok(host_action_payload(false, status));
                 };
                 (false, privacy_action)
             }
@@ -3699,13 +4073,44 @@ async fn serve_host_action(
                             action_handshake_gen,
                             &Ok(status),
                         );
-                        return Ok((false, status));
+                        return Ok(host_action_payload(false, status));
                     }
                 }
                 (false, privacy_action)
             }
+            HostAction::VddEnter { width, height, refresh_hz } => {
+                mgr.last_remote_activity = Some(Instant::now());
+                drop(mgr);
+                return Ok(enter_vdd(state, req_session, width, height, refresh_hz)
+                    .await
+                    .unwrap_or_else(vdd_fallback));
+            }
+            HostAction::VddExit => {
+                mgr.last_remote_activity = Some(Instant::now());
+                if let Err(error) = mgr.authorized_vdd_session(req_session) {
+                    return Ok(json!({ "ok": false, "error": error }));
+                }
+                return Ok(match mgr.release_active_vdd_lease().await {
+                    Ok(()) => json!({ "ok": true, "virtual_active": false }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                });
+            }
         };
         let locked = should_lock && try_lock_workstation().await;
+        let last_session_ended = session_end
+            .as_ref()
+            .is_some_and(|end| end.handshake_gen_to_clear.is_some());
+        if last_session_ended
+            || (mgr.vdd_pending_release.is_some() && matches!(privacy_action, PrivacyAction::Disable(_)))
+        {
+            if let Err(error) = mgr.release_active_vdd_lease().await {
+                eprintln!("结束远程会话时释放虚拟显示器失败: {error}");
+                if let Some(end) = session_end {
+                    mgr.rollback_failed_session_end(req_session, end);
+                }
+                return Err("503 Service Unavailable");
+            }
+        }
         if should_abort_on_lock_failure(should_lock, locked) {
             if let (true, PrivacyAction::Disable(disable_gen)) =
                 (session_end.is_some(), privacy_action)
@@ -3774,7 +4179,7 @@ async fn serve_host_action(
     } else if curtain_disabled {
         state.lock().await.clear_curtain_owner();
     }
-    outcome.map(|outcome| (locked, outcome))
+    outcome.map(|outcome| host_action_payload(locked, outcome))
 }
 
 async fn issue_handshake_pin(
@@ -3792,6 +4197,20 @@ async fn issue_handshake_pin(
     }
     let prior_pin = previous.as_ref().map_or(current_pin.as_str(), |(pin, _)| pin.as_str());
     api.fresh_pin(Some(prior_pin)).await
+}
+
+fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
+    HandshakeResponse {
+        hostname: mgr.hostname.clone(),
+        os: std::env::consts::OS.to_string(),
+        https_port: MOONLIGHT_HTTPS_PORT,
+        access_pin: String::new(),
+        cert_sha256: mgr.cert_sha256.clone(),
+        input_permission_ok: mgr.accessibility_ok,
+        virtual_display_ready: mgr.virtual_display_supported && mgr.virtual_display_installed,
+        default_privacy_mode: mgr.config.default_privacy_mode,
+        default_virtual_display: mgr.config.default_virtual_display,
+    }
 }
 
 async fn serve_handshake<F>(
@@ -3830,16 +4249,7 @@ where
         if mgr.host_status != "ready" {
             return Err(UNAVAILABLE);
         }
-        let response = HandshakeResponse {
-            hostname: mgr.hostname.clone(),
-            os: std::env::consts::OS.to_string(),
-            https_port: MOONLIGHT_HTTPS_PORT,
-            access_pin: String::new(),
-            cert_sha256: mgr.cert_sha256.clone(),
-            input_permission_ok: mgr.accessibility_ok,
-            virtual_display_ready: false,
-            default_privacy_mode: mgr.config.default_privacy_mode,
-        };
+        let response = build_handshake_response(&mgr);
         (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
     if response.cert_sha256.is_empty() {
@@ -3934,6 +4344,17 @@ mod tests {
     }
 
     #[test]
+    fn build_moonlight_settings_keeps_internal_vdd_disabled() {
+        let existing = Map::from_iter([
+            ("virtual_display_enabled".into(), json!(true)),
+            ("virtual_display_exclusive".into(), json!(true)),
+        ]);
+        let settings = build_moonlight_settings(existing, &StreamSettings::default());
+        assert_eq!(settings["virtual_display_enabled"], json!(false));
+        assert_eq!(settings["virtual_display_exclusive"], json!(false));
+    }
+
+    #[test]
     fn privacy_actions_parse_guarded_generations() {
         assert_eq!(
             parse_host_action("privacy_off"),
@@ -3995,6 +4416,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vdd_actions_parse_and_sanitize_dimensions() {
+        assert_eq!(
+            parse_host_action("vdd_enter:3024x1898@120"),
+            Ok(HostAction::VddEnter { width: 3024, height: 1898, refresh_hz: 120 })
+        );
+        assert_eq!(
+            parse_host_action("vdd_enter:1999x3001@12"),
+            Ok(HostAction::VddEnter { width: 1998, height: 2560, refresh_hz: 30 })
+        );
+        assert_eq!(parse_host_action("vdd_exit"), Ok(HostAction::VddExit));
+    }
+
+    #[test]
+    fn vdd_actions_reject_malformed_arguments() {
+        for action in [
+            "vdd_enter",
+            "vdd_enter:",
+            "vdd_enter:3024x1898",
+            "vdd_enter:3024x@120",
+            "vdd_enter:+3024x1898@120",
+            "vdd_enter:3024x1898@120@60",
+            "vdd_enter:4294967296x1898@120",
+            "vdd_exit:3024x1898@120",
+        ] {
+            assert_eq!(parse_host_action(action), Err("400 Bad Request"), "{action}");
+        }
+    }
+
+    #[test]
+    fn vdd_enter_signature_covers_the_requested_mode() {
+        let ts = 1_700_000_000;
+        let passcode = "K9M4PQ";
+        let action = "vdd_enter:3024x1898@120";
+        let sig = crate::protocol::sign_host_action(passcode, action, ts);
+        assert!(verify_host_action_request(passcode, action, ts, &sig, ts));
+        assert!(!verify_host_action_request(passcode, "vdd_enter:3024x1898@60", ts, &sig, ts));
+        assert!(!verify_host_action_request(passcode, action, ts, &sig, ts + 121));
+    }
+
     fn session_test_manager() -> HostManager {
         HostManager::new(
             PathBuf::new(),
@@ -4012,6 +4473,132 @@ mod tests {
 
     fn live_session_ids(mgr: &HostManager) -> Vec<&str> {
         mgr.live_sessions.iter().map(|(sid, _)| sid.as_str()).collect()
+    }
+
+    #[test]
+    fn vdd_heartbeat_checks_display_and_lease_identity() {
+        for (virtual_active, active_lease_id, lost) in [
+            (true, Some("lease"), false),
+            (false, Some("lease"), true),
+            (true, Some("another_lease"), true),
+            (true, None, true),
+        ] {
+            let status = VddStatus {
+                virtual_active,
+                active_lease_id: active_lease_id.map(str::to_owned),
+                ..VddStatus::default()
+            };
+            assert_eq!(vdd_heartbeat_lost_lease("lease", Ok(status)), lost);
+        }
+    }
+
+    #[test]
+    fn vdd_heartbeat_distinguishes_rejection_from_transport_failure() {
+        for error in ["no matching unexpired VDD lease", "service is stopping"] {
+            assert!(vdd_heartbeat_lost_lease("lease", Err(error.into())));
+        }
+        for error in [
+            "读取虚拟显示器响应失败: timed out",
+            "虚拟显示器响应提前结束",
+            "VDD pipe request timed out",
+        ] {
+            assert!(!vdd_heartbeat_lost_lease("lease", Err(error.into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn vdd_enter_from_another_session_preserves_active_lease() {
+        let mut mgr = session_test_manager();
+        mgr.host_status = "ready".into();
+        let now = Instant::now();
+        mgr.register_live_session("owner", now);
+        mgr.register_live_session("caller", now);
+        mgr.vdd_lease_id = Some("lease".into());
+        mgr.vdd_lease_owner_session = Some("owner".into());
+        let (cancel, heartbeat) = watch::channel(false);
+        mgr.vdd_heartbeat_cancel = Some(cancel);
+        let state = Arc::new(Mutex::new(mgr));
+
+        let response = enter_vdd(&state, Some("caller"), 1920, 1080, 60)
+            .await
+            .unwrap_or_else(vdd_fallback);
+        assert_eq!(
+            response,
+            json!({
+                "ok": false,
+                "virtual_active": false,
+                "fallback": "physical",
+                "error": "虚拟屏正被其他会话使用",
+            })
+        );
+
+        let mut mgr = state.lock().await;
+        assert_eq!(
+            mgr.authorized_vdd_session(Some("owner")).unwrap(),
+            Some("owner")
+        );
+        assert!(mgr.authorized_vdd_session(None).is_err());
+        assert_eq!(mgr.vdd_lease_id.as_deref(), Some("lease"));
+        assert_eq!(mgr.vdd_lease_owner_session.as_deref(), Some("owner"));
+        assert!(mgr.vdd_pending_release.is_none());
+        assert!(heartbeat.has_changed().is_ok());
+
+        mgr.register_live_session("owner", now);
+        assert_eq!(mgr.authorized_vdd_session(None).unwrap(), Some("owner"));
+    }
+
+    #[test]
+    fn expiring_the_vdd_owner_queues_release_while_another_session_is_live() {
+        let mut mgr = session_test_manager();
+        let now = Instant::now();
+        mgr.register_live_session("owner", now - LIVE_SESSION_TTL - Duration::from_secs(1));
+        mgr.register_live_session("caller", now);
+        mgr.vdd_lease_id = Some("lease".into());
+        mgr.vdd_lease_owner_session = Some("owner".into());
+
+        mgr.prune_stale_live_sessions(now);
+
+        assert!(mgr.vdd_lease_id.is_none());
+        assert!(mgr.vdd_lease_owner_session.is_none());
+        assert_eq!(mgr.vdd_pending_release.as_deref(), Some("lease"));
+        assert_eq!(mgr.authorized_vdd_session(None).unwrap(), Some("caller"));
+    }
+
+    #[test]
+    fn vdd_status_probe_failure_preserves_installation_state() {
+        let mut mgr = session_test_manager();
+        assert!(mgr.set_vdd_capabilities(true, None));
+        assert!(mgr.virtual_display_supported);
+        assert!(!mgr.virtual_display_installed);
+
+        assert!(mgr.set_vdd_capabilities(true, Some(true)));
+        assert!(!mgr.set_vdd_capabilities(true, None));
+        assert!(mgr.virtual_display_installed);
+
+        assert!(mgr.set_vdd_capabilities(true, Some(false)));
+        assert!(!mgr.virtual_display_installed);
+    }
+
+    #[test]
+    fn expiring_the_last_live_session_queues_vdd_release() {
+        let mut mgr = session_test_manager();
+        let now = Instant::now();
+        let expired = now - LIVE_SESSION_TTL - Duration::from_secs(1);
+        mgr.register_live_session("expired", expired);
+        mgr.legacy_session_seen_at = Some(now);
+        mgr.vdd_lease_id = Some("lease".into());
+        let (cancel, heartbeat) = watch::channel(false);
+        mgr.vdd_heartbeat_cancel = Some(cancel);
+
+        mgr.prune_stale_live_sessions(now);
+        assert_eq!(mgr.vdd_lease_id.as_deref(), Some("lease"));
+        assert!(heartbeat.has_changed().is_ok());
+
+        mgr.prune_stale_live_sessions(now + LIVE_SESSION_TTL + Duration::from_secs(1));
+        mgr.register_live_session("new", Instant::now());
+        assert!(mgr.vdd_lease_id.is_none());
+        assert_eq!(mgr.vdd_pending_release.as_deref(), Some("lease"));
+        assert!(heartbeat.has_changed().is_err());
     }
 
     fn session_test_status(curtain_active: bool) -> crate::native_ui::PrivacyCurtainOutcome {
@@ -4805,6 +5392,22 @@ mod tests {
         assert!(response.input_permission_ok);
         assert!(!response.virtual_display_ready);
         assert!(!response.default_privacy_mode);
+        assert!(!response.default_virtual_display);
+    }
+
+    #[test]
+    fn handshake_serializes_vdd_readiness_and_preference() {
+        let mut mgr = session_test_manager();
+        assert!(!mgr.config.default_virtual_display);
+        mgr.config.default_virtual_display = true;
+        mgr.set_vdd_capabilities(true, Some(false));
+        let response = serde_json::to_value(build_handshake_response(&mgr)).unwrap();
+        assert_eq!(response["virtual_display_ready"], json!(false));
+        assert_eq!(response["default_virtual_display"], json!(true));
+
+        mgr.set_vdd_capabilities(true, Some(true));
+        let response = serde_json::to_value(build_handshake_response(&mgr)).unwrap();
+        assert_eq!(response["virtual_display_ready"], json!(true));
     }
 
     #[test]

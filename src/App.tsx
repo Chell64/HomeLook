@@ -22,8 +22,13 @@ import type {
   RecentPeer,
   StreamSettings,
   ThemeMode,
-  UiState,
+  UiState as BaseUiState,
 } from "./types";
+
+interface UiState extends BaseUiState {
+  autostart_enabled?: boolean;
+  default_virtual_display?: boolean;
+}
 
 type NavTab = "remote" | "devices" | "media" | "settings";
 
@@ -159,7 +164,7 @@ export default function App() {
   const [pendingHostAction, setPendingHostAction] = useState<
     "starting" | "stopping" | null
   >(null);
-  const [savingSecuritySettings, setSavingSecuritySettings] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const [showPass, setShowPass] = useState(false);
   const [editingPass, setEditingPass] = useState(false);
@@ -274,21 +279,37 @@ export default function App() {
     }
   };
 
-  const updateSecuritySettings = async (
-    nextAutoLock: boolean,
-    nextDefaultPrivacy: boolean
-  ) => {
-    setSavingSecuritySettings(true);
+  const handleToggleAutostart = async () => {
+    setSavingSettings(true);
     try {
-      const next = await invoke<UiState>("save_security_settings", {
-        autoLockOnDisconnect: nextAutoLock,
-        defaultPrivacyMode: nextDefaultPrivacy,
+      const next = await invoke<UiState>("set_autostart", {
+        enabled: !state?.autostart_enabled,
       });
       setState(next);
     } catch (err) {
       showToast(String(err));
     } finally {
-      setSavingSecuritySettings(false);
+      setSavingSettings(false);
+    }
+  };
+
+  const updateSecuritySettings = async (
+    nextAutoLock: boolean,
+    nextDefaultPrivacy: boolean,
+    nextDefaultVirtualDisplay: boolean
+  ) => {
+    setSavingSettings(true);
+    try {
+      const next = await invoke<UiState>("save_security_settings", {
+        autoLockOnDisconnect: nextAutoLock,
+        defaultPrivacyMode: nextDefaultPrivacy,
+        defaultVirtualDisplay: nextDefaultVirtualDisplay,
+      });
+      setState(next);
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -729,11 +750,12 @@ export default function App() {
                     </span>
                     <Switch
                       checked={Boolean(state?.auto_lock_on_disconnect)}
-                      disabled={!state || savingSecuritySettings}
+                      disabled={!state || savingSettings}
                       onChange={() =>
                         void updateSecuritySettings(
                           !state?.auto_lock_on_disconnect,
-                          Boolean(state?.default_privacy_mode)
+                          Boolean(state?.default_privacy_mode),
+                          Boolean(state?.default_virtual_display)
                         )
                       }
                       ariaLabel="断开自动锁屏"
@@ -842,11 +864,12 @@ export default function App() {
                     </span>
                     <Switch
                       checked={Boolean(state?.default_privacy_mode)}
-                      disabled={!state || savingSecuritySettings}
+                      disabled={!state || savingSettings}
                       onChange={() =>
                         void updateSecuritySettings(
                           Boolean(state?.auto_lock_on_disconnect),
-                          !state?.default_privacy_mode
+                          !state?.default_privacy_mode,
+                          Boolean(state?.default_virtual_display)
                         )
                       }
                       ariaLabel="连接即开隐私屏"
@@ -1120,6 +1143,37 @@ export default function App() {
                 ]}
                 onChange={setThemeMode}
               />
+            </div>
+
+            <div className="card-surface rounded-2xl px-4 divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+              <div className="flex items-center justify-between gap-4 py-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  开机自启动
+                </span>
+                <Switch
+                  checked={Boolean(state?.autostart_enabled)}
+                  disabled={!state || savingSettings}
+                  onChange={() => void handleToggleAutostart()}
+                  ariaLabel="开机自启动"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4 py-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  连接时默认开启虚拟屏
+                </span>
+                <Switch
+                  checked={Boolean(state?.default_virtual_display)}
+                  disabled={!state || savingSettings}
+                  onChange={() =>
+                    void updateSecuritySettings(
+                      Boolean(state?.auto_lock_on_disconnect),
+                      Boolean(state?.default_privacy_mode),
+                      !state?.default_virtual_display
+                    )
+                  }
+                  ariaLabel="连接时默认开启虚拟屏"
+                />
+              </div>
             </div>
 
             <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">

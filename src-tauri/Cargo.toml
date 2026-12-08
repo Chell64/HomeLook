@@ -1,14 +1,19 @@
 [package]
 name = "homelook"
-version = "0.2.6"
+version = "0.2.7"
 description = "All-in-one remote control carrier powered by EasyTier and MoonlightWeb"
 authors = ["HomeLook Contributors"]
 license = "GPL-3.0"
 edition = "2021"
+default-run = "homelook"
 
 [lib]
 name = "homelook_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "homelook-vdd-service"
+path = "src/bin/homelook_vdd_service.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

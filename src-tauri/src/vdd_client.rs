@@ -9,7 +9,10 @@ pub fn is_supported() -> bool {
 #[allow(unused_imports)]
 pub use self::windows::{acquire, heartbeat, release, status};
 #[cfg(windows)]
-pub use self::windows::{ensure_service_started, stop_service};
+pub use self::windows::{
+    ensure_moonlight_worker_started, ensure_service_started, stop_moonlight_worker_service,
+    stop_service,
+};
 
 #[cfg(not(windows))]
 use crate::vdd_protocol::VddStatus;
@@ -21,6 +24,16 @@ pub fn ensure_service_started(_owner_pid: u32) -> Result<VddStatus, String> {
 
 #[cfg(not(windows))]
 pub fn stop_service() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn ensure_moonlight_worker_started() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn stop_moonlight_worker_service() -> Result<(), String> {
     Ok(())
 }
 
@@ -62,11 +75,15 @@ mod windows {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    const MOONLIGHT_WORKER_SERVICE_NAME: &str = "MoonlightWeb Worker";
+    static MOONLIGHT_WORKER_OWNED: AtomicBool = AtomicBool::new(false);
     const RPC_TIMEOUT: Duration = Duration::from_secs(4);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+    const START_TIMEOUT: Duration = Duration::from_secs(3);
     const STOP_TIMEOUT: Duration = Duration::from_secs(5);
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
     const MAX_REQUEST: usize = 8192;
@@ -82,6 +99,7 @@ mod windows {
     const SERVICE_STOPPED: u32 = 1;
     const SERVICE_START_PENDING: u32 = 2;
     const SERVICE_STOP_PENDING: u32 = 3;
+    const SERVICE_RUNNING: u32 = 4;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SEM_TIMEOUT: i32 = 121;
@@ -114,27 +132,89 @@ mod windows {
 
     fn start_service() -> Result<(), String> {
         let manager = ScHandle::manager()?;
-        let service = match manager.open(SERVICE_START | SERVICE_QUERY_STATUS) {
-            Ok(service) => service,
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                // A service started by SCM may still be creating its pipe.
-                let service = manager
-                    .open(SERVICE_QUERY_STATUS)
-                    .map_err(open_service_error)?;
-                if service.status()?.status.current_state == SERVICE_STOPPED {
-                    return Err(open_service_error(error));
+        // A service started by SCM may still be creating its pipe.
+        let (service, start_denied) = manager
+            .open_with_query_fallback(VDD_SERVICE_NAME, SERVICE_START)
+            .map_err(|error| open_service_error(VDD_SERVICE_NAME, error))?;
+        if service.status(VDD_SERVICE_NAME)?.status.current_state == SERVICE_STOPPED {
+            service.request_start(VDD_SERVICE_NAME, start_denied)?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_moonlight_worker_started() -> Result<(), String> {
+        let service_name = MOONLIGHT_WORKER_SERVICE_NAME;
+        let manager = ScHandle::manager()?;
+        let (service, mut start_denied) =
+            match manager.open_with_query_fallback(service_name, SERVICE_START) {
+                Ok(opened) => opened,
+                Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                    return Ok(());
                 }
+                Err(error) => return Err(open_service_error(service_name, error)),
+            };
+
+        let deadline = Instant::now() + START_TIMEOUT;
+        let mut start_requested = false;
+        loop {
+            match service.status(service_name)?.status.current_state {
+                SERVICE_RUNNING => return Ok(()),
+                SERVICE_STOPPED if !start_requested => {
+                    if service.request_start(service_name, start_denied.take())? {
+                        MOONLIGHT_WORKER_OWNED.store(true, Ordering::SeqCst);
+                    }
+                    start_requested = true;
+                }
+                _ => {}
+            }
+            let remaining =
+                remaining_time(deadline).map_err(|_| format!("等待 {service_name} 启动超时"))?;
+            thread::sleep(remaining.min(POLL_INTERVAL));
+        }
+    }
+
+    pub fn stop_moonlight_worker_service() -> Result<(), String> {
+        if !MOONLIGHT_WORKER_OWNED.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let service_name = MOONLIGHT_WORKER_SERVICE_NAME;
+        let manager = ScHandle::manager()?;
+        let service = match manager.open(service_name, SERVICE_STOP | SERVICE_QUERY_STATUS) {
+            Ok(service) => service,
+            Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
                 return Ok(());
             }
-            Err(error) => return Err(open_service_error(error)),
+            Err(error) => return Err(open_service_error(service_name, error)),
         };
-        if service.status()?.status.current_state == SERVICE_STOPPED
-            && unsafe { StartServiceW(service.0, 0, null()) } == 0
-        {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
-                return Err(format!("启动 {VDD_SERVICE_NAME} 失败: {error}"));
+
+        let mut status = service.status(service_name)?.status;
+        if status.current_state == SERVICE_STOPPED {
+            return Ok(());
+        }
+
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        let mut stop_requested = false;
+        while status.current_state != SERVICE_STOPPED {
+            let remaining =
+                remaining_time(deadline).map_err(|_| format!("等待 {service_name} 停止超时"))?;
+            if !stop_requested
+                && !matches!(
+                    status.current_state,
+                    SERVICE_START_PENDING | SERVICE_STOP_PENDING
+                )
+            {
+                stop_requested = service.request_stop(service_name)?;
             }
+            thread::sleep(remaining.min(POLL_INTERVAL));
+            status = service.status(service_name)?.status;
+        }
+        if status.win32_exit_code != 0 {
+            eprintln!(
+                "{service_name} 停止时返回错误: {} ({})",
+                io::Error::from_raw_os_error(status.win32_exit_code as i32),
+                status.service_specific_exit_code,
+            );
         }
         Ok(())
     }
@@ -147,24 +227,19 @@ mod windows {
             .map_err(|error| format!("连接 {VDD_PIPE_NAME} 失败: {error}"))
             .and_then(|pipe| pipe.request(VddRequest::Shutdown, pipe_deadline));
         let manager = ScHandle::manager()?;
-        let (service, can_stop) = match manager.open(SERVICE_STOP | SERVICE_QUERY_STATUS) {
-            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                (manager.open(SERVICE_QUERY_STATUS), false)
-            }
-            result => (result, true),
-        };
-        let service = match service {
-            Ok(service) => service,
-            Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
-                return Ok(())
-            }
-            Err(error) => return Err(open_service_error(error)),
-        };
+        let (service, stop_denied) =
+            match manager.open_with_query_fallback(VDD_SERVICE_NAME, SERVICE_STOP) {
+                Ok(opened) => opened,
+                Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(open_service_error(VDD_SERVICE_NAME, error)),
+            };
 
         let deadline = Instant::now() + STOP_TIMEOUT;
         let mut stop_requested = shutdown.is_ok();
         loop {
-            let status = service.status()?.status;
+            let status = service.status(VDD_SERVICE_NAME)?.status;
             if status.current_state == SERVICE_STOPPED {
                 if was_running && status.win32_exit_code != 0 {
                     return Err(format!(
@@ -184,14 +259,14 @@ mod windows {
                     Err(error) => format!("{message}；{error}"),
                 });
             }
-            if can_stop
+            if stop_denied.is_none()
                 && !stop_requested
                 && !matches!(
                     status.current_state,
                     SERVICE_START_PENDING | SERVICE_STOP_PENDING
                 )
             {
-                stop_requested = service.request_stop()?;
+                stop_requested = service.request_stop(VDD_SERVICE_NAME)?;
             }
             thread::sleep(remaining.min(POLL_INTERVAL));
         }
@@ -402,8 +477,8 @@ mod windows {
         text.encode_utf16().chain([0]).collect()
     }
 
-    fn open_service_error(error: io::Error) -> String {
-        format!("打开 {VDD_SERVICE_NAME} 失败: {error}")
+    fn open_service_error(service_name: &str, error: io::Error) -> String {
+        format!("打开 {service_name} 失败: {error}")
     }
 
     struct ScHandle(RawHandle);
@@ -414,8 +489,22 @@ mod windows {
                 .map_err(|error| format!("打开服务控制管理器失败: {error}"))
         }
 
-        fn open(&self, access: u32) -> io::Result<Self> {
-            Self::from_raw(unsafe { OpenServiceW(self.0, wide(VDD_SERVICE_NAME).as_ptr(), access) })
+        fn open(&self, service_name: &str, access: u32) -> io::Result<Self> {
+            Self::from_raw(unsafe { OpenServiceW(self.0, wide(service_name).as_ptr(), access) })
+        }
+
+        fn open_with_query_fallback(
+            &self,
+            service_name: &str,
+            access: u32,
+        ) -> io::Result<(Self, Option<io::Error>)> {
+            match self.open(service_name, access | SERVICE_QUERY_STATUS) {
+                Ok(service) => Ok((service, None)),
+                Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                    Ok((self.open(service_name, SERVICE_QUERY_STATUS)?, Some(error)))
+                }
+                Err(error) => Err(error),
+            }
         }
 
         fn from_raw(raw: RawHandle) -> io::Result<Self> {
@@ -426,7 +515,7 @@ mod windows {
             }
         }
 
-        fn status(&self) -> Result<ServiceStatusProcess, String> {
+        fn status(&self, service_name: &str) -> Result<ServiceStatusProcess, String> {
             let mut status = ServiceStatusProcess::default();
             let mut needed = 0;
             if unsafe {
@@ -440,14 +529,32 @@ mod windows {
             } == 0
             {
                 return Err(format!(
-                    "查询 {VDD_SERVICE_NAME} 失败: {}",
+                    "查询 {service_name} 失败: {}",
                     io::Error::last_os_error()
                 ));
             }
             Ok(status)
         }
 
-        fn request_stop(&self) -> Result<bool, String> {
+        fn request_start(
+            &self,
+            service_name: &str,
+            start_denied: Option<io::Error>,
+        ) -> Result<bool, String> {
+            if let Some(error) = start_denied {
+                return Err(open_service_error(service_name, error));
+            }
+            if unsafe { StartServiceW(self.0, 0, null()) } != 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(ERROR_SERVICE_ALREADY_RUNNING) => Ok(false),
+                _ => Err(format!("启动 {service_name} 失败: {error}")),
+            }
+        }
+
+        fn request_stop(&self, service_name: &str) -> Result<bool, String> {
             let mut status = ServiceStatus::default();
             if unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } != 0 {
                 return Ok(true);
@@ -455,7 +562,7 @@ mod windows {
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
                 Some(ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => Ok(false),
-                _ => Err(format!("停止 {VDD_SERVICE_NAME} 失败: {error}")),
+                _ => Err(format!("停止 {service_name} 失败: {error}")),
             }
         }
     }

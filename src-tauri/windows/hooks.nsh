@@ -36,6 +36,37 @@ ${Using:StrFunc} UnStrStr
     Pop $0
 !macroend
 
+!macro HomeLookWaitForMoonlightWorkerStop phase
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 30
+  hl_${phase}_mw_query:
+    nsExec::ExecToStack 'sc query "MoonlightWeb Worker"'
+    Pop $0
+    Pop $1
+    ; ERROR_SERVICE_DOES_NOT_EXIST
+    StrCmp $0 "1060" hl_${phase}_mw_wait_done
+    StrCmp $0 "0" 0 hl_${phase}_mw_wait
+    !if "${phase}" == "uninstall"
+      ${UnStrStr} $1 $1 "STOPPED"
+    !else
+      ${StrStr} $1 $1 "STOPPED"
+    !endif
+    StrCmp $1 "" 0 hl_${phase}_mw_wait_done
+  hl_${phase}_mw_wait:
+    StrCmp $2 "0" hl_${phase}_mw_timeout
+    Sleep 500
+    IntOp $2 $2 - 1
+    Goto hl_${phase}_mw_query
+  hl_${phase}_mw_timeout:
+    DetailPrint "Timed out waiting for MoonlightWeb Worker to stop."
+  hl_${phase}_mw_wait_done:
+    Pop $2
+    Pop $1
+    Pop $0
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; Release the previous service binary before the installer copies resources
   IfFileExists "$INSTDIR\resources\bin\homelook-vdd-service.exe" 0 hl_pre_vdd_done
@@ -52,6 +83,11 @@ ${Using:StrFunc} UnStrStr
   nsExec::Exec 'taskkill /IM "homelook.exe" /F'
   nsExec::Exec 'taskkill /IM "HomeLook.exe" /F'
   nsExec::Exec 'taskkill /IM "easytier-core.exe" /F'
+  Push $0
+  nsExec::Exec 'sc stop "MoonlightWeb Worker"'
+  Pop $0
+  !insertmacro HomeLookWaitForMoonlightWorkerStop post_pre
+  Pop $0
   nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
 
   ; Replace the service registration and allow authenticated users to start and stop it
@@ -98,7 +134,29 @@ ${Using:StrFunc} UnStrStr
     ; Remove standalone MoonlightWeb logon task and stop auto-launched instance so HomeLook manages it
     nsExec::Exec 'schtasks /End /TN "MoonlightWeb"'
     nsExec::Exec 'schtasks /Delete /TN "MoonlightWeb" /F'
+    Push $0
+    nsExec::Exec 'sc stop "MoonlightWeb Worker"'
+    Pop $0
+    !insertmacro HomeLookWaitForMoonlightWorkerStop post
     nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
+    Pop $0
+    nsExec::Exec 'sc query "MoonlightWeb Worker"'
+    Pop $0
+    StrCmp $0 "1060" 0 hl_post_mw_config
+    DetailPrint "Warning: MoonlightWeb Worker service is missing after running the bundled MoonlightWeb installer (sc query exit code $0)."
+    Goto hl_post_mw_cleanup
+  hl_post_mw_config:
+    nsExec::Exec 'sc config "MoonlightWeb Worker" start= demand'
+    Pop $0
+    StrCmp $0 "0" hl_post_mw_set_permissions
+    DetailPrint "Warning: Could not configure MoonlightWeb Worker for manual startup (sc config exit code $0)."
+  hl_post_mw_set_permissions:
+    nsExec::Exec 'sc sdset "MoonlightWeb Worker" "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;RPWPLC;;;AU)"'
+    Pop $0
+    StrCmp $0 "0" hl_post_mw_cleanup
+    DetailPrint "Warning: Could not set the service ACL for MoonlightWeb Worker (sc sdset exit code $0)."
+  hl_post_mw_cleanup:
+    Pop $0
     Delete "$DESKTOP\MoonlightWeb.lnk"
     Delete "$DESKTOP\MoonlightWeb.url"
     Delete "$COMMONDESKTOP\MoonlightWeb.lnk"
@@ -148,8 +206,12 @@ ${Using:StrFunc} UnStrStr
   nsExec::Exec 'taskkill /IM "homelook.exe" /F'
   nsExec::Exec 'taskkill /IM "HomeLook.exe" /F'
   nsExec::Exec 'taskkill /IM "easytier-core.exe" /F'
-  nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
   Push $0
+  nsExec::Exec 'sc stop "MoonlightWeb Worker"'
+  Pop $0
+  !insertmacro HomeLookWaitForMoonlightWorkerStop uninstall
+  nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
+  Pop $0
   nsExec::Exec 'sc stop HomeLookVddService'
   Pop $0
   !insertmacro HomeLookWaitForVddStop uninstall

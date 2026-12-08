@@ -1,6 +1,6 @@
 [package]
 name = "homelook"
-version = "0.2.7"
+version = "0.2.8"
 description = "All-in-one remote control carrier powered by EasyTier and MoonlightWeb"
 authors = ["HomeLook Contributors"]
 license = "GPL-3.0"

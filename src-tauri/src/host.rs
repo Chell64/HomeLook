@@ -71,12 +71,12 @@ pub struct StreamSettings {
 impl Default for StreamSettings {
     fn default() -> Self {
         Self {
-            quality_preset: "auto".to_string(),
-            bitrate_mbps: 25,
+            quality_preset: "original".to_string(),
+            bitrate_mbps: 60,
             fps: 60,
             resolution: "device".to_string(),
             scale_mode: "contain".to_string(),
-            video_codec: "auto".to_string(),
+            video_codec: "hevc".to_string(),
             chroma_444: false,
             hdr: false,
             gaming_mode: false,
@@ -90,11 +90,11 @@ impl Default for StreamSettings {
 impl StreamSettings {
     pub fn to_moonlight_json(&self) -> Map<String, Value> {
         let effective_mbps = match self.quality_preset.as_str() {
-            "smooth" => 10,
-            "hd" => 25,
-            "original" => 50,
-            "custom" => self.bitrate_mbps.clamp(5, 150),
-            _ => 25,
+            "smooth" => 20,
+            "hd" => 40,
+            "original" => 60,
+            "custom" => self.bitrate_mbps.clamp(5, 120),
+            _ => 60,
         };
         let (res_mode, cw, ch) = match self.resolution.as_str() {
             "source" => ("auto", 1920u32, 1080u32),
@@ -114,10 +114,7 @@ impl StreamSettings {
         };
         let mut map = Map::new();
         map.insert("stream_bitrate".to_string(), json!(effective_mbps * 1000));
-        map.insert(
-            "stream_bitrate_auto".to_string(),
-            json!(self.quality_preset == "auto"),
-        );
+        map.insert("stream_bitrate_auto".to_string(), json!(false));
         map.insert("stream_fps".to_string(), json!(self.fps));
         map.insert("stream_resolution".to_string(), json!(res_mode));
         map.insert("stream_custom_width".to_string(), json!(cw));
@@ -162,6 +159,8 @@ pub struct PersistedConfig {
     #[serde(default)]
     pub default_virtual_display: bool,
     pub migrated_v023_defaults: bool,
+    #[serde(default)]
+    pub migrated_v028_defaults: bool,
 }
 
 impl Default for PersistedConfig {
@@ -177,6 +176,7 @@ impl Default for PersistedConfig {
             default_privacy_mode: false,
             default_virtual_display: false,
             migrated_v023_defaults: false,
+            migrated_v028_defaults: false,
         }
     }
 }
@@ -189,6 +189,19 @@ fn apply_v023_config_migration(config: &mut PersistedConfig) {
     }
     if config.stream_settings.scale_mode != "fill" {
         config.stream_settings.scale_mode = "contain".to_string();
+    }
+}
+
+fn apply_v028_config_migration(config: &mut PersistedConfig) {
+    if !config.migrated_v028_defaults {
+        if config.stream_settings.quality_preset == "auto" {
+            config.stream_settings.quality_preset = "original".to_string();
+            config.stream_settings.bitrate_mbps = 60;
+        }
+        if config.stream_settings.video_codec == "auto" {
+            config.stream_settings.video_codec = "hevc".to_string();
+        }
+        config.migrated_v028_defaults = true;
     }
 }
 
@@ -305,9 +318,11 @@ impl HostManager {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_else(|| PersistedConfig {
                 migrated_v023_defaults: true,
+                migrated_v028_defaults: true,
                 ..PersistedConfig::default()
             });
         apply_v023_config_migration(&mut config);
+        apply_v028_config_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -1670,6 +1685,10 @@ mod windows_process {
         Ok(args)
     }
 
+    fn is_worker_service_args(args: &[String]) -> bool {
+        args.iter().any(|arg| arg == "--worker-service")
+    }
+
     fn marker_matches(args: &[String], marker: &(String, String)) -> bool {
         args.windows(2).any(|pair| {
             pair[0] == marker.0 && if marker.0 == "--config" {
@@ -1745,7 +1764,8 @@ mod windows_process {
                 } else {
                     process.descendants.get(&entry.parent).map(|p| p.identity.birth_time)
                 };
-                let marker_candidate = root_exited && exe_name(entry) == expected_name;
+                let name = exe_name(entry);
+                let marker_candidate = root_exited && name == expected_name;
                 if parent_born.is_none() && !marker_candidate {
                     continue;
                 }
@@ -1756,11 +1776,20 @@ mod windows_process {
                 if !(root.birth_time..=captured).contains(&born) {
                     continue;
                 }
+                let is_moonlight = name == "moonlightweb.exe";
+                let args = if is_moonlight || marker_candidate {
+                    command_line(&child).ok()
+                } else {
+                    None
+                };
+                if is_moonlight && args.as_deref().is_some_and(is_worker_service_args) {
+                    continue;
+                }
                 let linked = parent_born.is_some_and(|parent| born >= parent)
                     && parent_pid(&child) == Some(entry.parent);
                 let marked = marker_candidate
                     && image(&child).is_ok_and(|exe| exe == process.record.exe)
-                    && command_line(&child).is_ok_and(|args| marker_matches(&args, &process.record.marker));
+                    && args.is_some_and(|args| marker_matches(&args, &process.record.marker));
                 if linked || marked {
                     process.descendants.insert(entry.pid, child);
                 }
@@ -1926,7 +1955,16 @@ mod windows_process {
             return Ok(());
         }
         let verified = (|| -> io::Result<bool> {
-            Ok(image(&root)? == expected_exe && marker_matches(&command_line(&root)?, marker))
+            if image(&root)? != expected_exe {
+                return Ok(false);
+            }
+            let args = command_line(&root)?;
+            if expected_exe.rsplit('\\').next() == Some("moonlightweb.exe")
+                && is_worker_service_args(&args)
+            {
+                return Ok(false);
+            }
+            Ok(marker_matches(&args, marker))
         })();
         match verified {
             Ok(true) => {}
@@ -2043,6 +2081,15 @@ mod windows_process {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn test_is_worker_service_args() {
+        let worker = ["MoonlightWeb.exe", "--worker-service"].map(String::from);
+        let headless = ["MoonlightWeb.exe", "--autostart", "--config", "settings.json"]
+            .map(String::from);
+        assert!(is_worker_service_args(&worker));
+        assert!(!is_worker_service_args(&headless));
     }
 }
 
@@ -2616,6 +2663,12 @@ async fn start_children(
         let mw_log = mw_dir.join("server.log");
         prepare_moonlightweb_config(&mw_cfg, &mgr.config.stream_settings)
             .map_err(|e| format!("保存 MoonlightWeb 设置失败: {e}"))?;
+        #[cfg(windows)]
+        match tokio::task::spawn_blocking(crate::vdd_client::ensure_moonlight_worker_started).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("启动 MoonlightWeb Worker 失败: {error}"),
+            Err(error) => eprintln!("启动 MoonlightWeb Worker 任务失败: {error}"),
+        }
         let child = spawn_moonlight_process(&mw_bin, &mw_cfg, &mw_log)?;
         mgr.moonlight_child = Some(ManagedChild::new(
             child, &mw_bin, "--config", &mw_cfg.to_string_lossy(), MOONLIGHT_PORTS.to_vec(),
@@ -2914,23 +2967,38 @@ pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String
         Ok::<(), String>(())
     }
     .await;
-    let service = match timeout(
+    let vdd_service = timeout(
         STOP_TIMEOUT,
         tokio::task::spawn_blocking(crate::vdd_client::stop_service),
-    )
-    .await
-    {
+    );
+    #[cfg(windows)]
+    let (vdd_service, worker_service) = tokio::join!(
+        vdd_service,
+        timeout(
+            STOP_TIMEOUT,
+            tokio::task::spawn_blocking(crate::vdd_client::stop_moonlight_worker_service),
+        ),
+    );
+    #[cfg(not(windows))]
+    let vdd_service = vdd_service.await;
+    let vdd_service = match vdd_service {
         Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
         Err(_) => Err("等待 HomeLookVddService 停止超时".into()),
     };
     if let Err(error) = display {
-        if let Err(stop_error) = &service {
+        if let Err(stop_error) = &vdd_service {
             return Err(format!("释放虚拟显示器失败: {error}；{stop_error}"));
         }
         state.lock().await.vdd_pending_release = None;
         crate::native_ui::clear_privacy_curtain_sync();
     }
-    children.and(service)
+    let result = children.and(vdd_service);
+    #[cfg(windows)]
+    let result = result.and(match worker_service {
+        Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
+        Err(_) => Err("等待 MoonlightWeb Worker 停止超时".into()),
+    });
+    result
 }
 
 pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, message: &str) {
@@ -4283,16 +4351,20 @@ mod tests {
     #[test]
     fn test_stream_settings_to_moonlight_json() {
         let mut ss = StreamSettings::default();
-        ss.quality_preset = "original".to_string();
+        assert_eq!(ss.quality_preset, "original");
+        assert_eq!(ss.bitrate_mbps, 60);
+        assert_eq!(ss.video_codec, "hevc");
+        let map = ss.to_moonlight_json();
+        assert_eq!(map["stream_bitrate"], 60000);
+        assert_eq!(map["stream_bitrate_auto"], false);
+        assert_eq!(map["video_codec"], "hevc");
+
         ss.fps = 120;
         ss.resolution = "1440p".to_string();
-        ss.video_codec = "hevc".to_string();
         ss.video_enhancement = true;
         ss.audio_source = "focused".to_string();
 
         let map = ss.to_moonlight_json();
-        assert_eq!(map.get("stream_bitrate"), Some(&json!(50000)));
-        assert_eq!(map.get("stream_bitrate_auto"), Some(&json!(false)));
         assert_eq!(map.get("stream_fps"), Some(&json!(120)));
         assert_eq!(map.get("stream_resolution"), Some(&json!("fixed")));
         assert_eq!(map.get("stream_custom_width"), Some(&json!(2560)));
@@ -4302,6 +4374,25 @@ mod tests {
         assert_eq!(map.get("video_enhancement"), Some(&json!("on")));
         assert_eq!(map.get("audio_source"), Some(&json!("focused")));
         assert!(!map.contains_key("upnp_enabled"));
+
+        for (preset, mbps, expected_kbps) in [
+            ("smooth", 60, 20000),
+            ("hd", 60, 40000),
+            ("original", 25, 60000),
+            ("custom", 4, 5000),
+            ("custom", 5, 5000),
+            ("custom", 75, 75000),
+            ("custom", 120, 120000),
+            ("custom", 121, 120000),
+            ("auto", 25, 60000),
+            ("unknown", 25, 60000),
+        ] {
+            ss.quality_preset = preset.to_string();
+            ss.bitrate_mbps = mbps;
+            let map = ss.to_moonlight_json();
+            assert_eq!(map["stream_bitrate"], expected_kbps, "{preset} ({mbps} Mbps)");
+            assert_eq!(map["stream_bitrate_auto"], false, "{preset}");
+        }
     }
 
     #[test]
@@ -5452,6 +5543,45 @@ mod tests {
         assert_eq!(normalize_custom_passcode("k9m4pq88").unwrap(), "K9M4PQ88");
         assert!(normalize_custom_passcode("123").is_err());
         assert_eq!(normalize_custom_passcode("123456789").unwrap_err().is_empty(), false);
+    }
+
+    #[test]
+    fn test_v028_config_migration() {
+        let mut legacy: PersistedConfig = serde_json::from_str(
+            r#"{"stream_settings":{"quality_preset":"auto","bitrate_mbps":25,"video_codec":"auto"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.migrated_v028_defaults);
+        apply_v028_config_migration(&mut legacy);
+        assert!(legacy.migrated_v028_defaults);
+        assert_eq!(legacy.stream_settings.quality_preset, "original");
+        assert_eq!(legacy.stream_settings.bitrate_mbps, 60);
+        assert_eq!(legacy.stream_settings.video_codec, "hevc");
+
+        for preset in ["smooth", "hd", "original", "custom"] {
+            let settings = StreamSettings {
+                quality_preset: preset.to_string(),
+                bitrate_mbps: 77,
+                video_codec: "av1".to_string(),
+                ..StreamSettings::default()
+            };
+            let mut config = PersistedConfig {
+                stream_settings: settings.clone(),
+                ..PersistedConfig::default()
+            };
+            apply_v028_config_migration(&mut config);
+            assert!(config.migrated_v028_defaults);
+            assert_eq!(config.stream_settings, settings);
+        }
+
+        let mut migrated: PersistedConfig = serde_json::from_str(
+            r#"{"migrated_v028_defaults":true,"stream_settings":{"quality_preset":"auto","bitrate_mbps":25,"video_codec":"auto"}}"#,
+        )
+        .unwrap();
+        let settings = migrated.stream_settings.clone();
+        apply_v028_config_migration(&mut migrated);
+        assert!(migrated.migrated_v028_defaults);
+        assert_eq!(migrated.stream_settings, settings);
     }
 
     #[test]

@@ -1198,6 +1198,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       <div class="hl-capsule-handle"></div>
       <div id="homelook-capsule">
         <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
+        <span class="hl-cap-status" id="hl-cap-status"></span>
         <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
@@ -1214,11 +1215,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       <div id="hl-stream-popover" hidden>
         <div class="hl-sp-grid">
           <label>画质<select id="hl-sp-quality">
-            <option value="auto">自动</option><option value="smooth">流畅 10M</option>
-            <option value="hd">高清 25M</option><option value="original">原画 50M</option>
-            <option value="custom">自定义</option>
+            <option value="smooth">流畅 20M</option><option value="hd">高清 40M</option>
+            <option value="original">原画 60M</option><option value="custom">自定义 (CBR)</option>
           </select></label>
-          <label id="hl-sp-bitrate-field" hidden>码率 (Mbps)<input id="hl-sp-bitrate" type="number" min="5" max="150" step="1" required></label>
+          <label id="hl-sp-bitrate-field" hidden>码率 (Mbps)<input id="hl-sp-bitrate" type="number" min="5" max="120" step="1" required></label>
           <label>分辨率<select id="hl-sp-resolution">
             <option value="device">匹配窗口</option><option value="source">匹配源画面</option>
             <option value="1080p">1080P</option><option value="1440p">1440P</option><option value="2160p">2160P</option>
@@ -1252,8 +1252,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       <div id="hl-toast" role="status" hidden></div>`;
     document.body.appendChild(zone);
     const hostButton = document.getElementById("hl-cap-host");
+    const streamStatus = document.getElementById("hl-cap-status");
     hostButton.textContent = hostName;
-    hostButton.title = hostName + " · 串流设置";
     if (ctx.controllerOs === "macos" || ctx.controllerOs === "windows") {{
       document.body.classList.add("hl-os-" + ctx.controllerOs);
     }}
@@ -1286,11 +1286,11 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       permBanner.hidden = true;
     }};
     let toastTimer;
-    function showToast(text) {{
+    function showToast(text, duration = 2200) {{
       toast.textContent = text;
       toast.hidden = false;
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => {{ toast.hidden = true; }}, 2200);
+      toastTimer = setTimeout(() => {{ toast.hidden = true; }}, duration);
     }}
     function refreshPermissionBanner(app) {{
       const currentHost = app?.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
@@ -1385,7 +1385,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let vddCleanup = null;
     const guardedApps = new WeakSet();
     const scaledViews = new WeakSet();
-    let draftStreamSettings = ctx.rawStreamSettings || {{}};
+    const presetBitrates = {{ smooth: 20, hd: 40, original: 60 }};
+    let draftStreamSettings = normalizeStreamDraft(ctx.rawStreamSettings || {{}});
     let displayScale;
     const popover = document.getElementById("hl-stream-popover");
     const applyButton = document.getElementById("hl-sp-apply");
@@ -1396,6 +1397,37 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       hdr: "hdr", mute_host_audio: "mute",
     }}).map(([key, id]) => [key, document.getElementById("hl-sp-" + id)]));
     const toggleFields = ["chroma_444", "hdr", "mute_host_audio"];
+    function clampBitrate(value) {{
+      const bitrate = Number(value ?? presetBitrates.original);
+      return Number.isFinite(bitrate) ? Math.min(120, Math.max(5, Math.round(bitrate))) : presetBitrates.original;
+    }}
+    function normalizeStreamDraft(settings) {{
+      const preset = settings.quality_preset;
+      return {{
+        ...settings,
+        quality_preset: preset === "custom" || Object.hasOwn(presetBitrates, preset) ? preset : "original",
+        bitrate_mbps: clampBitrate(settings.bitrate_mbps),
+      }};
+    }}
+    function refreshStreamStatusBadge(app = window.__HOMELOOK_APP__) {{
+      const settings = app?._lastStreamingSettings;
+      const liveCodec = app?.streamView?.videoCodec;
+      const codec = (liveCodec && liveCodec !== "auto" ? liveCodec : settings?.video_codec)
+        ?? draftStreamSettings.video_codec;
+      const normalized = String(codec ?? "").toLowerCase().replace(/^video\//, "").replace(".", "");
+      let codecLabel = "自动";
+      if (/^(hevc|h265|hev1|hvc1)/.test(normalized)) codecLabel = "HEVC";
+      else if (/^(av1|av01)/.test(normalized)) codecLabel = "AV1";
+      else if (/^(h264|avc)/.test(normalized)) codecLabel = "H.264";
+      const bitrate = settings?.stream_bitrate > 0
+        ? settings.stream_bitrate / 1000
+        : presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
+      const bitrateLabel = settings?.stream_bitrate_auto === true ? "动态" : `CBR ${{clampBitrate(bitrate)}}M`;
+      const status = `${{codecLabel}} · ${{bitrateLabel}}`;
+      if (streamStatus.textContent === status) return;
+      streamStatus.textContent = status;
+      hostButton.title = `${{hostName}} · 串流设置 · ${{status}}`;
+    }}
     function applyDisplayScale(mode) {{
       displayScale = mode === "fill" ? "fill" : "contain";
       try {{ localStorage.setItem("mw-hl-display-scale", displayScale); }} catch (_) {{}}
@@ -1403,6 +1435,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       window.__HOMELOOK_APP__?.streamView?._invalidateMediaRect?.();
     }}
     applyDisplayScale(draftStreamSettings.scale_mode);
+    refreshStreamStatusBadge();
 
     function refreshBitrateField() {{
       document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
@@ -1458,7 +1491,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         applyDisplayScale(previousScale);
         return showToast(coreChanged ? "保存串流设置失败" : "保存缩放模式失败");
       }}
-      draftStreamSettings = res.streamSettings || {{ ...draftStreamSettings, ...patch }};
+      draftStreamSettings = normalizeStreamDraft(res.streamSettings || {{ ...draftStreamSettings, ...patch }});
       closePopover();
       if (!coreChanged) {{
         showToast("已应用");
@@ -1471,6 +1504,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           await window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(settings, app._lastStreamHost, app);
         }} catch (_) {{}}
       }}
+      const downgradeNotice = settings._hlDowngrades?.join("；");
+      delete settings._hlDowngrades;
       try {{ localStorage.setItem("mw-streaming-settings", JSON.stringify(settings)); }} catch (_) {{}}
       // Recompute the native launch fields that are normally resolved by launchApp.
       app._fpsAuto = draftStreamSettings.fps === 0;
@@ -1492,22 +1527,29 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       else app._lastStreamingSettings = settings;
       if (!settings.stream_fps_max) delete app._lastStreamingSettings.stream_fps_max;
       app._degradeOverrides = null;
+      refreshStreamStatusBadge(app);
       if (closingSent || app.state !== "streaming") {{
-        showToast("已保存串流设置");
+        showToast(downgradeNotice || "已保存串流设置", downgradeNotice ? 4500 : undefined);
         return;
       }}
       const index = app._transportIndex || 0;
       const seamless = !isSplitWindow && !splitOpen && !privacyModeActive && app._dualSupported !== false
         && !app._relaunching && !app._standbyView && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
       showToast("正在应用串流参数并重连");
+      let reconnectFailure;
       try {{
         const relaunch = seamless ? app._seamlessRelaunch(index) : app._relaunchTransport?.(index);
         scheduleTick();
         await relaunch;
-        showToast(app.state === "streaming" ? "已应用" : "串流设置已保存，重连未完成");
+        if (app.state !== "streaming") reconnectFailure = "串流设置已保存，重连未完成";
       }} catch (_) {{
-        showToast("串流设置已保存，重新连接失败");
+        reconnectFailure = "串流设置已保存，重新连接失败";
       }}
+      refreshStreamStatusBadge(app);
+      const message = reconnectFailure && downgradeNotice
+        ? `${{reconnectFailure}}（${{downgradeNotice}}）`
+        : reconnectFailure || downgradeNotice || "已应用";
+      showToast(message, downgradeNotice ? 4500 : undefined);
     }};
 
     refreshPrivacyButton();
@@ -2091,8 +2133,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
       if (typeof state.mini === "boolean") miniButton.classList.toggle("is-active", state.mini);
       if (state.streamSettings) {{
-        draftStreamSettings = state.streamSettings;
+        draftStreamSettings = normalizeStreamDraft(state.streamSettings);
         applyDisplayScale(draftStreamSettings.scale_mode);
+        refreshStreamStatusBadge();
       }}
       if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {{
         globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
@@ -2185,6 +2228,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt;
       const view = app?.streamView;
       refreshPermissionBanner(app);
+      refreshStreamStatusBadge(app);
       if (app) installLaunchGuards(app);
       if (privacyModeActive && !privacyChanging && !streamEndedInDisplayList && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
@@ -3478,6 +3522,9 @@ html, body, #app, #main-content {
 }
 #hl-toast {
   pointer-events: none;
+  box-sizing: border-box;
+  max-width: min(420px, calc(100vw - 24px));
+  overflow-wrap: anywhere;
 }
 .hl-cap-btn.hl-cap-host {
   display: block;
@@ -3492,6 +3539,14 @@ html, body, #app, #main-content {
 }
 .hl-cap-host[aria-expanded="true"] {
   background: rgba(255, 255, 255, .13);
+}
+.hl-cap-status {
+  border-radius: 999px;
+  padding: 3px 7px;
+  background: rgba(255, 255, 255, .08);
+  color: #94a3b8;
+  font-size: 11px;
+  white-space: nowrap;
 }
 .hl-cap-btn {
   display: inline-flex;
@@ -3645,7 +3700,7 @@ window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = typeof resolveStreamSize !== 'undefine
 window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, host, appInstance) {
   if (!streamingSettings || typeof streamingSettings !== 'object') return streamingSettings;
   const targetApp = appInstance || window.__HOMELOOK_APP__;
-  const nativeHost = !(host && host.backendType && host.backendType !== 'native');
+  const downgrades = [];
   let codecAuto = typeof CODEC_AUTO !== 'undefined' && streamingSettings.video_codec === CODEC_AUTO;
   if (targetApp?._plainHttpTv && typeof plainHttpLaunchCodec === 'function') {
     const tvCodec = plainHttpLaunchCodec(streamingSettings.video_codec);
@@ -3665,13 +3720,19 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
   if (typeof applyPyrowaveChoice === 'function' && host) {
     applyPyrowaveChoice(streamingSettings, host, {});
   }
-  if (streamingSettings.hdr_enabled && !nativeHost && typeof hdrClientCapability === 'function') {
+  if (streamingSettings.hdr_enabled && typeof hdrClientCapability === 'function') {
     const cap = await hdrClientCapability();
-    if (!cap?.ok) streamingSettings.hdr_enabled = false;
+    if (!cap?.ok) {
+      streamingSettings.hdr_enabled = false;
+      downgrades.push(cap?.reason || '当前屏幕或解码器不支持 HDR，已回退至 SDR');
+    }
   }
   if (codecAuto && (streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1')) {
     if (streamingSettings.video_codec === 'av1' && streamingSettings.chroma_444_enabled) {
       streamingSettings.video_codec = 'h264';
+    }
+    if (streamingSettings.hdr_enabled) {
+      downgrades.push('当前自动编码不支持 HDR，已回退至 SDR');
     }
     streamingSettings.hdr_enabled = false;
   }
@@ -3688,9 +3749,16 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
   }
   if (streamingSettings.chroma_444_enabled && typeof chroma444ClientCapability === 'function' && typeof chroma444Codec === 'function') {
     const cap = await chroma444ClientCapability();
-    const compat = chroma444Codec(streamingSettings.video_codec, cap);
-    if (!compat) streamingSettings.chroma_444_enabled = false;
-    else streamingSettings.video_codec = compat;
+    const compat = cap && chroma444Codec(streamingSettings.video_codec, cap);
+    if (compat) streamingSettings.video_codec = compat;
+    else {
+      streamingSettings.chroma_444_enabled = false;
+      downgrades.push(cap?.reason || '当前编码器或解码器不支持 4:4:4，已回退至 4:2:0');
+    }
+  }
+  if (downgrades.length) {
+    streamingSettings._hlDowngrades = downgrades;
+    window.__HOMELOOK_ON_DOWNGRADE__?.(downgrades);
   }
   return streamingSettings;
 };
@@ -3749,7 +3817,7 @@ function deferred() {
 
 function setup({
   state = "app_list", hostUuid, appCards = cards, hostCards = cards,
-  apps = models, launch, search = "", context = {},
+  apps = models, launch, search = "", context = {}, appBindings = {},
   storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
@@ -3779,6 +3847,7 @@ function setup({
     return {
       style: {}, disabled: false, value: "", innerHTML: "", attributes: new Map(),
       dispatchEvent() {},
+      get max() { return this.attributes.get("max") ?? ""; },
       setAttribute(name, value) { this.attributes.set(name, value); },
       focus() {},
       reportValidity() { return true; },
@@ -3810,6 +3879,7 @@ function setup({
   }
   const app = {
     state, streamView: null, _nav: { mainState: { hostUuid } },
+    init() {},
     hostListView: {
       appsByHost: { [nativeHost]: { apps } },
       clearLaunching() { stopped.push("clear"); }
@@ -3850,7 +3920,6 @@ function setup({
     matchMedia(query) {
       return { addEventListener: (_, fn) => listeners.set(query, fn) };
     },
-    __HOMELOOK_DEVICE_PIXEL_SIZE__: () => ({ width: 1920, height: 1200 }),
     addEventListener: (name, fn) => listeners.set(name, fn)
   };
   window.top = window;
@@ -3861,11 +3930,15 @@ function setup({
   body.appendChild = node => {
     elements.set(node.id, node);
     for (const match of node.innerHTML.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g)) {
-      elements.set(match[1], { ...element(), hidden: /\shidden[\s>]/.test(match[0]) });
+      const el = element();
+      el.hidden = /\shidden[\s>]/.test(match[0]);
+      for (const [, name, value] of match[0].matchAll(/([\w-]+)="([^"]*)"/g)) el.setAttribute(name, value);
+      elements.set(match[1], el);
     }
   };
   const sandbox = vm.createContext({
-    window, URLSearchParams,
+    ...appBindings, MoonlightApp: app, window, URLSearchParams,
+    devicePixelSize: () => ({ width: 1920, height: 1200 }),
     location: { origin: "http://localhost:49200", search },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -3908,6 +3981,7 @@ function setup({
     }
   });
   vm.runInContext(initScript, sandbox);
+  vm.runInContext(appScript, sandbox);
 
   return {
     app, window, body, launches, actions, requests, delays, elements, element, stopped, storage, keepaliveActions,
@@ -4798,7 +4872,17 @@ async function checkPrivacyAcknowledgement() {
 
 async function checkStreamSettings() {
   const requested = [];
+  let hdrSupported = false;
+  const legacySettings = { ...JSON.parse(defaultContext).rawStreamSettings, quality_preset: "auto", bitrate_mbps: 150 };
   const sim = setup({
+    context: { rawStreamSettings: legacySettings },
+    appBindings: {
+      CODEC_AUTO: "auto",
+      autoLaunchCodec: () => "h264",
+      hdrClientCapability: async () => ({ ok: hdrSupported }),
+      chroma444ClientCapability: async () => ({ hevc: false, h264: false, decode: false }),
+      chroma444Codec: (codec, cap) => cap[codec] ? codec : null,
+    },
     onAction({ action, settings, scaleMode }) {
       if (action === "window_state") return { ok: true };
       if (action === "save_scale_mode") {
@@ -4807,18 +4891,28 @@ async function checkStreamSettings() {
       }
       assert.equal(action, "save_stream_settings");
       requested.push(settings);
-      return { ok: true, streamSettings: settings, moonlight: { stream_fps: settings.fps } };
+      const moonlight = {
+        ...(settings.quality_preset === "custom" ? customCbrSettings : {}),
+        stream_fps: settings.fps,
+        video_codec: settings.video_codec,
+        hdr_enabled: settings.hdr,
+        chroma_444_enabled: settings.chroma_444,
+      };
+      return { ok: true, streamSettings: settings, moonlight };
     }
   });
   const media = { getBoundingClientRect: () => ({ left: 5, top: 6, width: 1400, height: 900 }) };
   const containRect = { left: 5, top: 56, width: 1400, height: 800 };
   let invalidated = 0, refocused = 0, relaunches = 0;
   sim.app._seamlessRelaunch = () => { relaunches++; };
+  sim.app._lastStreamHost = { backendType: "native" };
   sim.app._lastStreamingSettings = { stream_fps: 60 };
   sim.app._degradeOverrides = { stream_height: 720 };
   await sim.runTo(300);
+  const badge = sim.elements.get("hl-cap-status");
+  assert.equal(badge.textContent, "HEVC · CBR 60M");
   const view = {
-    _firstFrameRendered: true, videoEl: media,
+    _firstFrameRendered: true, videoEl: media, videoCodec: "video/H.264",
     _computeMediaRect: () => containRect,
     _invalidateMediaRect: () => invalidated++,
     _refocusCapture: () => refocused++
@@ -4827,12 +4921,24 @@ async function checkStreamSettings() {
   await sim.runTo(600);
   assert.equal(view._computeMediaRect(media), containRect);
   const host = sim.elements.get("hl-cap-host");
+  assert.equal(badge.textContent, "H.264 · CBR 60M");
+  assert.match(host.title, /H\.264 · CBR 60M/);
   const popover = sim.elements.get("hl-stream-popover");
+  const quality = sim.elements.get("hl-sp-quality");
+  const bitrate = sim.elements.get("hl-sp-bitrate");
+  const markup = sim.elements.get("homelook-capsule-zone").innerHTML;
+  const options = markup.match(/<select id="hl-sp-quality">([\s\S]*?)<\/select>/)[1];
+  assert.deepEqual([...options.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)].map(([, value, label]) => [value, label]), [
+    ["smooth", "流畅 20M"], ["hd", "高清 40M"], ["original", "原画 60M"], ["custom", "自定义 (CBR)"],
+  ]);
+  assert.equal(bitrate.max, "120");
   const scale = sim.elements.get("hl-sp-scale");
   const fps = sim.elements.get("hl-sp-fps");
   const apply = sim.elements.get("hl-sp-apply");
   host.onclick();
   assert.equal(popover.hidden, false);
+  assert.equal(quality.value, "original");
+  assert.equal(bitrate.value, "120");
   fps.value = "30";
   sim.elements.get("hl-sp-cancel").onclick();
   assert.equal(popover.hidden, true);
@@ -4857,6 +4963,54 @@ async function checkStreamSettings() {
   assert.equal(relaunches, 1);
   host.onclick();
   assert.equal(fps.value, "0");
+  quality.value = "custom";
+  quality.onchange();
+  assert.equal(sim.elements.get("hl-sp-bitrate-field").hidden, false);
+  bitrate.value = "100";
+  await apply.onclick();
+  const storedSettings = () => JSON.parse(sim.storage.get("mw-streaming-settings"));
+  assert.equal(requested[2].bitrate_mbps, 100);
+  assert.equal(storedSettings().stream_bitrate, 100000);
+  assert.equal(storedSettings().stream_bitrate_auto, false);
+  assert.equal(badge.textContent, "H.264 · CBR 100M");
+
+  const relaunch = deferred();
+  sim.app._seamlessRelaunch = () => relaunch.promise;
+  const notices = [];
+  sim.window.__HOMELOOK_ON_DOWNGRADE__ = reasons => notices.push([...reasons]);
+  host.onclick();
+  sim.elements.get("hl-sp-hdr").checked = true;
+  sim.elements.get("hl-sp-chroma").checked = true;
+  const applying = apply.onclick();
+  await new Promise(setImmediate);
+  const toast = sim.elements.get("hl-toast");
+  assert.equal(toast.textContent, "正在应用串流参数并重连");
+  assert.equal(storedSettings().hdr_enabled, false);
+  assert.equal(storedSettings().chroma_444_enabled, false);
+  assert.equal(Object.hasOwn(storedSettings(), "_hlDowngrades"), false);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].length, 2);
+  relaunch.resolve();
+  await applying;
+  assert.equal(toast.textContent, notices[0].join("；"));
+  assert.match(toast.textContent, /回退至 SDR.*回退至 4:2:0/);
+  await sim.runTo(5000);
+  assert.equal(toast.hidden, false);
+  await sim.runTo(5100);
+  assert.equal(toast.hidden, true);
+
+  sim.app._seamlessRelaunch = async () => { throw new Error("reconnect failed"); };
+  host.onclick();
+  fps.value = "60";
+  await apply.onclick();
+  assert.equal(notices.length, 2);
+  assert.equal(toast.textContent, `串流设置已保存，重新连接失败（${notices[1].join("；")}）`);
+
+  hdrSupported = true;
+  const autoSettings = { hdr_enabled: true, video_codec: "auto" };
+  await sim.window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(autoSettings, sim.app._lastStreamHost, sim.app);
+  assert.equal(autoSettings.hdr_enabled, false);
+  assert.deepEqual(notices[2], ["当前自动编码不支持 HDR，已回退至 SDR"]);
 }
 
 let simulationCompleted = false;
@@ -4898,10 +5052,19 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
             "controllerMonitors": 2, "rawStreamSettings": crate::host::StreamSettings::default(),
         });
         let init = serde_json::to_string(&build_direct_stream_init_js("{}", &context.to_string())).unwrap();
+        let app_script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
+        let app_script = serde_json::to_string(std::str::from_utf8(&app_script).unwrap()).unwrap();
+        let custom_cbr_settings = crate::host::StreamSettings {
+            quality_preset: "custom".into(),
+            bitrate_mbps: 100,
+            ..Default::default()
+        }.to_moonlight_json();
+        let custom_cbr_settings = serde_json::to_string(&custom_cbr_settings).unwrap();
         // Inject context overrides into separate copies of the initialization script.
         let context = serde_json::to_string(&context.to_string()).unwrap();
         run_node(&format!(
-            "const initTemplate = {init};\nconst defaultContext = {context};\n{DISPLAY_SIMULATION}"
+            "const initTemplate = {init};\nconst defaultContext = {context};\n\
+             const appScript = {app_script};\nconst customCbrSettings = {custom_cbr_settings};\n{DISPLAY_SIMULATION}"
         ));
     }
 

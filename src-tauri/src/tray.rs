@@ -129,7 +129,15 @@ pub(crate) async fn cleanup_for_exit(shared: &AppShared) -> Result<(), String> {
 
     // Finish startup first. Shutdown asks the service to release its lease before exiting.
     let _vdd = shared.vdd_lifecycle.lock().await;
-    tokio::task::spawn_blocking(vdd_client::stop_service)
-        .await
-        .map_err(|error| error.to_string())?
+    tokio::task::spawn_blocking(|| {
+        let vdd_stopped = vdd_client::stop_service();
+        let worker_stopped = vdd_client::stop_moonlight_worker_service();
+        match (vdd_stopped, worker_stopped) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(vdd), Err(worker)) => Err(format!("{vdd}；{worker}")),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

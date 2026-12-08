@@ -65,12 +65,12 @@ const CLASH_DIRECT_RULES = [
 ].join("\n");
 
 const DEFAULT_STREAM_SETTINGS: StreamSettings = {
-  quality_preset: "auto",
-  bitrate_mbps: 25,
+  quality_preset: "original",
+  bitrate_mbps: 60,
   fps: 60,
   resolution: "device",
   scale_mode: "contain",
-  video_codec: "auto",
+  video_codec: "hevc",
   chroma_444: false,
   hdr: false,
   gaming_mode: false,
@@ -946,10 +946,9 @@ export default function App() {
                 <SegmentedGroup
                   value={streamSettings.quality_preset}
                   options={[
-                    { value: "auto", label: "自动" },
-                    { value: "smooth", label: "流畅 10M" },
-                    { value: "hd", label: "高清 25M" },
-                    { value: "original", label: "原画 50M" },
+                    { value: "smooth", label: "流畅 20M" },
+                    { value: "hd", label: "高清 40M" },
+                    { value: "original", label: "原画 60M" },
                     { value: "custom", label: "自定义" },
                   ]}
                   onChange={(val) =>
@@ -967,9 +966,9 @@ export default function App() {
                     <input
                       type="range"
                       min={5}
-                      max={150}
+                      max={120}
                       step={5}
-                      value={streamSettings.bitrate_mbps}
+                      value={Math.min(120, Math.max(5, streamSettings.bitrate_mbps))}
                       onChange={(e) =>
                         void updateStreamSettings({
                           bitrate_mbps: Number(e.target.value),

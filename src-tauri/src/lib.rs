@@ -263,16 +263,23 @@ pub fn run() {
                     if host_state.config_snapshot().host_enabled {
                         let exit = shared.exit.clone();
                         let started = tokio::task::spawn_blocking(move || {
-                            if exit.phase.load(Ordering::SeqCst) == RUNNING {
-                                vdd_client::ensure_service_started(std::process::id())?;
+                            if exit.phase.load(Ordering::SeqCst) != RUNNING {
+                                return;
                             }
-                            Ok::<(), String>(())
+                            if let Err(error) =
+                                vdd_client::ensure_service_started(std::process::id())
+                            {
+                                eprintln!("虚拟显示器服务启动失败: {error}");
+                            }
+                            if exit.phase.load(Ordering::SeqCst) == RUNNING {
+                                if let Err(error) = vdd_client::ensure_moonlight_worker_started() {
+                                    eprintln!("MoonlightWeb Worker 启动失败: {error}");
+                                }
+                            }
                         })
                         .await;
-                        match started {
-                            Ok(Ok(())) => (),
-                            Ok(Err(error)) => eprintln!("虚拟显示器服务启动失败: {error}"),
-                            Err(error) => eprintln!("虚拟显示器启动任务失败: {error}"),
+                        if let Err(error) = started {
+                            eprintln!("服务启动任务失败: {error}");
                         }
                     }
                 }

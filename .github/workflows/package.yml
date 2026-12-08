@@ -177,11 +177,7 @@ jobs:
           STAGING_DIR=$(mktemp -d "$RUNNER_TEMP/homelook-package.XXXXXX")
           CERT_P12="$STAGING_DIR/cert.p12"
           CERT_CER="$STAGING_DIR/HomeLookCodeSign.cer"
-          CERT_TRUSTED=false
           cleanup() {
-            if "$CERT_TRUSTED"; then
-              sudo /usr/bin/security remove-trusted-cert -d "$CERT_CER" || true
-            fi
             if [[ -f "$KEYCHAIN_PATH" ]]; then
               security delete-keychain "$KEYCHAIN_PATH" || true
             fi
@@ -196,6 +192,7 @@ jobs:
             (umask 077; CERT_P12="$CERT_P12" python3 -c 'import base64, os, pathlib, re; pathlib.Path(os.environ["CERT_P12"]).write_bytes(base64.b64decode(re.sub(r"\s+", "", os.environ["MACOS_CERT_P12_BASE64"])))')
             KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
             security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
             security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
             security import "$CERT_P12" -k "$KEYCHAIN_PATH" -P "$MACOS_CERT_PASSWORD" -A -T /usr/bin/codesign
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -208,9 +205,6 @@ jobs:
             (openssl pkcs12 -legacy -in "$CERT_P12" -passin "pass:$MACOS_CERT_PASSWORD" -clcerts -nokeys 2>/dev/null || \
               openssl pkcs12 -in "$CERT_P12" -passin "pass:$MACOS_CERT_PASSWORD" -clcerts -nokeys) | \
               openssl x509 -outform der -out "$CERT_CER"
-            # codesign needs a trusted anchor for the self-signed certificate.
-            sudo /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign "$CERT_CER"
-            CERT_TRUSTED=true
             SIGN_IDENTITY="HomeLook Self-Signed Code Signing"
             SIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
           fi

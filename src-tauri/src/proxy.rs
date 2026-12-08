@@ -726,7 +726,6 @@ pub async fn connect_to_remote(
                 "certSha256": hex::encode(expected_sha256),
                 "defaultPrivacyMode": cfg.default_privacy_mode || hs.default_privacy_mode,
                 "inputPermissionOk": hs.input_permission_ok,
-                "virtualDisplayReady": hs.virtual_display_ready,
                 "origin": format!("http://localhost:{local_port}"),
                 "windowToken": window_token,
             }),
@@ -971,28 +970,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   const targetSlot = Number(params.get("hl_slot"));
   const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
   const nativeHostUuid = "moonlightweb-native-host";
-  const noVirtualPrivacyMessage = "未检测到可用虚拟显示器，隐私模式已阻止物理屏串流";
-  let privacyModeActive = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
-  let hasVirtualCard = Boolean(ctx.virtualDisplayReady);
-  const liveAppModels = new Map();
-  let liveAppsConfirmed = false;
-  let liveHasVirtual = false;
-  let lastSeenHostApps = null;
-  let hasBaselineHostApps = false;
-  let hostAppsFresherThanLive = false;
+  const defaultPrivacyMode = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
+  let privacyModeActive = false;
   let cachedDisplays = [];
-  let privacyChanging = false;
-  let curtainActive = false;
-  let privacyCoverageUnverified = false;
-  let nullCurtainPolls = 0;
-  let hostBackupReady = false;
-  let activePrivacyGen = 0;
-  let clientPrivacySeq = 0;
-  let physicalExcludeConfirmedGen = 0;
-  let physicalExcludeAttempts = 0;
-  let physicalExcludeInFlight = false;
-  let nextPhysicalExcludeAt = 0;
-  let lastLayoutComplete = true;
   let splitOpen = false;
   let openingSplit = false;
   const wantsOthersOff = () => false;
@@ -1085,10 +1065,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     const matches = model => String(model.id) === key;
     const selectedHost = app?._selectedHost;
     const streamHost = app?._lastStreamHost;
-    return liveAppModels.get(key)
+    const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+    const hostModel = hostEntry?.apps?.find(matches);
+    return (hostEntry?.fromCache !== true && hostModel)
       || (selectedHost?.uuid === nativeHostUuid && selectedHost.apps?.find(matches))
       || (streamHost?.uuid === nativeHostUuid && streamHost.apps?.find(matches))
-      || app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps?.find(matches);
+      || hostModel;
   }}
 
   window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {{
@@ -1263,10 +1245,16 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       permBanner.hidden = permDismissed || !(permission === false
         || (permission !== true && ctx.remoteOs === "macos" && ctx.inputPermissionOk === false));
     }}
+    let privacyChanging = false;
+    let privacyCoverageUnverified = false;
+    let nullCurtainPolls = 0;
+    let activePrivacyGen = 0;
+    let clientPrivacySeq = 0;
+    let nextPrivacyPoll = 0;
+
     function refreshPrivacyButton() {{
       privacyButton.classList.toggle("is-active", privacyModeActive && !privacyCoverageUnverified);
-      privacyButton.title = curtainDropCleanupPending ? "宿主已关闭隐私屏保护"
-        : privacyCoverageUnverified ? "物理屏隐私遮罩未确认，正在重新保护" : "";
+      privacyButton.title = privacyCoverageUnverified ? "物理屏隐私遮罩未确认" : "";
       privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
     }}
     function syncOthersOff(app) {{
@@ -1276,70 +1264,34 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         localStorage.setItem("mw-streaming-settings", JSON.stringify(settings));
       }} catch (_) {{}}
       if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = false;
+    }}
+    function updatePrivacyMode(enabled, privacyGen = 0) {{
+      privacyModeActive = enabled;
+      privacyCoverageUnverified = false;
+      nullCurtainPolls = 0;
+      activePrivacyGen = enabled ? privacyGen : 0;
+      nextPrivacyPoll = Date.now() + 4000;
       refreshPrivacyButton();
     }}
-    function resetPhysicalExclusion() {{
-      physicalExcludeConfirmedGen = 0;
-      physicalExcludeAttempts = 0;
-      nextPhysicalExcludeAt = 0;
-    }}
-    function clearPhysicalExclusion(preserveGen = false) {{
-      hostBackupReady = false;
-      if (!preserveGen) activePrivacyGen = 0;
-      physicalExcludeInFlight = false;
-      resetPhysicalExclusion();
-    }}
-    function privacyOffFields(gen) {{
-      return {{ enabled: false, ...(gen > 0 ? {{ privacyGen: gen }} : {{}}) }};
-    }}
-    async function setPrivacyCurtain(app, enabled, previous = privacyModeActive, excludePhysical = false) {{
+    async function setPrivacyCurtain(app, enabled) {{
       ++clientPrivacySeq;
-      nullCurtainPolls = 0;
       privacyChanging = true;
-      if (enabled) {{
-        unexpectedDropChecked = false;
-        privacyModeActive = true;
-        refreshPrivacyButton();
-        playCrtTransition();
-      }}
-      const res = await postWindowAction("set_privacy_curtain",
-        enabled ? {{ enabled: true, excludePhysical: Boolean(excludePhysical) }} : privacyOffFields(activePrivacyGen));
+      if (enabled) playCrtTransition();
+      const res = await postWindowAction("set_privacy_curtain", enabled ? {{
+        enabled: true, excludePhysical: false
+      }} : {{
+        enabled: false, ...(activePrivacyGen > 0 ? {{ privacyGen: activePrivacyGen }} : {{}})
+      }});
       privacyChanging = false;
-      const confirmed = Boolean(res?.ok && (typeof res.curtainActive !== "boolean" || res.curtainActive === enabled));
-      if (!confirmed) {{
-        privacyModeActive = previous;
-        syncOthersOff(app);
+      if (!res?.ok || res.curtainActive !== enabled) {{
         showToast(enabled ? "无法开启隐私屏" : "无法关闭隐私屏");
         return false;
       }}
-      curtainActive = enabled;
-      curtainDropCleanupPending = false;
-      privacyCoverageUnverified = false;
-      privacyModeActive = enabled;
-      clearPhysicalExclusion();
-      if (enabled) {{
-        hostBackupReady = res?.backupReady === true;
-        activePrivacyGen = typeof res?.privacyGen === "number" && res.privacyGen > 0 ? res.privacyGen : 0;
-        nextPrivacyPoll = Date.now() + 4000;
-      }}
-      lastLayoutComplete = enabled || res?.layoutComplete !== false;
+      updatePrivacyMode(enabled, res.privacyGen);
       syncOthersOff(app);
       return true;
     }}
 
-    let privacyBootstrapPending = false;
-    let nextPrivacyPoll = Date.now() + 4000;
-    let lastPhysicalDisplayId = null;
-    let pendingPhysicalReturn = false;
-    let physicalRecoveryRetries = 0;
-    let nextPhysicalReturnAt = 0;
-    let returningToPhysical = false;
-    let physicalReturnInFlight = false;
-    let physicalOnlyRecovery = false;
-    let curtainDropProbeInFlight = false;
-    let curtainDropCleanupPending = false;
-    let nextDropProbeAt = 0;
-    let unexpectedDropChecked = false;
     let splitDisplayId = null;
     let nextSplitPoll = 0;
     const launchTimeout = 30000;
@@ -1351,8 +1303,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let launchAttemptAt = 0;
     let fallbackAttemptAt = 0;
     let displayListEnteredAt = 0;
-    let cacheProbeInFlight = false;
-    let nextCacheProbeAt = 0;
     let everStreamed = false;
     let switchingScreen = false;
     let stoppingStream = false;
@@ -1365,7 +1315,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let viewConnectedAt = 0;
     let viewGapStartedAt = 0;
     let relaunchStartedAt = 0;
-    let virtualSwitch = null;
     let startedViewEpoch = -1;
     let reconnectViewCount = 0;
     let launchEpoch = 0;
@@ -1527,131 +1476,36 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         : [nativeSelector];
       const hostEntry = app.hostListView?.appsByHost?.[nativeHostUuid];
       const models = hostEntry?.apps;
-      if (Array.isArray(models) && !hasBaselineHostApps && !liveAppsConfirmed) {{
-        lastSeenHostApps = models;
-        hasBaselineHostApps = true;
-      }} else if (hostEntry?.fromCache !== true && Array.isArray(models) && models !== lastSeenHostApps) {{
-        lastSeenHostApps = models;
-        hasBaselineHostApps = true;
-        hostAppsFresherThanLive = true;
-        liveAppModels.clear();
-        liveAppsConfirmed = false;
-        liveHasVirtual = models.some(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model));
-      }}
-      const preferHostModel = hostAppsFresherThanLive && hostEntry?.fromCache !== true;
-      const physicalHint = models?.find(model => model.device && !isModelHostApp(model) && !isAppModelVirtual(model));
-      lastPhysicalDisplayId ??= physicalDisplaysOf()[0]?.id ?? (physicalHint ? String(physicalHint.id) : null);
-
+      const useHostModels = hostEntry?.fromCache !== true && models?.length && findNativeLaunchHost(app);
+      const displays = [];
       for (const root of roots) {{
-        const displays = [];
         for (const el of document.querySelectorAll(root + cardSelector)) {{
           const hostCard = el.closest(".host-card");
           if (hostCard && hostCard.getAttribute("data-uuid") !== nativeHostUuid) continue;
           const id = el.getAttribute("data-app-id");
           if (!id) continue;
-          if (liveAppsConfirmed && !hostAppsFresherThanLive && !liveAppModels.has(id)) continue;
-          const hostModel = models?.find(a => String(a.id) === id);
-          const liveModel = liveAppModels.get(id);
-          const model = (preferHostModel ? (hostModel || liveModel) : (liveModel || hostModel)) || findAppModel(app, id);
+          const hostModel = models?.find(model => String(model.id) === id);
+          if (useHostModels && !hostModel) continue;
+          const model = hostModel || findAppModel(app, id);
           const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
           const virtual = isVirtualDisplay(model, id, name);
-          if (virtual && preferHostModel && !hostModel) continue;
           if (isModelHostApp(model, virtual) || isModelOff(model)) continue;
           if (el.querySelector(".app-card-image img")) continue;
           if (!el.querySelector(".app-card-image--host") && !virtual) continue;
           displays.push({{ id, label: name || "屏幕", virtual, el }});
         }}
-        if (displays.length) {{
-          lastPhysicalDisplayId ??= physicalDisplaysOf(displays)[0]?.id ?? null;
-          return displays.sort((a, b) => Number(a.virtual) - Number(b.virtual));
+        if (displays.length) break;
+      }}
+      if (useHostModels) {{
+        for (const model of models) {{
+          const id = String(model.id);
+          const virtual = isAppModelVirtual(model);
+          if (!isModelHostApp(model, virtual) && !isModelOff(model) && !displays.some(card => card.id === id)) {{
+            displays.push({{ id, label: model.displayName || model.name || "屏幕", virtual, el: null }});
+          }}
         }}
       }}
-      return [];
-    }}
-
-    function buildCardsFromApps(app, rawApps, renderedCards = []) {{
-      liveAppModels.clear();
-      const displays = [];
-      for (const raw of rawApps) {{
-        const id = String(raw.id);
-        const label = raw.displayName || raw.name || "屏幕";
-        const virtual = isVirtualDisplay(raw, raw.id, label);
-        const isHostApp = isModelHostApp(raw, virtual);
-        const isOff = isModelOff(raw);
-        liveAppModels.set(id, renderedCards.some(card => card.id === id) ? raw : {{
-          ...raw, name: raw.name || label, displayName: label,
-          isMadeForStream: Boolean(raw.isMadeForStream ?? virtual), isGamescope: Boolean(raw.isGamescope),
-          isHostApp, isOff
-        }});
-        if (!isHostApp) displays.push({{ id, label, virtual, off: isOff, el: null }});
-      }}
-      lastSeenHostApps = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
-      hasBaselineHostApps = true;
-      hostAppsFresherThanLive = false;
-      liveAppsConfirmed = true;
-      liveHasVirtual = displays.some(card => card.virtual && !card.off);
-      const updated = queryDisplayCards(app);
-      for (const card of displays) card.el = updated.find(other => other.id === card.id)?.el || null;
       return displays;
-    }}
-
-    async function fetchLiveDisplays(app, {{ waitForPhysicalMs = 0, waitForVirtualMs = 0 }} = {{}}) {{
-      const startedAt = Date.now();
-      const pollBudgetMs = Math.max(waitForPhysicalMs, waitForVirtualMs);
-      const budgetMs = Math.max(pollBudgetMs, 1200);
-      const deadline = startedAt + budgetMs;
-      let lastDisplays = null;
-      let attempt = 0;
-      let baselineHostApps = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
-      const checkFreshReplacement = () => {{
-        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
-        if (hostEntry?.fromCache !== true && Array.isArray(hostEntry?.apps) && hostEntry.apps !== baselineHostApps) {{
-          baselineHostApps = hostEntry.apps;
-          lastDisplays = buildCardsFromApps(app, hostEntry.apps);
-          return lastDisplays;
-        }}
-        return null;
-      }};
-      while (true) {{
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) return lastDisplays ?? checkFreshReplacement();
-        const currentAttempt = attempt++;
-        const reqTimeoutMs = currentAttempt === 0 ? Math.min(remaining, 1200) : remaining;
-        const ac = typeof AbortController === "function" ? new AbortController() : null;
-        let timeoutId;
-        let body;
-        try {{
-          body = await Promise.race([
-            fetch("/api/hosts/" + nativeHostUuid + "/apps", {{ cache: "no-store", ...(ac ? {{ signal: ac.signal }} : {{}}) }})
-              .then(resp => !resp?.ok || typeof resp.json !== "function" ? null : resp.json()),
-            new Promise(resolve => {{
-              timeoutId = setTimeout(() => {{
-                ac?.abort();
-                resolve(null);
-              }}, reqTimeoutMs);
-            }})
-          ]);
-        }} catch (err) {{
-          if (err?.code === "ERR_ASSERTION" || err?.name === "AssertionError") throw err;
-        }} finally {{
-          clearTimeout(timeoutId);
-        }}
-        if (!Array.isArray(body?.apps)) {{
-          checkFreshReplacement();
-          if (pollBudgetMs <= 0 || Date.now() >= deadline) return lastDisplays;
-        }} else {{
-          const displays = buildCardsFromApps(app, body.apps);
-          baselineHostApps = lastSeenHostApps;
-          lastDisplays = displays;
-          const physical = physicalDisplaysOf(displays)[0];
-          lastPhysicalDisplayId ??= physical?.id ?? null;
-          const elapsed = Date.now() - startedAt;
-          const waitingForPhysical = elapsed < waitForPhysicalMs && !physical;
-          const waitingForVirtual = elapsed < waitForVirtualMs && !liveHasVirtual;
-          if (!waitingForPhysical && !waitingForVirtual) return displays;
-        }}
-        await new Promise(resolve => setTimeout(resolve, Math.min(150, Math.max(1, deadline - Date.now()))));
-      }}
     }}
 
     function physicalDisplaysOf(list = cachedDisplays) {{
@@ -1665,9 +1519,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const activeCard = cachedDisplays[currentDisplayIdx];
       const rawIdx = physicals.findIndex(card => card.id === activeCard?.id);
       const physIdx = rawIdx >= 0 ? rawIdx : 0;
-      splitButton.style.display = !isSplitWindow && !privacyModeActive && ctx.controllerMonitors >= 2 && physicals.length >= 2
-        ? "inline-flex" : "none";
-      if (!privacyModeActive && physicals.length > 1) {{
+      splitButton.disabled = isSplitWindow || !(ctx.controllerMonitors >= 2) || physicals.length < 2;
+      splitButton.style.display = splitButton.disabled ? "none" : "inline-flex";
+      if (physicals.length > 1) {{
         btn.style.display = "inline-flex";
         btn.textContent = "切屏 (" + (physIdx + 1) + "/" + physicals.length + ")";
       }} else {{
@@ -1776,19 +1630,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       void stopStream(app).finally(() => {{ stoppingStream = false; }});
     }}
 
-    function liveDisplayCard(model) {{
-      return {{
-        id: String(model.id), label: model.displayName || model.name || "屏幕",
-        virtual: isAppModelVirtual(model), el: null
-      }};
-    }}
-
-    function recordDisplayLaunch(display, previousView = null) {{
-      if (display.virtual) resetPhysicalExclusion();
-      else clearPhysicalExclusion(privacyModeActive || curtainActive);
-      virtualSwitch = display.virtual && previousView ? {{ launchEpoch, previousView }} : null;
-    }}
-
     function findNativeLaunchHost(app) {{
       return [app._selectedHost, app._lastStreamHost].find(host => host?.uuid === nativeHostUuid)
         || app.hostListView?.hosts?.find(host => host.uuid === nativeHostUuid);
@@ -1814,8 +1655,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
       reconnectViewCount = 0;
-      recordDisplayLaunch(display);
-      if (!display.virtual) lastPhysicalDisplayId = display.id;
       showVeil("正在开启桌面画面", display.label, false);
       if (liveEl) liveEl.click();
       else void app.launchApp(host, model);
@@ -1835,11 +1674,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         ? [...latest, ...cachedDisplays.filter(card => !latest.some(other => other.id === card.id))]
         : latest;
       const untried = cards.filter(card => !card.off && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
-      const allowVirtual = privacyModeActive || (!physicalOnlyRecovery && !physicalDisplaysOf(cards).length);
-      const allowPhysical = !privacyModeActive
-        || (!ctx.virtualDisplayReady && curtainActive && !hasVirtualCard && !cards.some(card => card.virtual));
-      const next = (allowVirtual && untried.find(card => card.virtual))
-        || (allowPhysical && untried.find(card => !card.virtual));
+      const allowVirtual = !privacyModeActive && !physicalDisplaysOf(cards).length;
+      const next = physicalDisplaysOf(untried)[0] || (allowVirtual && untried.find(card => card.virtual));
       if (next) {{
         fallbackAttemptAt = now;
         queuedDisplayId = next.id;
@@ -1854,7 +1690,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     function fastSwitchDisplay(app, nextCard, forceInPlace = false) {{
       const nextModel = findAppModel(app, nextCard.id);
       function applyLaunchOverrides() {{
-        recordDisplayLaunch(nextCard, app.streamView);
         lastLaunchEpoch = ++launchEpoch;
         app._lastStreamApp = nextModel;
         app._sizeOnVirtualDisplay = Boolean(nextModel?.isMadeForStream || nextCard?.virtual);
@@ -1892,7 +1727,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         void app._relaunchTransport(index);
         return;
       }}
-      recordDisplayLaunch(nextCard, app.streamView);
       switchingScreen = true;
       launchAttemptAt = Date.now();
       fallbackAttemptAt = 0;
@@ -1905,30 +1739,29 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     function canSwitch(app) {{
       return app?.state === "streaming" && !closingSent && !switchingScreen && !pendingSwitch
-        && !privacyChanging && !physicalReturnInFlight && !applyButton.disabled
+        && !privacyChanging && !applyButton.disabled
         && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }}
 
-    document.getElementById("hl-cap-screen").onclick = async () => {{
+    async function switchDisplay() {{
       const app = window.__HOMELOOK_APP__;
       const physicals = physicalDisplaysOf();
       if (!canSwitch(app) || physicals.length < 2 || openingSplit) return;
-      if (privacyModeActive) return showToast("关闭隐私屏后即可切屏");
       if (splitOpen) await refreshSplitStatus();
       const nextPhysicals = physicalDisplaysOf();
-      if (!canSwitch(app) || openingSplit || privacyModeActive || nextPhysicals.length < 2) return;
+      if (!canSwitch(app) || openingSplit || nextPhysicals.length < 2) return;
       const activeCard = cachedDisplays[currentDisplayIdx];
       const rawIdx = nextPhysicals.findIndex(card => card.id === activeCard?.id);
       const physIdx = rawIdx >= 0 ? rawIdx : 0;
       fastSwitchDisplay(app, nextPhysicals[(physIdx + 1) % nextPhysicals.length]);
-    }};
+    }}
+    document.getElementById("hl-cap-screen").onclick = switchDisplay;
 
     splitButton.onclick = async () => {{
       const app = window.__HOMELOOK_APP__;
-      if (ctx.controllerMonitors < 2) return showToast("控制端仅有一台显示器，无法开启分屏");
+      if (!(ctx.controllerMonitors >= 2)) return showToast("控制端仅有一台显示器，无法开启分屏");
       const physicals = physicalDisplaysOf();
       if (isSplitWindow || openingSplit || !canSwitch(app) || physicals.length < 2) return;
-      if (privacyModeActive) return showToast("关闭隐私屏后即可分屏");
       openingSplit = true;
       try {{
         await refreshSplitStatus();
@@ -1970,186 +1803,20 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     privacyButton.onclick = async () => {{
       const app = window.__HOMELOOK_APP__;
-      if (isSplitWindow) return;
-      if (splitOpen && !openingSplit) await refreshSplitStatus();
-      if (splitOpen || openingSplit) {{
-        showToast("关闭分屏窗口后即可开启隐私屏");
-        return;
-      }}
-      if (!canSwitch(app)) return;
-      if (privacyModeActive) {{
-        physicalRecoveryRetries = 0;
-        nextPhysicalReturnAt = 0;
-        const current = cachedDisplays[currentDisplayIdx];
-        const wasOnVirtual = Boolean(current?.virtual || isAppModelVirtual(app?._lastStreamApp));
-        if (wasOnVirtual) {{
-          returningToPhysical = true;
-          scheduleTick();
-        }}
-        if (!await setPrivacyCurtain(app, false) || closingSent) {{
-          returningToPhysical = false;
-          return;
-        }}
-        await exitPrivacyToPhysical(app, "已关闭隐私屏");
-        return;
-      }}
-
-      pendingPhysicalReturn = false;
-      const current = cachedDisplays[currentDisplayIdx];
-      if (current && !current.virtual) lastPhysicalDisplayId = current.id;
-      let cards = queryDisplayCards(app);
-      let target = cards.find(card => card.virtual);
-      if (target || ctx.virtualDisplayReady || cachedDisplays.some(card => card.virtual)) {{
-        privacyChanging = true;
-        try {{
-          const live = await fetchLiveDisplays(app, {{ waitForVirtualMs: ctx.virtualDisplayReady || !target ? 2500 : 0 }});
-          if (live !== null) cards = live;
-          else {{
-            cards = queryDisplayCards(app);
-            const currentHostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
-            if (currentHostEntry?.fromCache === true) cards = cards.filter(card => !card.virtual);
-          }}
-        }} finally {{
-          privacyChanging = false;
-        }}
-        if (!canSwitch(app)) return;
-        target = cards.find(card => card.virtual && !card.off);
-      }}
-      hasVirtualCard = Boolean(target);
-      if (ctx.virtualDisplayReady && !target) {{
-        showToast(noVirtualPrivacyMessage);
-        return;
-      }}
-      if (!await setPrivacyCurtain(app, true, privacyModeActive, Boolean(target?.virtual)) || closingSent) return;
-      if (target) {{
-        cachedDisplays = cards;
-        fastSwitchDisplay(app, target, true);
-      }} else {{
-        showToast("已开启隐私屏保护");
+      if (isSplitWindow || !canSwitch(app)) return;
+      const enabled = !privacyModeActive;
+      if (await setPrivacyCurtain(app, enabled) && !closingSent) {{
+        showToast(enabled ? "已开启隐私屏保护" : "已关闭隐私屏");
       }}
     }};
 
-    async function exitPrivacyToPhysical(app, toastText) {{
-      ++clientPrivacySeq;
-      if (physicalReturnInFlight) return;
-      curtainActive = false;
-      curtainDropCleanupPending = false;
-      privacyCoverageUnverified = false;
-      nullCurtainPolls = 0;
-      privacyModeActive = false;
-      clearPhysicalExclusion();
-      const current = cachedDisplays[currentDisplayIdx];
-      const needsPhysicalReturn = pendingPhysicalReturn || current?.virtual || isAppModelVirtual(app?._lastStreamApp);
-      syncOthersOff(app);
-      refreshScreenButton();
-      pendingPhysicalReturn = false;
-      const doneToast = !lastLayoutComplete ? "已关闭隐私屏，部分显示器尚未恢复" : toastText;
-      if (closingSent || !needsPhysicalReturn) {{
-        returningToPhysical = false;
-        if (doneToast) showToast(doneToast);
-        return;
-      }}
-      physicalOnlyRecovery = true;
-      const inListReady = (app?.state === "app_list" || app?.state === "host_list")
-        && !closingSent && !switchingScreen && !pendingSwitch && !privacyChanging
-        && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
-      if (!canSwitch(app) && !inListReady) {{
-        pendingPhysicalReturn = true;
-        returningToPhysical = false;
-        if (doneToast) showToast(doneToast);
-        return;
-      }}
-
-      let cards;
-      physicalReturnInFlight = true;
-      scheduleTick();
-      const appsBeforeExit = app?.hostListView?.appsByHost?.[nativeHostUuid]?.apps ?? null;
-      try {{
-        const liveCards = await fetchLiveDisplays(app, {{ waitForPhysicalMs: !lastLayoutComplete ? 5000 : 3000 }});
-        if (closingSent) return;
-        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
-        cards = liveCards ?? (hostEntry?.fromCache !== true
-          && Array.isArray(hostEntry?.apps) && hostEntry.apps !== appsBeforeExit
-          ? buildCardsFromApps(app, hostEntry.apps) : []);
-      }} finally {{
-        physicalReturnInFlight = false;
-        if (closingSent) returningToPhysical = false;
-      }}
-      const inListNow = (app?.state === "app_list" || app?.state === "host_list")
-        && !closingSent && !switchingScreen && !pendingSwitch && !privacyChanging
-        && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
-      if (!canSwitch(app) && !inListNow) {{
-        pendingPhysicalReturn = true;
-        returningToPhysical = false;
-        return;
-      }}
-      const physicals = physicalDisplaysOf(cards);
-      const target = physicals.find(card => card.id === lastPhysicalDisplayId) || physicals[0];
-      cachedDisplays = cards;
-      if (!target) {{
-        returningToPhysical = false;
-        if (app?.state === "streaming") {{
-          const activeId = current?.id ?? String(app._lastStreamApp?.id);
-          currentDisplayIdx = cards.findIndex(card => card.id === activeId);
-          if (currentDisplayIdx < 0 && current) {{
-            currentDisplayIdx = cards.push(current) - 1;
-          }}
-          refreshScreenButton();
-        }}
-        if (!lastLayoutComplete && physicalRecoveryRetries < 3) {{
-          physicalRecoveryRetries += 1;
-          pendingPhysicalReturn = true;
-          nextPhysicalReturnAt = Date.now() + 1500;
-          showToast("正在等待被控端恢复物理显示器...");
-        }} else if (app?.state === "streaming") {{
-          showToast("未检测到物理显示器，保持当前画面");
-        }} else {{
-          stopWatchdog();
-          showVeil("未检测到可用桌面显示器", "请确认被控端已连接物理显示器后重试", true);
-        }}
-        return;
-      }}
-
-      physicalRecoveryRetries = 0;
-      nextPhysicalReturnAt = 0;
-      if (app.state === "streaming") {{
-        fastSwitchDisplay(app, target, true);
-      }} else {{
-        switchingScreen = true;
-        fallbackAttemptAt = 0;
-        triedDisplayIds.clear();
-        scheduleTick();
-        if (!launchDisplay(app, cards, target, Date.now())) {{
-          queuedDisplayId = target.id;
-          launchAttemptAt = Date.now();
-          showVeil("正在切换屏幕", target.label, false);
-          if (app.state === "host_list") {{
-            const hostTarget = app._selectedHost || app._lastStreamHost
-              || app.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
-            if (hostTarget) app.openHost?.(hostTarget);
-          }}
-        }}
-      }}
-      returningToPhysical = false;
-      if (doneToast) showToast(doneToast);
-    }}
-
     document.getElementById("hl-cap-lock").onclick = async () => {{
-      const app = window.__HOMELOOK_APP__;
-      const wasVirtual = !isSplitWindow && privacyModeActive
-        && Boolean(cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp));
-      if (wasVirtual) {{
-        returningToPhysical = true;
-        scheduleTick();
-      }}
+      const privacySeq = ++clientPrivacySeq;
       const result = await postWindowAction("lock_remote");
-      if (result?.ok) lastLayoutComplete = result?.layoutComplete !== false;
       showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
-      if (result?.ok && !isSplitWindow && result.curtainActive === false
-        && result.curtainDesired !== true && privacyModeActive) {{
-        await exitPrivacyToPhysical(window.__HOMELOOK_APP__, null);
-      }} else {{
-        returningToPhysical = false;
+      if (result?.ok && !isSplitWindow && privacySeq === clientPrivacySeq && !privacyChanging
+          && result.curtainActive === false && result.curtainDesired !== true) {{
+        updatePrivacyMode(false);
       }}
     }};
 
@@ -2204,28 +1871,29 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       app?.streamView?._invalidateMediaRect?.();
       app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
     }}
-    async function handleCurtainDrop(pollGen) {{
-      physicalRecoveryRetries = 0;
-      nextPhysicalReturnAt = 0;
-      const wasCleanupPending = curtainDropCleanupPending;
-      curtainDropCleanupPending = true;
-      privacyCoverageUnverified = true;
-      curtainActive = false;
-      refreshPrivacyButton();
-      returningToPhysical = true;
-      privacyChanging = true;
-      const res = await postWindowAction("set_privacy_curtain", privacyOffFields(pollGen));
-      privacyChanging = false;
-      if (!res?.ok || res.curtainActive === true || res.curtainDesired === true) {{
-        returningToPhysical = false;
-        nextDropProbeAt = Date.now() + 4000;
-        if (!wasCleanupPending) showToast("宿主已关闭隐私屏，无法确认显示器已恢复");
+    function applyPrivacyStatus(state, privacySeq) {{
+      if (closingSent || privacySeq !== clientPrivacySeq || !privacyModeActive || privacyChanging) return;
+      if (typeof state?.curtainActive !== "boolean") {{
+        if (++nullCurtainPolls === 3 && !privacyCoverageUnverified) {{
+          privacyCoverageUnverified = true;
+          refreshPrivacyButton();
+          showToast("与被控端隐私状态失联");
+        }}
         return;
       }}
-      lastLayoutComplete = res.layoutComplete !== false;
-      await exitPrivacyToPhysical(window.__HOMELOOK_APP__, "宿主已关闭隐私屏保护");
+      nullCurtainPolls = 0;
+      if (!state.curtainActive && state.curtainDesired !== true) {{
+        updatePrivacyMode(false);
+        showToast("宿主已关闭隐私屏保护");
+        return;
+      }}
+      const unverified = !state.curtainActive;
+      if (privacyCoverageUnverified === unverified) return;
+      privacyCoverageUnverified = unverified;
+      refreshPrivacyButton();
+      showToast(unverified ? "物理屏隐私遮罩未确认，正在重新保护" : "物理屏隐私保护已恢复");
     }}
-    function applyWindowState(state, pollSeq, pollGen) {{
+    function applyWindowState(state) {{
       if (!state?.ok) return;
       if (typeof state.controllerMonitors === "number") {{
         ctx.controllerMonitors = state.controllerMonitors;
@@ -2235,45 +1903,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (state.streamSettings) {{
         draftStreamSettings = state.streamSettings;
         applyDisplayScale(draftStreamSettings.scale_mode);
-      }}
-      if (pollSeq === clientPrivacySeq && privacyModeActive && !privacyChanging && !isSplitWindow) {{
-        if (pollGen === activePrivacyGen && (state.privacyGen == null || state.privacyGen === pollGen)
-            && virtualPrivacyActive(window.__HOMELOOK_APP__)) {{
-          if (state.backupReady === true && !hostBackupReady) {{
-            hostBackupReady = true;
-            physicalExcludeAttempts = 0;
-          }}
-          if (state.physicalExcluded === true) physicalExcludeConfirmedGen = pollGen;
-          else if (state.physicalExcluded === false && physicalExcludeConfirmedGen === pollGen) resetPhysicalExclusion();
-        }}
-        if (typeof state.curtainActive === "boolean") nullCurtainPolls = 0;
-        if (state.curtainActive === false && state.curtainDesired === true) {{
-          curtainActive = false;
-          if (!privacyCoverageUnverified || curtainDropCleanupPending) {{
-            curtainDropCleanupPending = false;
-            privacyCoverageUnverified = true;
-            refreshPrivacyButton();
-            showToast("物理屏隐私遮罩未确认，正在重新保护");
-          }}
-        }} else if (state.curtainActive === true && privacyCoverageUnverified) {{
-          curtainDropCleanupPending = false;
-          privacyCoverageUnverified = false;
-          curtainActive = true;
-          refreshPrivacyButton();
-          showToast("物理屏隐私保护已恢复");
-        }} else if ((curtainActive || privacyCoverageUnverified) && state.curtainActive === false) {{
-          void handleCurtainDrop(pollGen);
-        }} else if ((curtainActive || privacyCoverageUnverified) && state.curtainActive == null) {{
-          nullCurtainPolls += 1;
-          if (nullCurtainPolls >= 3) {{
-            const wasUnverified = privacyCoverageUnverified;
-            curtainActive = false;
-            privacyCoverageUnverified = true;
-            nullCurtainPolls = 0;
-            refreshPrivacyButton();
-            if (!wasUnverified) showToast("与被控端隐私状态失联");
-          }}
-        }}
       }}
       if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {{
         globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
@@ -2318,7 +1947,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       switchingScreen = false;
       everStreamed = true;
       closingSent = true;
-      nextCacheProbeAt = 0;
       stopWatchdog();
       showVeil("正在断开连接", "", false);
       const app = window.__HOMELOOK_APP__;
@@ -2341,45 +1969,13 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let hasLiveFrame = false;
     function stopWatchdog() {{
       watchdogStopped = true;
-      curtainDropProbeInFlight = false;
       clearTimeout(tickTimer);
-    }}
-    function virtualPrivacyActive(app) {{
-      return privacyModeActive && curtainActive && activePrivacyGen > 0 && ctx.remoteOs !== "macos"
-        && (cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp));
-    }}
-    function needsPhysicalExclusion(app) {{
-      return virtualPrivacyActive(app) && (hostBackupReady || (ctx.remoteOs === "windows" && ctx.virtualDisplayReady))
-        && physicalExcludeConfirmedGen !== activePrivacyGen && physicalExcludeAttempts < 12;
-    }}
-    function requestPhysicalExclusion(app) {{
-      const reqGen = activePrivacyGen;
-      physicalExcludeInFlight = true;
-      ++physicalExcludeAttempts;
-      void postWindowAction("exclude_privacy_physical", {{ privacyGen: reqGen }}).then(res => {{
-        if (reqGen !== activePrivacyGen || !privacyModeActive) return;
-        physicalExcludeInFlight = false;
-        if (!virtualPrivacyActive(app)) return;
-        if (res?.ok === true && (res.privacyGen == null || res.privacyGen === reqGen)) {{
-          hostBackupReady ||= res.backupReady === true;
-          if (res.physicalExcluded === true) {{
-            physicalExcludeConfirmedGen = reqGen;
-            return;
-          }}
-        }}
-        if (physicalExcludeConfirmedGen === reqGen) return;
-        if (physicalExcludeAttempts >= 12) showToast("物理屏尚未完全排除，隐私遮罩已保持覆盖");
-        nextPhysicalExcludeAt = Date.now() + (res?.ok ? 800 : 500);
-        scheduleTick();
-      }});
     }}
     function scheduleTick(delay) {{
       clearTimeout(tickTimer);
       if (watchdogStopped) return;
       const app = window.__HOMELOOK_APP__;
-      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch && !pendingPhysicalReturn
-        && !returningToPhysical && !physicalReturnInFlight && !curtainDropProbeInFlight
-        && !needsPhysicalExclusion(app)
+      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch
         && !app?._relaunching && !app?._standbyView && !app?._standbyLaunching;
       tickTimer = setTimeout(() => {{
         try {{
@@ -2395,26 +1991,18 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const app = window.__HOMELOOK_APP__;
       const isStreaming = app?.state === "streaming";
       const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
-      const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt
-        && !returningToPhysical && !physicalReturnInFlight && !pendingPhysicalReturn;
+      const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt;
       const view = app?.streamView;
       refreshPermissionBanner(app);
       if (app) installLaunchGuards(app);
-      if (privacyModeActive && (curtainActive || privacyCoverageUnverified) && !privacyChanging
-        && !isSplitWindow && !returningToPhysical && !curtainDropProbeInFlight
-        && !(inDisplayList && nextDropProbeAt)
-        && !(streamEndedInDisplayList && privacyCoverageUnverified) && now >= nextPrivacyPoll) {{
+      if (privacyModeActive && !privacyChanging && !streamEndedInDisplayList && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
-        const pollSeq = clientPrivacySeq;
-        const pollGen = activePrivacyGen;
-        void postWindowAction("window_state", {{ includeCurtain: true }})
-          .then(state => applyWindowState(state, pollSeq, pollGen));
-      }}
-      const inListReady = inDisplayList && !closingSent && !switchingScreen && !pendingSwitch
-        && !privacyChanging && !physicalReturnInFlight && !stoppingStream && !app?._relaunching;
-      if (pendingPhysicalReturn && now >= nextPhysicalReturnAt
-        && !privacyModeActive && !isSplitWindow && !closingSent && (canSwitch(app) || inListReady)) {{
-        void exitPrivacyToPhysical(app, null);
+        const privacySeq = clientPrivacySeq;
+        const windowRequest = windowStateRequest;
+        void postWindowAction("window_state", {{ includeCurtain: true }}).then(state => {{
+          applyPrivacyStatus(state, privacySeq);
+          if (windowRequest === windowStateRequest) applyWindowState(state);
+        }});
       }}
       if (splitOpen && !openingSplit && now >= nextSplitPoll) {{
         nextSplitPoll = now + 1000;
@@ -2455,20 +2043,11 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const frameReady = view?._firstFrameRendered === true
         || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0)
         || (view?._firstFrameRendered == null && !video && canvas?.width > 0 && canvas.height > 0
-          && (!switchingScreen || virtualSwitch || startedViewEpoch === launchEpoch));
-      // A reused renderer may clear its frame before presenting the new stream.
-      if (virtualSwitch && launchEpoch > virtualSwitch.launchEpoch && !frameReady) virtualSwitch.previousView = null;
-      const currentLaunch = !virtualSwitch || (launchEpoch > virtualSwitch.launchEpoch
-        && (startedViewEpoch === launchEpoch || view !== virtualSwitch.previousView));
-      hasLiveFrame = isStreaming && queuedDisplayId === null && view && currentLaunch
+          && (!switchingScreen || startedViewEpoch === launchEpoch));
+      hasLiveFrame = isStreaming && queuedDisplayId === null && view
         && (view !== ignoredView || startedViewEpoch === launchEpoch) && !app._relaunching && frameReady;
       if (hasLiveFrame) {{
-        virtualSwitch = null;
-        if (!privacyChanging && !returningToPhysical && !physicalExcludeInFlight
-            && now >= nextPhysicalExcludeAt && needsPhysicalExclusion(app)) requestPhysicalExclusion(app);
         everStreamed = true;
-        unexpectedDropChecked = false;
-        nextDropProbeAt = 0;
         switchingScreen = false;
         fallbackAttemptAt = 0;
         ignoredView = null;
@@ -2493,12 +2072,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (queuedDisplayId !== null) {{
         if (inDisplayList && !stoppingStream) {{
           const cards = queryDisplayCards(app);
-          let display = cards.find(card => card.id === queuedDisplayId);
-          const model = liveAppModels.get(queuedDisplayId);
-          if (!display && model && !isModelOff(model) && !isModelHostApp(model)) {{
-            display = liveDisplayCard(model);
-            cards.push(display);
-          }}
+          const display = cards.find(card => card.id === queuedDisplayId);
           if (display && launchDisplay(app, cards, display, now, fallbackAttemptAt !== 0)) return;
         }}
         if (now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout) recoverDisplay(app, now);
@@ -2532,140 +2106,45 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
       if (inDisplayList) {{
         if (streamEndedInDisplayList) {{
-          if (!isSplitWindow && privacyModeActive
-            && (curtainActive || curtainDropCleanupPending) && !unexpectedDropChecked
-            && (cachedDisplays[currentDisplayIdx]?.virtual || isAppModelVirtual(app?._lastStreamApp))) {{
-            if (!curtainDropProbeInFlight && now >= nextDropProbeAt) {{
-              curtainDropProbeInFlight = true;
-              const pollSeq = clientPrivacySeq;
-              const pollGen = activePrivacyGen;
-              void postWindowAction("window_state", {{ includeCurtain: true }}).then(res => {{
-                if (!curtainDropProbeInFlight) return;
-                curtainDropProbeInFlight = false;
-                if (pollSeq !== clientPrivacySeq) return;
-                applyWindowState(res, pollSeq, pollGen);
-                if (privacyCoverageUnverified || (res?.ok && (res.curtainActive === false || nullCurtainPolls > 0))) {{
-                  nextDropProbeAt = Date.now() + 4000;
-                }} else {{
-                  unexpectedDropChecked = true;
-                }}
-              }});
-            }}
-            return;
-          }}
           if (!closingSent) {{
             closingSent = true;
-            nextCacheProbeAt = 0;
             stopWatchdog();
             showVeil("远控已结束", "", false);
             void postWindowAction("close");
           }}
           return;
         }}
-        if (returningToPhysical || physicalReturnInFlight || pendingPhysicalReturn || curtainDropProbeInFlight) return;
         if (launchAttemptAt) {{
           const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
           if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
           return;
         }}
-        if (!displayListEnteredAt) {{
-          displayListEnteredAt = now;
-          nextCacheProbeAt = 0;
-        }}
+        if (!displayListEnteredAt) displayListEnteredAt = now;
         const elapsed = now - displayListEnteredAt;
-        let cards = queryDisplayCards(app);
-        const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
-        const appHostUuid = app._nav?.mainState?.hostUuid;
-        if (!liveAppsConfirmed && hostEntry?.fromCache !== true
-            && Array.isArray(hostEntry?.apps) && hostEntry.apps.length > 0
-            && (app.state !== "app_list" || !appHostUuid || appHostUuid === nativeHostUuid)
-            && findNativeLaunchHost(app)) {{
-          const modelCards = buildCardsFromApps(app, hostEntry.apps, cards).filter(card => !card.off);
-          cards = [
-            ...cards.filter(card => modelCards.some(modelCard => modelCard.id === card.id)),
-            ...modelCards.filter(modelCard => !cards.some(card => card.id === modelCard.id))
-          ];
-        }}
-        if (privacyModeActive && hostEntry?.fromCache === true && liveAppsConfirmed) {{
-          cards = cards.filter(card => {{
-            const model = liveAppModels.get(card.id);
-            return model && !isModelOff(model) && !isModelHostApp(model);
-          }});
-        }}
-        let virtual = cards.find(card => card.virtual);
-        if (privacyModeActive && liveAppsConfirmed && liveHasVirtual && !virtual) {{
-          const model = [...liveAppModels.values()]
-            .find(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model));
-          if (model) {{
-            virtual = liveDisplayCard(model);
-            cards.push(virtual);
-          }}
-        }}
-        if (liveAppsConfirmed) {{
-          for (const model of liveAppModels.values()) {{
-            if (!isModelOff(model) && !isModelHostApp(model) && !isAppModelVirtual(model)) {{
-              const id = String(model.id);
-              if (!cards.some(existing => existing.id === id)) cards.push(liveDisplayCard(model));
-            }}
-          }}
-        }}
-        const waitingForCache = privacyModeActive && !liveAppsConfirmed
-          && (hostEntry?.fromCache === true
-            || (!virtual && !hostEntry?.apps?.length && (hasVirtualCard || ctx.virtualDisplayReady)));
-        const waitingForVdd = privacyModeActive && ctx.virtualDisplayReady && !virtual && elapsed < 5000;
-        if ((waitingForCache || waitingForVdd) && elapsed < 15000) {{
-          if (!virtual && elapsed < 2500) return;
-          if (!cacheProbeInFlight && now >= nextCacheProbeAt) {{
-            cacheProbeInFlight = true;
-            void fetchLiveDisplays(app, {{ waitForVirtualMs: 1200 }}).finally(() => {{
-              cacheProbeInFlight = false;
-              nextCacheProbeAt = Date.now() + 300;
-              if (hostEntry?.fromCache !== true && liveAppsConfirmed) scheduleTick(0);
+        const cards = queryDisplayCards(app);
+        const physicals = physicalDisplaysOf(cards);
+        const display = isSplitWindow ? physicals.find(card => card.id === targetDisplayId)
+          : physicals[0] || (!defaultPrivacyMode && cards[0]);
+        if (display && defaultPrivacyMode && !privacyModeActive) {{
+          if (!privacyChanging) {{
+            void setPrivacyCurtain(app, true).then(ok => {{
+              if (closingSent) return;
+              if (ok) {{
+                scheduleTick(0);
+              }} else {{
+                stopWatchdog();
+                document.getElementById("hl-btn-retry").hidden = true;
+                showVeil("无法开启隐私屏", "物理屏幕隐私保护未确认，已停止自动发起串流", true);
+              }}
             }});
           }}
-          return;
-        }}
-        if (privacyModeActive && cacheProbeInFlight && elapsed < 15000
-            && (hostEntry?.fromCache === true
-              || (!virtual && (!hostEntry?.apps?.length || !hostAppsFresherThanLive)))) return;
-        const liveWithoutVirtual = liveAppsConfirmed ? !liveHasVirtual
-          : hostEntry?.fromCache !== true && (hostAppsFresherThanLive ? !liveHasVirtual
-            : hostEntry?.apps?.length > 0
-              && !hostEntry.apps.some(model => !isModelOff(model) && !isModelHostApp(model) && isAppModelVirtual(model)));
-        hasVirtualCard = Boolean(virtual || (!liveWithoutVirtual && (hasVirtualCard || ctx.virtualDisplayReady)));
-        const privacyBlockedNoVirtual = privacyModeActive && ctx.virtualDisplayReady && liveWithoutVirtual
-          && (liveAppsConfirmed || !virtual);
-        if (privacyBlockedNoVirtual) {{
-          stopWatchdog();
-          showVeil("未检测到可用虚拟显示器", noVirtualPrivacyMessage, true);
-          showToast(noVirtualPrivacyMessage);
-          return;
-        }}
-        const physical = physicalDisplaysOf(cards)[0];
-        const display = isSplitWindow ? cards.find(card => card.id === targetDisplayId)
-          : privacyModeActive ? !waitingForCache && (virtual || (!ctx.virtualDisplayReady && !hasVirtualCard && physical))
-          : physical || cards[0];
-        if (display && privacyModeActive && !curtainActive) {{
-          if (privacyBootstrapPending || privacyCoverageUnverified) return;
-          syncOthersOff(app);
-          privacyBootstrapPending = true;
-          void setPrivacyCurtain(app, true, false, Boolean(display.virtual)).then(ok => {{
-            privacyBootstrapPending = false;
-            if (closingSent) return;
-            if (ok) {{
-              launchDisplay(app, cards, display, Date.now());
-            }} else {{
-              stopWatchdog();
-              document.getElementById("hl-btn-retry").hidden = true;
-              showVeil("无法开启隐私屏", "物理屏幕隐私保护未确认，已停止自动发起串流", true);
-            }}
-          }});
           return;
         }}
         if (display && launchDisplay(app, cards, display, now)) return;
         if (elapsed >= 15000) {{
           stopWatchdog();
-          showVeil("未检测到可用桌面显示器", "请确认被控端已连接显示器或已启用虚拟屏", true);
+          const hint = defaultPrivacyMode ? "请确认被控端已连接物理显示器" : "请确认被控端已连接显示器或已启用虚拟屏";
+          showVeil("未检测到可用桌面显示器", hint, true);
         }}
         return;
       }}
@@ -3212,9 +2691,6 @@ async fn handle_window_control_action(
                 "fullscreen": win.is_fullscreen().unwrap_or(false),
                 "controllerMonitors": controller_monitors,
                 "curtainActive": status.as_ref().and_then(|v| v["curtain_active"].as_bool()),
-                "physicalExcluded": status.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
-                "backupReady": status.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
-                "privacyGen": status.as_ref().and_then(|v| v["privacy_gen"].as_u64()),
                 "curtainDesired": status.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
             })
         }
@@ -3259,25 +2735,21 @@ async fn handle_window_control_action(
                 "ok": ok,
                 "curtainActive": curtain_active,
                 "curtainDesired": data.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
-                "topologyRestored": data.as_ref().and_then(|v| v["topology_restored"].as_bool()),
-                "layoutComplete": data.as_ref().and_then(|v| v["layout_complete"].as_bool()),
             })
         }
         "set_privacy_curtain" if !is_split => {
             let enabled = body["enabled"].as_bool() == Some(true);
-            let exclude_physical = body["excludePhysical"].as_bool().unwrap_or(true);
             let timeout = Duration::from_millis(4500);
             let privacy_gen = body["privacyGen"].as_u64().filter(|&g| g > 0);
             let previous_gen = privacy_gen.unwrap_or_else(|| meta.last_privacy_gen.load(Ordering::Acquire));
             let guarded_action;
-            let (action, fallback) = match (enabled, exclude_physical, privacy_gen) {
-                (true, false, _) => ("privacy_on_curtain_only", Some("privacy_on")),
-                (true, true, _) => ("privacy_on", None),
-                (false, _, Some(gen)) => {
+            let (action, fallback) = match (enabled, privacy_gen) {
+                (true, _) => ("privacy_on_curtain_only", None),
+                (false, Some(gen)) => {
                     guarded_action = format!("privacy_off:{gen}");
                     (guarded_action.as_str(), Some("privacy_off"))
                 }
-                (false, _, None) => ("privacy_off", None),
+                (false, None) => ("privacy_off", None),
             };
             let (status, mut data) =
                 send_host_action_status_json(meta.fwd_hs, &meta.passcode, &meta.session_id, action, timeout).await;
@@ -3302,30 +2774,7 @@ async fn handle_window_control_action(
                 "enabled": enabled,
                 "curtainActive": curtain_active.unwrap_or(false),
                 "curtainDesired": curtain_desired,
-                "physicalExcluded": data.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
-                "backupReady": data.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
                 "privacyGen": confirmed_gen,
-                "topologyRestored": data.as_ref().and_then(|v| v["topology_restored"].as_bool()),
-                "layoutComplete": data.as_ref().and_then(|v| v["layout_complete"].as_bool()),
-            })
-        }
-        "exclude_privacy_physical" if !is_split => {
-            let Some(privacy_gen) = body["privacyGen"].as_u64().filter(|&g| g > 0) else {
-                return json!({ "ok": false, "physicalExcluded": false, "backupReady": false });
-            };
-            let (status, data) = send_host_action_status_json(
-                meta.fwd_hs, &meta.passcode, &meta.session_id,
-                &format!("privacy_exclude_physical:{privacy_gen}"), Duration::from_millis(3600),
-            ).await;
-            if status == Some(400) {
-                return json!({ "ok": true, "legacy": true, "physicalExcluded": false, "backupReady": false });
-            }
-            json!({
-                "physicalExcluded": data.as_ref().and_then(|v| v["physicalExcluded"].as_bool()).unwrap_or(false),
-                "backupReady": data.as_ref().and_then(|v| v["backup_ready"].as_bool()).unwrap_or(false),
-                "privacyGen": data.as_ref().and_then(|v| v["privacy_gen"].as_u64()),
-                "ok": data.as_ref().and_then(|v| v["ok"].as_bool()) == Some(true),
-                "curtainActive": data.as_ref().and_then(|v| v["curtain_active"].as_bool()),
             })
         }
         "save_stream_settings" => {
@@ -4058,25 +3507,30 @@ function deferred() {
 function setup({
   state = "app_list", hostUuid, appCards = cards, hostCards = cards,
   apps = models, launch, search = "", context = {},
-  storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction, onFetch
+  storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
   const launches = [], actions = [], stopped = [];
   let now = 1;
   let nextTimer = 0;
   let mockPrivacyGen = 0;
+  let mockCurtainActive = false;
   const timers = new Map();
   const listeners = new Map();
   const requests = [];
   const delays = [];
   const elements = new Map();
-  function defaultAction({ action, enabled, excludePhysical }) {
-    if (action === "exclude_privacy_physical") return { ok: true, physicalExcluded: true };
+  function defaultAction({ action, enabled, excludePhysical, includeCurtain }) {
+    if (action === "window_state" && includeCurtain) {
+      return { ok: true, curtainActive: mockCurtainActive, curtainDesired: mockCurtainActive };
+    }
     if (action !== "set_privacy_curtain") return { ok: true };
-    return {
-      ok: true, curtainActive: Boolean(enabled), curtainDesired: Boolean(enabled), backupReady: Boolean(enabled && excludePhysical),
-      privacyGen: enabled ? ++mockPrivacyGen : 0, topologyRestored: !enabled, layoutComplete: true
-    };
+    if (enabled) {
+      assert.equal(excludePhysical, false);
+      mockPrivacyGen++;
+    }
+    mockCurtainActive = enabled;
+    return { ok: true, curtainActive: enabled, curtainDesired: enabled, privacyGen: enabled ? mockPrivacyGen : 0 };
   }
   function element() {
     return {
@@ -4157,9 +3611,9 @@ function setup({
     addEventListener: (name, fn) => listeners.set(name, fn)
   };
   window.top = window;
-  const initScript = initTemplate
-    .replace(defaultContext, () => JSON.stringify({ ...JSON.parse(defaultContext), ...context }))
-    .replace(/\}\)\(\);$/, 'globalThis.confirmedGen = () => physicalExcludeConfirmedGen; globalThis.readPrivacyState = () => ({ privacyModeActive, curtainActive, privacyCoverageUnverified, nullCurtainPolls });\n$&');
+  const initScript = initTemplate.replace(defaultContext, () => JSON.stringify({
+    ...JSON.parse(defaultContext), ...context
+  }));
   const body = element();
   body.appendChild = node => {
     elements.set(node.id, node);
@@ -4168,7 +3622,7 @@ function setup({
     }
   };
   const sandbox = vm.createContext({
-    window, URLSearchParams, AbortController,
+    window, URLSearchParams,
     location: { origin: "http://localhost:49200", search },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -4199,14 +3653,10 @@ function setup({
     },
     clearTimeout(id) { timers.delete(id); },
     fetch(url, opts) {
-      const response = onFetch?.(url, opts);
-      if (response !== undefined) return Promise.resolve(response);
-      if (url === "/api/hosts/" + nativeHost + "/apps") {
-        return Promise.resolve({
-          ok: true, json: async () => ({ apps: app.hostListView?.appsByHost?.[nativeHost]?.apps ?? apps })
-        });
+      if (url !== "/__homelook__/window") {
+        actions.push(url);
+        return Promise.resolve({ ok: false });
       }
-      assert.equal(url, "/__homelook__/window");
       const data = JSON.parse(opts.body);
       actions.push(data.action);
       requests.push(data);
@@ -4218,8 +3668,6 @@ function setup({
   return {
     app, window, body, launches, actions, requests, delays, elements, element, stopped, storage,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
-    confirmedGen: () => sandbox.confirmedGen(),
-    privacyState: () => ({ ...sandbox.readPrivacyState() }),
     resize: () => listeners.get("resize")(),
     changePixelRatio(ratio) {
       const query = "(resolution: " + window.devicePixelRatio + "dppx)";
@@ -4400,7 +3848,7 @@ async function run() {
   };
   fast.app._relaunchTransport = function(index) {
     switches.push(["in-place", index, this._lastStreamApp.id, this._lastStreamingSettings.others_off]);
-    if (this._lastStreamApp.id !== 1000) this._startStreamView({ _firstFrameRendered: true });
+    this._startStreamView({ _firstFrameRendered: true });
   };
   fast.app._lastStreamingSettings = {};
   await fast.runTo(600);
@@ -4415,50 +3863,28 @@ async function run() {
   assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
   await fast.runTo(1000);
 
-  const settings = () => JSON.parse(fast.storage.get("mw-streaming-settings"));
-  const privacy = fast.elements.get("hl-cap-privacy");
-  await privacy.onclick();
-  assert.equal(settings().others_off, false);
-  assert.equal(privacy.classList.names.has("is-active"), true);
-  assert.deepEqual(switches.at(-1), ["in-place", 2, 1000, false]);
-  assert.equal(fast.app._sizeOnVirtualDisplay, true);
-  await fast.runTo(1200);
-  assert.ok(!fast.actions.includes("exclude_privacy_physical"));
-  const reusedView = fast.app.streamView;
-  reusedView._firstFrameRendered = false;
-  fast.app._startStreamView(reusedView);
-  assert.equal(fast.app.streamView, reusedView);
-  await fast.runTo(2200);
-  assert.ok(!fast.actions.includes("exclude_privacy_physical"));
-  delete reusedView._firstFrameRendered;
-  reusedView.canvas = { width: 1920, height: 1080 };
-  await fast.runTo(2400);
-  assert.equal(fast.actions.filter(action => action === "exclude_privacy_physical").length, 1);
-  await privacy.onclick();
-  assert.equal(settings().others_off, false);
-  assert.equal(privacy.classList.names.has("is-active"), false);
-  assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
   assert.equal(fast.app._sizeOnVirtualDisplay, false);
+  assert.equal(fast.elements.get("hl-cap-screen").textContent, "切屏 (1/2)");
   assert.deepEqual(fast.stopped, []);
 
-  // Model metadata identifies the virtual display even if its name is localized.
-  const defaultPrivacy = setup({
-    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
-    appCards: [physical, { ...virtual, name: "HomeLook" }],
-    apps: [{ id: 1, device: true }, { id: 2, device: { key: "moonlightweb-virtual-display" } }]
-  });
-  await defaultPrivacy.runTo(300);
-  assert.deepEqual(defaultPrivacy.launches, ["2"]);
-  assert.equal(JSON.parse(defaultPrivacy.storage.get("mw-streaming-settings")).others_off, false);
-  const privacyReq = defaultPrivacy.requests.find(r => r.action === "set_privacy_curtain");
-  assert.ok(privacyReq);
-  assert.equal(privacyReq.enabled, true);
-  assert.equal(defaultPrivacy.elements.get("hl-crt-fx").classList.names.has("is-playing"), true);
+  await fast.elements.get("hl-cap-privacy").onclick();
+  fast.app._dualSupported = true;
+  await fast.elements.get("hl-cap-screen").onclick();
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 3, false]);
+  await fast.runTo(1200);
+  assert.equal(fast.elements.get("hl-cap-screen").textContent, "切屏 (2/2)");
+  await fast.elements.get("hl-cap-screen").onclick();
+  assert.deepEqual(switches.at(-1), ["in-place", 2, 1, false]);
+  await fast.runTo(1400);
+  assert.equal(fast.elements.get("hl-cap-screen").textContent, "切屏 (1/2)");
+  assert.equal(fast.elements.get("hl-cap-privacy").classList.contains("is-active"), true);
 
   const splitStorage = new Map([["mw-streaming-settings", '{"others_off":true}']]);
-  const split = setup({ search: "?hl_display=2&hl_slot=1", storage: splitStorage });
+  const split = setup({
+    appCards: [...cards, secondPhysical], search: "?hl_display=3&hl_slot=1", storage: splitStorage
+  });
   await split.runTo(300);
-  assert.deepEqual(split.launches, ["2"]);
+  assert.deepEqual(split.launches, ["3"]);
   assert.equal(splitStorage.get("mw-streaming-settings"), '{"others_off":true}');
   assert.equal(split.elements.get("hl-cap-privacy").hidden, true);
   const quit = [], splitLaunch = [];
@@ -4470,7 +3896,7 @@ async function run() {
     quitApp: async (_, data) => quit.push(data),
     launchApp: async (_, id, data) => {
       splitLaunch.push([id, data]);
-      return { status: id === "2" ? "streaming" : "dual_unavailable" };
+      return { status: id === "3" ? "streaming" : "dual_unavailable" };
     }
   };
   split.configure(backend);
@@ -4479,7 +3905,7 @@ async function run() {
   await backend.quitApp("native", { session_slot: 0 });
   assert.equal(quit[0].session_slot, 1);
   assert.equal(quit[0].client_uniqueid, "id-1");
-  await backend.launchApp("native", "2", { others_off: true, session_slot: 0 });
+  await backend.launchApp("native", "3", { others_off: true, session_slot: 0 });
   assert.equal(splitLaunch[0][1].session_slot, 1);
   assert.equal(splitLaunch[0][1].standby, true);
   assert.equal(splitLaunch[0][1].others_off, false);
@@ -4495,15 +3921,16 @@ async function run() {
     onAction({ action }) {
       if (action === "split_status") return { ok: true, open: splitOpen };
       if (action === "open_split") return open.promise;
-      return { ok: true };
     }
   });
   await controller.runTo(300);
   controller.app._startStreamView({ _firstFrameRendered: true });
   await controller.runTo(600);
-  const opening = controller.elements.get("hl-cap-split").onclick();
   await controller.elements.get("hl-cap-privacy").onclick();
-  assert.equal(controller.elements.get("hl-toast").textContent, "关闭分屏窗口后即可开启隐私屏");
+  assert.equal(controller.elements.get("hl-toast").textContent, "已开启隐私屏保护");
+  const opening = controller.elements.get("hl-cap-split").onclick();
+  await new Promise(setImmediate);
+  assert.equal(controller.requests.find(r => r.action === "open_split").display_id, "3");
   splitOpen = true;
   open.resolve({ ok: true });
   await opening;
@@ -4517,6 +3944,7 @@ async function run() {
   assert.equal(primarySettings[0].session_slot, 0);
   assert.equal(primarySettings[0].standby, true);
   await controller.elements.get("hl-cap-privacy").onclick();
+  assert.equal(controller.elements.get("hl-toast").textContent, "已关闭隐私屏");
   assert.equal(JSON.parse(controller.storage.get("mw-streaming-settings")).others_off, false);
   splitOpen = false;
   await primaryBackend.launchApp("native", "1");
@@ -4535,1459 +3963,123 @@ async function run() {
 async function checkDisplayDetection() {
   const nativeHost = "moonlightweb-native-host";
   const virtualCard = { id: "1000", name: "HomeLook", art: "none" };
-  const physicalModel = { id: 1, name: "Display 1", device: { display: "external" } };
   const virtualModel = { id: 1000, name: "HomeLook" };
-  const privacyContext = { defaultPrivacyMode: true, virtualDisplayReady: true };
-  const curtainOnlyContext = { defaultPrivacyMode: true, virtualDisplayReady: false };
-  const nativeHostModel = { uuid: nativeHost };
-  const noModels = setup({
-    context: { defaultPrivacyMode: true }, appCards: [physical, virtualCard], apps: []
+  const physicalModel = { id: 1, name: "Display 1", device: { display: "external" } };
+  const launcher = { id: 13, name: "Virtual Desktop Utility", device: { screen: "primary" } };
+
+  const ordinaryHeadless = setup({ appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel] });
+  await ordinaryHeadless.runTo(300);
+  assert.deepEqual(ordinaryHeadless.launches, ["1000"]);
+
+  const privateHeadless = setup({
+    context: { defaultPrivacyMode: true }, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel]
   });
-  await noModels.runTo(300);
-  assert.deepEqual(noModels.launches, ["1000"]);
-  const noPrivacy = setup({ appCards: [virtualCard, physical], apps: [] });
-  await noPrivacy.runTo(300);
-  assert.deepEqual(noPrivacy.launches, ["1"]);
-  assert.equal(noPrivacy.elements.get("hl-cap-screen").style.display, "none");
-  assert.equal(noPrivacy.elements.get("hl-cap-split").style.display, "none");
+  await privateHeadless.runTo(15500);
+  assert.deepEqual(privateHeadless.launches, []);
+  assert.deepEqual(privateHeadless.actions, ["window_state"]);
+  assert.equal(privateHeadless.elements.get("hl-veil-sub").textContent, "请确认被控端已连接物理显示器");
 
-  const cachedCards = [physical];
-  const fromCache = setup({ context: privacyContext, appCards: cachedCards });
-  fromCache.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: true };
-  await fromCache.runTo(1600);
-  assert.deepEqual(fromCache.launches, []);
-  assert.equal(JSON.parse(fromCache.storage.get("mw-streaming-settings")).others_off, false);
-  cachedCards.push(virtualCard);
-  fromCache.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
-  await fromCache.runTo(1900);
-  assert.deepEqual(fromCache.launches, ["1000"]);
-
-  let probes = 0;
-  const lateVdd = setup({
-    context: privacyContext, appCards: [physical], apps: [physicalModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      if (++probes === 1) return { ok: false };
-      return { ok: true, json: async () => ({ apps: probes < 11 ? [] : [virtualModel] }) };
-    }
-  });
-  lateVdd.app.hostListView.hosts = [nativeHostModel];
-  await lateVdd.runTo(6000);
-  assert.deepEqual(lateVdd.launches, ["1000"]);
-
-  let cacheFetches = 0;
-  const staleCache = setup({
-    context: privacyContext, appCards: [physical], apps: [physicalModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      cacheFetches++;
-      return { ok: false };
-    }
-  });
-  const staleEntry = staleCache.app.hostListView.appsByHost[nativeHost];
-  staleEntry.fromCache = true;
-  await staleCache.runTo(2650);
-  assert.equal(cacheFetches, 0);
-  await staleCache.runTo(2701);
-  assert.equal(cacheFetches, 1);
-  await staleCache.runTo(15500);
-  assert.ok(cacheFetches > 1);
-  assert.equal(staleEntry.fromCache, true);
-  assert.ok(!staleCache.actions.includes("set_privacy_curtain"));
-  assert.deepEqual(staleCache.launches, []);
-  assert.equal(staleCache.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
-
-  const curtainExclusions = sim => sim.requests.filter(r => r.action === "set_privacy_curtain" && r.enabled)
-    .map(r => r.excludePhysical);
-  const noVirtualPrivacyMessage = "未检测到可用虚拟显示器，隐私模式已阻止物理屏串流";
-  function assertPrivacyBlocked(sim) {
-    assert.deepEqual(sim.launches, []);
-    assert.deepEqual(curtainExclusions(sim), []);
-    assert.equal(sim.hidden(), false);
-    assert.equal(sim.elements.get("hl-veil-actions").style.display, "flex");
-    assert.equal(sim.elements.get("hl-veil-sub").textContent, noVirtualPrivacyMessage);
-    assert.equal(sim.elements.get("hl-toast").textContent, noVirtualPrivacyMessage);
-  }
-
-  const staleVirtualDom = setup({
-    context: privacyContext, appCards: [physical, virtualCard], apps: [physicalModel]
-  });
-  staleVirtualDom.app.hostListView.hosts = [nativeHostModel];
-  staleVirtualDom.app.hostListView.appsByHost[nativeHost].fromCache = false;
-  await staleVirtualDom.runTo(6000);
-  assertPrivacyBlocked(staleVirtualDom);
-
+  const host = { uuid: nativeHost };
+  const offDisplay = { id: 3, name: "Display 2", device: { off: true } };
   const freshModels = setup({
-    context: privacyContext, appCards: [physical], hostCards: [physical]
-  });
-  freshModels.app.hostListView.hosts = [nativeHostModel];
-  freshModels.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
-  await freshModels.runTo(300);
-  assert.deepEqual(freshModels.launches, ["1000"]);
-  assert.deepEqual(curtainExclusions(freshModels), [true]);
-
-  const cachedVirtualProbe = deferred();
-  let cachedVirtualFetches = 0;
-  const cachedVirtual = setup({
-    context: { defaultPrivacyMode: true }, appCards: [physical, virtualCard], apps: [physicalModel, virtualModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      cachedVirtualFetches++;
-      return cachedVirtualProbe.promise;
-    }
-  });
-  cachedVirtual.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  await cachedVirtual.runTo(300);
-  assert.equal(cachedVirtualFetches, 1);
-  assert.deepEqual(cachedVirtual.launches, []);
-  assert.deepEqual(curtainExclusions(cachedVirtual), []);
-  cachedVirtualProbe.resolve({ ok: true, json: async () => ({ apps: [physicalModel] }) });
-  await new Promise(setImmediate);
-  await cachedVirtual.runTo(1700);
-  assert.deepEqual(cachedVirtual.launches, ["1"]);
-  assert.deepEqual(curtainExclusions(cachedVirtual), [false]);
-
-  const missingPhysical = { id: 7, name: "Display 7", device: { display: "external" } };
-  const missingPhysicalLaunch = [];
-  const staleVirtualOnly = setup({
-    context: curtainOnlyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
-    launch: (_, id, host) => missingPhysicalLaunch.push([id, host]),
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      return { ok: true, json: async () => ({ apps: [missingPhysical] }) };
-    }
-  });
-  staleVirtualOnly.app.hostListView.hosts = [nativeHostModel];
-  staleVirtualOnly.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  await staleVirtualOnly.runTo(1700);
-  assert.deepEqual(staleVirtualOnly.launches, ["7"]);
-  assert.deepEqual(missingPhysicalLaunch, [["7", nativeHostModel]]);
-  assert.deepEqual(curtainExclusions(staleVirtualOnly), [false]);
-
-  for (const [virtualDisplayReady, fromCache] of [[false, true], [false, undefined], [true, undefined]]) {
-    let manualFetches = 0;
-    const manualProbe = deferred();
-    const physicalView = { _firstFrameRendered: true };
-    const manualPrivacy = setup({
-      context: { virtualDisplayReady },
-      appCards: [physical, virtualCard], apps: [physicalModel, virtualModel],
-      launch(app) {
-        app._lastStreamApp = physicalModel;
-        app._startStreamView(physicalView);
-      },
-      onFetch(url) {
-        if (url === "/__homelook__/window") return;
-        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-        manualFetches++;
-        return manualProbe.promise;
-      }
-    });
-    manualPrivacy.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
-    const manualSwitches = [];
-    manualPrivacy.app._relaunchTransport = function() { manualSwitches.push(this._lastStreamApp.id); };
-    await manualPrivacy.runTo(600);
-    assert.deepEqual(manualPrivacy.launches, ["1"]);
-    assert.equal(manualFetches, 0);
-    const manualButton = manualPrivacy.elements.get("hl-cap-privacy");
-    const enablingPrivacy = manualButton.onclick();
-    assert.equal(manualFetches, 1);
-    assert.deepEqual(curtainExclusions(manualPrivacy), []);
-    manualProbe.resolve({ ok: true, json: async () => ({ apps: [physicalModel] }) });
-    if (virtualDisplayReady) await manualPrivacy.runTo(3200);
-    await enablingPrivacy;
-    assert.deepEqual(manualSwitches, []);
-    assert.deepEqual(curtainExclusions(manualPrivacy), virtualDisplayReady ? [] : [false]);
-    assert.equal(manualPrivacy.privacyState().privacyModeActive, !virtualDisplayReady);
-    assert.deepEqual(manualPrivacy.launches, ["1"]);
-    assert.equal(manualPrivacy.app._lastStreamApp.id, 1);
-    assert.equal(manualPrivacy.app.streamView, physicalView);
-    assert.equal(manualButton.classList.names.has("is-active"), !virtualDisplayReady);
-    assert.equal(manualPrivacy.elements.get("hl-toast").textContent,
-      virtualDisplayReady ? noVirtualPrivacyMessage : "已开启隐私屏保护");
-  }
-
-  for (const fromCache of [false, true]) {
-    const probe = deferred();
-    const hostCards = [physical, virtualCard];
-    const physicalView = { _firstFrameRendered: true };
-    let fetches = 0;
-    const replaced = setup({
-      appCards: hostCards, hostCards, apps: [physicalModel, virtualModel],
-      launch(app) {
-        app._lastStreamApp = physicalModel;
-        app._startStreamView(physicalView);
-      },
-      onFetch(url) {
-        if (url === "/__homelook__/window") return;
-        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-        fetches++;
-        return probe.promise;
-      }
-    });
-    replaced.app.hostListView.appsByHost[nativeHost].fromCache = false;
-    await replaced.runTo(600);
-    assert.deepEqual(replaced.launches, ["1"]);
-    const button = replaced.elements.get("hl-cap-privacy");
-    const enabling = button.onclick();
-    assert.equal(fetches, 1);
-    replaced.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache };
-    // Keep the stale virtual DOM card visible after the model list changes.
-    probe.resolve({ ok: false });
-    await enabling;
-    assert.deepEqual(curtainExclusions(replaced), [false]);
-    assert.deepEqual(replaced.launches, ["1"]);
-    assert.deepEqual(replaced.stopped, []);
-    assert.equal(replaced.app.state, "streaming");
-    assert.equal(replaced.app._lastStreamApp, physicalModel);
-    assert.equal(replaced.app.streamView, physicalView);
-    assert.equal(button.classList.names.has("is-active"), true);
-  }
-
-  for (const [context, displayCard] of [
-    [privacyContext, physical],
-    [privacyContext, { ...physical, name: "Virtual Display" }],
-    [curtainOnlyContext, physical]
-  ]) {
-    const confirmedPhysical = setup({
-      context, appCards: [displayCard], apps: [physicalModel],
-      onFetch(url) {
-        if (url === "/__homelook__/window") return;
-        assert.equal(url, `/api/hosts/${nativeHost}/apps`);
-        return { ok: true, json: async () => ({ apps: [physicalModel] }) };
-      }
-    });
-    confirmedPhysical.app.hostListView.appsByHost[nativeHost].fromCache = true;
-    await confirmedPhysical.runTo(6000);
-    if (context.virtualDisplayReady) {
-      assertPrivacyBlocked(confirmedPhysical);
-    } else {
-      assert.deepEqual(confirmedPhysical.launches, ["1"]);
-      assert.deepEqual(curtainExclusions(confirmedPhysical), [false]);
-    }
-    assert.equal(JSON.parse(confirmedPhysical.storage.get("mw-streaming-settings")).others_off, false);
-  }
-
-  let liveAppsFetched = false;
-  const missingHostEntry = setup({
-    context: privacyContext, appCards: [physical], apps: [physicalModel],
-    onFetch(url) {
-      if (url !== `/api/hosts/${nativeHost}/apps`) return;
-      liveAppsFetched = true;
-      return { ok: true, json: async () => ({ apps: [physicalModel] }) };
-    }
-  });
-  delete missingHostEntry.app.hostListView.appsByHost[nativeHost];
-  await missingHostEntry.runTo(3500);
-  assert.ok(liveAppsFetched, "expected a live apps probe when the native host entry is missing");
-  assert.deepEqual(missingHostEntry.launches, []);
-  await missingHostEntry.runTo(6000);
-  assertPrivacyBlocked(missingHostEntry);
-  await missingHostEntry.runTo(16000);
-  assertPrivacyBlocked(missingHostEntry);
-
-  const emptyAppsProbe = deferred();
-  let emptyAppsFetched = false;
-  const emptyLiveApps = setup({
-    context: curtainOnlyContext, appCards: [physical], hostCards: [physical], apps: [physicalModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, `/api/hosts/${nativeHost}/apps`);
-      emptyAppsFetched = true;
-      return emptyAppsProbe.promise;
-    }
-  });
-  const stalePhysicalEntry = emptyLiveApps.app.hostListView.appsByHost[nativeHost];
-  stalePhysicalEntry.fromCache = true;
-  await emptyLiveApps.runTo(2701);
-  assert.ok(emptyAppsFetched);
-  // Rendering finishes without replacing the stale cards or models.
-  stalePhysicalEntry.fromCache = false;
-  emptyAppsProbe.resolve({ ok: true, json: async () => ({ apps: [] }) });
-  await new Promise(setImmediate);
-  await emptyLiveApps.runTo(16000);
-  assert.deepEqual(emptyLiveApps.launches, []);
-  assert.deepEqual(curtainExclusions(emptyLiveApps), []);
-  assert.equal(emptyLiveApps.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
-
-  const directLaunches = [];
-  const confirmedVirtual = setup({
-    context: privacyContext, appCards: [physical], hostCards: [physical], apps: [physicalModel],
-    launch: (_, id, host, model) => directLaunches.push([id, host, model]),
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      const offVirtual = { id: 2, name: "Other virtual display", device: { off: true } };
-      return { ok: true, json: async () => ({ apps: [physicalModel, offVirtual, virtualModel] }) };
-    }
-  });
-  confirmedVirtual.app.hostListView.hosts = [nativeHostModel];
-  confirmedVirtual.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  await confirmedVirtual.runTo(3000);
-  assert.deepEqual(confirmedVirtual.launches, ["1000"]);
-  assert.deepEqual(curtainExclusions(confirmedVirtual), [true]);
-  const [[id, host, model]] = directLaunches;
-  assert.equal(id, "1000");
-  assert.equal(host, nativeHostModel);
-  assert.equal(model.displayName, "HomeLook");
-  assert.equal(model.isMadeForStream, true);
-  assert.deepEqual(curtainExclusions(fromCache), [true]);
-
-  const launcher = { id: 2002, name: "Game", device: { screen: "virtual" } };
-  const gameCard = { id: "2002", name: "Virtual Screen", art: "host" };
-  const hostAppStartup = setup({
-    context: curtainOnlyContext, appCards: [gameCard, physical], apps: [launcher, physicalModel]
-  });
-  await hostAppStartup.runTo(300);
-  assert.deepEqual(hostAppStartup.launches, ["1"]);
-  assert.deepEqual(curtainExclusions(hostAppStartup), [false]);
-
-  const offlineVirtual = { ...virtualModel, device: { off: true, key: "moonlightweb-virtual-display" } };
-  const freshPhysical = setup({
-    context: privacyContext, appCards: [physical], apps: [physicalModel, offlineVirtual]
-  });
-  freshPhysical.app.hostListView.appsByHost[nativeHost].fromCache = false;
-  await freshPhysical.runTo(6000);
-  assertPrivacyBlocked(freshPhysical);
-
-  let cacheWithoutHintFetches = 0;
-  const cacheWithoutHint = setup({
-    context: { defaultPrivacyMode: true, virtualDisplayReady: false },
-    appCards: [physical], apps: [physicalModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      cacheWithoutHintFetches++;
-      return { ok: true, json: async () => ({ apps: [physicalModel, virtualModel, launcher] }) };
-    }
-  });
-  cacheWithoutHint.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  cacheWithoutHint.app.hostListView.hosts = [nativeHostModel];
-  await cacheWithoutHint.runTo(2650);
-  assert.equal(cacheWithoutHintFetches, 0);
-  assert.deepEqual(cacheWithoutHint.launches, []);
-  assert.deepEqual(curtainExclusions(cacheWithoutHint), []);
-  await cacheWithoutHint.runTo(3000);
-  assert.equal(cacheWithoutHintFetches, 1);
-  assert.deepEqual(cacheWithoutHint.launches, ["1000"]);
-  assert.deepEqual(curtainExclusions(cacheWithoutHint), [true]);
-
-  class App {
-    constructor(data) { Object.assign(this, data); }
-  }
-  const offDisplay = new App({ ...physicalModel, isOff: true });
-  const wrappedApps = [new App(virtualModel), offDisplay];
-  const restoredApps = [virtualModel, { ...physicalModel, id: 3, name: "Display 3" }, { ...physicalModel, name: "Restored" }];
-  const restoreDone = deferred();
-  let fetches = 0;
-  const restore = setup({
-    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard],
-    apps: wrappedApps,
-    onAction({ action, enabled }) {
-      if (action === "set_privacy_curtain") {
-        return enabled ? { ok: true, curtainActive: true } : restoreDone.promise;
-      }
-      return { ok: true };
-    },
-    onFetch(url, opts) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      assert.equal(opts.cache, "no-store");
-      const apps = ++fetches === 1 ? [
-        virtualModel,
-        { ...physicalModel, off: true },
-        { ...physicalModel, id: 3, device: { off: true } },
-        { ...physicalModel, id: 4, is_host_app: true }
-      ] : restoredApps;
-      return { ok: true, json: async () => ({ apps }) };
-    }
-  });
-  const restoreSwitches = [];
-  restore.app._selectedHost = { uuid: nativeHost, apps: [...wrappedApps] };
-  restore.app._lastStreamHost = { uuid: nativeHost, apps: [...wrappedApps] };
-  const selectedApps = restore.app._selectedHost.apps;
-  const streamApps = restore.app._lastStreamHost.apps;
-  restore.app._lastStreamApp = virtualModel;
-  restore.app._lastStreamingSettings = { others_off: true };
-  restore.app._sizeOnVirtualDisplay = true;
-  restore.app._relaunchTransport = function() {
-    restoreSwitches.push([this._lastStreamApp.name, this._lastStreamingSettings.others_off, this._sizeOnVirtualDisplay]);
-  };
-  await restore.runTo(300);
-  assert.deepEqual(restore.launches, ["1000"]);
-  restore.app._startStreamView({ _firstFrameRendered: true });
-  await restore.runTo(600);
-  const disabling = restore.elements.get("hl-cap-privacy").onclick();
-  assert.equal(fetches, 0);
-  restoreDone.resolve({ ok: true, curtainActive: false });
-  await new Promise(setImmediate);
-  assert.equal(fetches, 1);
-  assert.deepEqual(restoreSwitches, []);
-  await restore.runTo(2000);
-  assert.equal(fetches, 2);
-  await disabling;
-  assert.equal(restore.app._selectedHost.apps, selectedApps);
-  assert.equal(restore.app._lastStreamHost.apps, streamApps);
-  assert.equal(restore.app.hostListView.appsByHost[nativeHost].apps, wrappedApps);
-  assert.equal(wrappedApps[1], offDisplay);
-  assert.ok(wrappedApps.every(model => model instanceof App));
-  assert.deepEqual(restoreSwitches, [["Restored", false, false]]);
-
-  const curtainRelease = deferred();
-  const firstRestoreProbe = deferred();
-  let restorePolls = 0;
-  const streamDrop = setup({
-    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
-    launch(app, id, _, model) {
-      app._lastStreamApp = id === "1000" ? virtualModel : model;
+    appCards: [virtualCard, ordinaryApps[3], secondPhysical], hostCards: [],
+    apps: [physicalModel, offDisplay, launcher],
+    launch(app, id, launchHost, model) {
+      assert.equal(launchHost, host);
+      assert.equal(model, physicalModel);
       app._startStreamView({ _firstFrameRendered: true });
-    },
-    onAction({ action, enabled }) {
-      if (action === "set_privacy_curtain" && !enabled) return curtainRelease.promise;
-      return { ok: true };
-    },
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      if (++restorePolls === 1) return firstRestoreProbe.promise;
-      return { ok: true, json: async () => ({ apps: [physicalModel] }) };
     }
   });
-  streamDrop.app._selectedHost = { uuid: nativeHost };
-  await streamDrop.runTo(8000);
-  assert.deepEqual(streamDrop.launches, ["1000"]);
-  assert.equal(streamDrop.hidden(), true);
-  const dropExit = streamDrop.elements.get("hl-cap-privacy").onclick();
-  await streamDrop.runTo(8150);
-  streamDrop.app.state = "app_list";
-  streamDrop.app.streamView = null;
-  await streamDrop.runTo(8450);
-  assert.ok(!streamDrop.actions.includes("close"));
-  assert.deepEqual(streamDrop.stopped, []);
-  curtainRelease.resolve({ ok: true, curtainActive: false });
-  await new Promise(setImmediate);
-  await streamDrop.runTo(8750);
-  assert.ok(!streamDrop.actions.includes("close"));
-  assert.deepEqual(streamDrop.launches, ["1000"]);
-  assert.equal(restorePolls, 1);
-  assert.equal(streamDrop.app.state, "app_list");
-  // HostListView refreshes before the desktop topology or DOM has caught up.
-  streamDrop.app.hostListView.appsByHost[nativeHost] = { apps: [virtualModel], fromCache: false };
-  firstRestoreProbe.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
-  await new Promise(setImmediate);
-  assert.deepEqual(streamDrop.launches, ["1000"]);
-  await streamDrop.runTo(8900);
-  assert.equal(restorePolls, 2, "physical restore stopped polling after a virtual-only refresh");
-  await dropExit;
-  await streamDrop.runTo(9050);
-  assert.deepEqual(streamDrop.launches, ["1000", "1"]);
-  assert.equal(streamDrop.app.state, "streaming");
-  assert.equal(streamDrop.app._lastStreamApp.id, 1);
-  assert.equal(streamDrop.hidden(), true);
-  assert.ok(!streamDrop.actions.includes("close"));
-  const scheduledAfterRestore = streamDrop.delays.length;
-  await streamDrop.runTo(10200);
-  assert.ok(streamDrop.delays.length > scheduledAfterRestore, "watchdog stopped after physical restore");
-
-  let failedFetches = 0;
-  const headless = setup({
-    context: privacyContext, appCards: [physical, virtualCard], hostCards: [virtualCard],
-    apps: [virtualModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      failedFetches++;
-      return { ok: true, json: async () => ({}) };
-    }
-  });
-  await headless.runTo(300);
-  headless.app._lastStreamApp = virtualModel;
-  headless.app._relaunchTransport = () => assert.fail("no physical display to launch");
-  headless.app._startStreamView({ _firstFrameRendered: true });
-  await headless.runTo(600);
-  const headlessExit = headless.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  await headless.runTo(3650);
-  await headlessExit;
-  assert.ok(failedFetches > 1);
-  assert.equal(headless.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-  assert.deepEqual(headless.stopped, []);
-
-  const virtualStreamApp = { id: 2, name: virtual.name, device: true };
-  let staleDomFetches = 0;
-  const staleDom = setup({
-    context: privacyContext, appCards: [physical, virtual], hostCards: [physical, virtual],
-    apps: [physicalModel, virtualStreamApp],
-    onFetch(url) {
-      if (url !== "/api/hosts/" + nativeHost + "/apps") return;
-      staleDomFetches++;
-      return { ok: false };
-    }
-  });
-  await staleDom.runTo(300);
-  assert.deepEqual(staleDom.launches, ["2"]);
-  const activeView = { _firstFrameRendered: true };
-  staleDom.app._lastStreamApp = virtualStreamApp;
-  staleDom.app._relaunchTransport = () => assert.fail("must not switch to the stale physical card");
-  staleDom.app._startStreamView(activeView);
-  await staleDom.runTo(600);
-  staleDom.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  const staleDomExit = staleDom.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  await staleDom.runTo(3650);
-  await staleDomExit;
-  assert.ok(staleDomFetches > 1);
-  assert.deepEqual(staleDom.launches, ["2"]);
-  assert.equal(staleDom.app._lastStreamApp, virtualStreamApp);
-  assert.equal(staleDom.app.streamView, activeView);
-  assert.equal(staleDom.app.state, "streaming");
-  assert.equal(staleDom.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-
-  const adapterModels = ["GameViewer Adapter", "IddDesk Device", "MttVDD"].map((name, index) => ({
-    id: index + 20, name, displayName: "Display " + (index + 20), device: { display: "external" }
-  }));
-  const adapterCards = adapterModels.map(model => ({ id: String(model.id), name: model.displayName, art: "host" }));
-  let adapterFetches = 0;
-  const adaptersOnly = setup({
-    context: privacyContext, appCards: [virtualCard], hostCards: [...adapterCards, virtualCard],
-    apps: [...adapterModels, virtualModel],
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      adapterFetches++;
-      return { ok: true, json: async () => ({ apps: [...adapterModels, virtualModel] }) };
-    }
-  });
-  await adaptersOnly.runTo(300);
-  adaptersOnly.app._lastStreamApp = virtualModel;
-  adaptersOnly.app._relaunchTransport = () => assert.fail("virtual adapters are not physical displays");
-  adaptersOnly.app._startStreamView({ _firstFrameRendered: true });
-  await adaptersOnly.runTo(600);
-  const adapterExit = adaptersOnly.elements.get("hl-cap-privacy").onclick();
-  await adaptersOnly.runTo(4500);
-  await adapterExit;
-  assert.ok(adapterFetches > 1);
-  assert.equal(adaptersOnly.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-  assert.deepEqual(adaptersOnly.stopped, []);
-
-  const requestStarted = deferred();
-  let stalledFetches = 0;
-  const stalled = setup({
-    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
-    onFetch(url, opts) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      if (++stalledFetches === 2) return { ok: true, json: async () => ({ apps: [virtualModel, physicalModel] }) };
-      requestStarted.resolve(opts.signal);
-      return new Promise(() => {});
-    }
-  });
-  await stalled.runTo(300);
-  stalled.app._lastStreamApp = virtualModel;
-  const relaunches = [];
-  stalled.app._relaunchTransport = () => relaunches.push(stalled.app._lastStreamApp.id);
-  stalled.app._startStreamView({ _firstFrameRendered: true });
-  await stalled.runTo(600);
-  const privacyButton = stalled.elements.get("hl-cap-privacy");
-  const stalledExit = privacyButton.onclick();
-  const signal = await requestStarted.promise;
-  await stalled.runTo(1799);
-  assert.equal(signal.aborted, false);
-  await stalled.runTo(1800);
-  assert.equal(signal.aborted, true);
-  assert.equal(stalledFetches, 1);
-  await stalled.runTo(1950);
-  await stalledExit;
-  assert.equal(stalledFetches, 2);
-  assert.deepEqual(relaunches, [1]);
-
-  const slowFirstRequest = deferred();
-  const slowResponse = deferred();
-  const slowRelaunches = [];
-  let slowFetches = 0;
-  let slowRetrySignal;
-  const slowRetry = setup({
-    context: privacyContext, appCards: [virtualCard], hostCards: [virtualCard], apps: [virtualModel],
-    onFetch(url, opts) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      if (++slowFetches === 1) {
-        slowFirstRequest.resolve(opts.signal);
-        return new Promise(() => {});
-      }
-      slowRetrySignal = opts.signal;
-      return slowResponse.promise;
-    }
-  });
-  await slowRetry.runTo(300);
-  slowRetry.app._lastStreamApp = virtualModel;
-  slowRetry.app._relaunchTransport = () => slowRelaunches.push(slowRetry.app._lastStreamApp.id);
-  slowRetry.app._startStreamView({ _firstFrameRendered: true });
-  await slowRetry.runTo(600);
-  const slowExit = slowRetry.elements.get("hl-cap-privacy").onclick();
-  const slowFirstSignal = await slowFirstRequest.promise;
-  await slowRetry.runTo(1800);
-  assert.equal(slowFirstSignal.aborted, true);
-  await slowRetry.runTo(1950);
-  assert.equal(slowFetches, 2);
-  await slowRetry.runTo(1950 + 1450);
-  assert.equal(slowRetrySignal.aborted, false);
-  assert.deepEqual(slowRelaunches, []);
-  slowResponse.resolve({ ok: true, json: async () => ({ apps: [virtualModel, physicalModel] }) });
-  await slowExit;
-  assert.deepEqual(slowRelaunches, [1]);
+  freshModels.app._selectedHost = host;
+  await freshModels.runTo(600);
+  assert.deepEqual(freshModels.launches, ["1"]);
+  assert.equal(freshModels.elements.get("hl-cap-screen").style.display, "none");
 }
 
-async function checkPhysicalReturn() {
+async function checkCurtainPrivacy() {
   const nativeHost = "moonlightweb-native-host";
-  const virtualModel = { id: 1000, name: "HomeLook" };
-  const physicalModel = { id: 1, name: "Display 1", device: { display: "external" } };
-  const offPhysical = { ...physicalModel, isOff: true };
-  const virtualCard = { id: "1000", name: "HomeLook", art: "none" };
-
-  async function startVirtual({
-    onAction, getApps, onAppsFetch, remoteOs, apps = [virtualModel], appCards = [virtualCard], fromCache, firstFrameRendered = true
-  }) {
-    let quits = 0;
-    const backendLaunches = [];
-    const backend = { launchApp: (_, id, settings) => backendLaunches.push([id, settings.others_off]) };
-    const sim = setup({
-      context: { defaultPrivacyMode: true, virtualDisplayReady: true, remoteOs },
-      appCards, hostCards: appCards, apps,
-      launch(app, id, _, model) {
-        app._lastStreamApp = model || (id === "1000" ? virtualModel : physicalModel);
-        app._lastStreamingSettings = JSON.parse(sim.storage.get("mw-streaming-settings"));
-        backend.launchApp(nativeHost, id, app._lastStreamingSettings);
-        app._startStreamView({
-          _firstFrameRendered: firstFrameRendered,
-          async quit(options) {
-            assert.equal(options.silent, true);
-            quits++;
-            app.streamView = null;
-            app.state = "app_list";
-          }
-        });
-      },
-      onAction,
-      onFetch(url, opts) {
-        if (url === "/__homelook__/window") return;
-        if (onAppsFetch) return onAppsFetch(opts.signal);
-        if (!getApps) return;
-        assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-        return { ok: true, json: async () => ({ apps: getApps(sim.app) }) };
-      }
-    });
-    sim.configure(backend);
-    sim.app.hostListView.hosts = [{ uuid: nativeHost }];
-    sim.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
-    sim.app._relaunchTransport = () => assert.fail("expected a fresh physical stream");
-    await sim.runTo(500);
-    return { ...sim, backendLaunches, quits: () => quits };
-  }
-
-  const exclusionGens = sim => sim.requests.filter(r => r.action === "exclude_privacy_physical")
-    .map(r => r.privacyGen);
-  const firstFrame = await startVirtual({ firstFrameRendered: false });
-  assert.deepEqual(firstFrame.backendLaunches, [["1000", false]]);
-  assert.deepEqual(exclusionGens(firstFrame), []);
-  firstFrame.app.streamView._firstFrameRendered = true;
-  await firstFrame.runTo(800);
-  assert.deepEqual(exclusionGens(firstFrame), [1]);
-  await firstFrame.runTo(2000);
-  assert.deepEqual(exclusionGens(firstFrame), [1]);
-
-  let attempts = 0;
-  let pollGen = 2;
-  const third = deferred();
-  const pending = await startVirtual({
-    remoteOs: "windows",
-    onAction({ action, enabled, includeCurtain }) {
-      if (action === "set_privacy_curtain" && enabled) return { ok: true, curtainActive: true, privacyGen: 1, backupReady: false };
-      if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: true, privacyGen: pollGen, physicalExcluded: false };
-      if (action === "exclude_privacy_physical") {
-        attempts++;
-        if (attempts === 3) return third.promise;
-        return { ok: true, backupReady: true, physicalExcluded: attempts === 2, privacyGen: 1 };
-      }
-    }
-  });
-  assert.equal(attempts, 1);
-  assert.equal(pending.confirmedGen(), 0);
-  await pending.runTo(6000);
-  assert.equal(attempts, 2);
-  assert.equal(pending.confirmedGen(), 1);
-  pollGen = 1;
-  await pending.runTo(10000);
-  assert.equal(attempts, 3);
-  assert.equal(pending.confirmedGen(), 0);
-  third.resolve({ ok: true, privacyGen: 1, physicalExcluded: true });
-  await new Promise(setImmediate);
-  assert.equal(pending.confirmedGen(), 1);
-
-  const unverified = await startVirtual({
-    onAction({ action, includeCurtain }) {
-      if (action === "exclude_privacy_physical") return { ok: true, physicalExcluded: true, privacyGen: 2 };
-      if (includeCurtain) return { ok: true, curtainActive: true };
-    }
-  });
-  await unverified.runTo(20000);
-  assert.equal(exclusionGens(unverified).length, 12);
-  assert.equal(unverified.confirmedGen(), 0);
-  assert.equal(unverified.elements.get("hl-toast").textContent, "物理屏尚未完全排除，隐私遮罩已保持覆盖");
-
-  for (const networkFailure of [false, true]) {
-    let attempts = 0;
-    const retry = await startVirtual({
-      onAction({ action }) {
-        if (action !== "exclude_privacy_physical" || ++attempts > 1) return;
-        return networkFailure ? Promise.reject(new Error("connection lost")) : { ok: false };
-      }
-    });
-    assert.deepEqual(exclusionGens(retry), [1]);
-    await retry.runTo(800);
-    assert.deepEqual(exclusionGens(retry), [1]);
-    await retry.runTo(950);
-    assert.deepEqual(exclusionGens(retry), [1, 1]);
-    await retry.runTo(3000);
-    assert.deepEqual(exclusionGens(retry), [1, 1]);
-  }
-
-  const oldExclusion = deferred();
-  const newExclusion = deferred();
-  let newAttempts = 0;
-  const generations = await startVirtual({
-    apps: [virtualModel, physicalModel], appCards: [virtualCard, physical],
-    onAction({ action, privacyGen }) {
-      if (action !== "exclude_privacy_physical") return;
-      if (privacyGen === 1) return oldExclusion.promise;
-      if (++newAttempts === 1) return newExclusion.promise;
-    }
-  });
-  assert.deepEqual(exclusionGens(generations), [1]);
-  generations.app._relaunchTransport = function() {
-    this._startStreamView({ _firstFrameRendered: true });
-  };
-  const privacy = generations.elements.get("hl-cap-privacy");
-  await privacy.onclick();
-  assert.equal(generations.app._lastStreamApp.id, 1);
-  await generations.runTo(650);
-  await privacy.onclick();
-  assert.equal(generations.app._lastStreamApp.id, 1000);
-  await generations.runTo(800);
-  assert.deepEqual(exclusionGens(generations), [1, 2]);
-  oldExclusion.resolve({ ok: true });
-  await new Promise(setImmediate);
-  await generations.runTo(1100);
-  assert.deepEqual(exclusionGens(generations), [1, 2]);
-  newExclusion.resolve({ ok: false });
-  await new Promise(setImmediate);
-  await generations.runTo(2000);
-  assert.deepEqual(exclusionGens(generations), [1, 2, 2]);
-  await generations.runTo(3300);
-  assert.deepEqual(exclusionGens(generations), [1, 2, 2]);
-
-  for (const useDropProbe of [false, true]) {
-    const oldPoll = deferred();
-    const cycled = await startVirtual({
-      apps: [virtualModel, physicalModel], appCards: [virtualCard, physical],
-      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
-        ? oldPoll.promise : undefined
-    });
-    if (useDropProbe) {
-      const view = cycled.app.streamView;
-      cycled.app.state = "app_list";
-      cycled.app.streamView = null;
-      await cycled.runTo(1800);
-      cycled.app._startStreamView(view);
-    } else {
-      await cycled.runTo(4700);
-    }
-    assert.equal(cycled.requests.filter(r => r.includeCurtain).length, 1);
-    assert.deepEqual(exclusionGens(cycled), [1]);
-    cycled.app._relaunchTransport = function() {
-      this._startStreamView({ _firstFrameRendered: true });
-    };
-    const button = cycled.elements.get("hl-cap-privacy");
-    await button.onclick();
-    assert.equal(cycled.app._lastStreamApp.id, 1);
-    const time = useDropProbe ? 1800 : 4700;
-    await cycled.runTo(time + 150);
-    await button.onclick();
-    await cycled.runTo(time + 300);
-    assert.deepEqual(exclusionGens(cycled), [1, 2]);
-    const view = cycled.app.streamView;
-
-    oldPoll.resolve({ ok: true, curtainActive: false });
-    await new Promise(setImmediate);
-    await cycled.runTo(time + 450);
-    assert.equal(button.classList.names.has("is-active"), true);
-    assert.deepEqual(cycled.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
-      .map(r => r.privacyGen), [1]);
-    assert.equal(cycled.app.state, "streaming");
-    assert.equal(cycled.app.streamView, view);
-    assert.equal(cycled.app._lastStreamApp.id, 1000);
-  }
-
-  for (const fields of [{}, { privacyGen: 1 }]) {
-    const curtainOnly = await startVirtual({
-      onAction: ({ action, enabled }) => action === "set_privacy_curtain" && enabled
-        ? { ok: true, curtainActive: true, ...fields }
-        : undefined
-    });
-    await curtainOnly.runTo(1800);
-    assert.deepEqual(curtainOnly.launches, ["1000"]);
-    assert.deepEqual(curtainOnly.backendLaunches, [["1000", false]]);
-    assert.equal(curtainOnly.app._lastStreamingSettings.others_off, false);
-    assert.equal(JSON.parse(curtainOnly.storage.get("mw-streaming-settings")).others_off, false);
-    assert.equal(curtainOnly.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
-    assert.deepEqual(exclusionGens(curtainOnly), []);
-  }
-
-  const staleCards = [virtualCard];
-  let staleFetches = 0;
-  const refreshed = setup({
-    context: { defaultPrivacyMode: true, virtualDisplayReady: false },
-    appCards: staleCards, apps: [virtualModel],
-    launch: app => app._startStreamView({ _firstFrameRendered: true }),
-    onFetch(url) {
-      if (url === "/__homelook__/window") return;
-      assert.equal(url, "/api/hosts/" + nativeHost + "/apps");
-      staleFetches++;
-      return { ok: true, json: async () => ({ apps: [virtualModel] }) };
-    }
-  });
-  refreshed.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  await refreshed.runTo(151);
-  assert.equal(staleFetches, 1);
-  assert.deepEqual(refreshed.launches, []);
-  refreshed.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel] };
-  staleCards.splice(0, 1, physical);
-  await refreshed.runTo(1800);
-  assert.deepEqual(refreshed.launches, ["1"]);
-  assert.equal(refreshed.requests.find(r => r.action === "set_privacy_curtain")?.excludePhysical, false);
-  assert.deepEqual(exclusionGens(refreshed), []);
-
-  const launcher = { id: 2001, name: "Steam", device: { screen: "primary" } };
-  const unavailable = await startVirtual({ getApps: () => [virtualModel, launcher] });
-  const unavailableExit = unavailable.elements.get("hl-cap-privacy").onclick();
-  await unavailable.runTo(7000);
-  await unavailableExit;
-  assert.deepEqual(unavailable.launches, ["1000"]);
-  assert.deepEqual(unavailable.backendLaunches, [["1000", false]]);
-  assert.ok(!unavailable.actions.includes("close"));
-  assert.equal(unavailable.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-  assert.equal(unavailable.quits(), 0);
-
-  const liveProbe = deferred();
-  let liveProbes = 0;
-  const lateHostList = await startVirtual({
-    onAppsFetch() {
-      liveProbes++;
-      return liveProbe.promise;
-    }
-  });
-  const originalVirtualView = lateHostList.app.streamView;
-  const lateHostListExit = lateHostList.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  assert.equal(liveProbes, 1);
-  lateHostList.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel, virtualModel], fromCache: false };
-  liveProbe.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
-  await new Promise(setImmediate);
-  await lateHostList.runTo(3500);
-  await lateHostListExit;
-  assert.deepEqual(lateHostList.launches, ["1000"]);
-  assert.equal(lateHostList.quits(), 0);
-  assert.equal(lateHostList.app._lastStreamApp.id, 1000);
-  assert.equal(lateHostList.app.streamView, originalVirtualView);
-  assert.equal(lateHostList.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-
-  for (const restoredApps of [[virtualModel], [virtualModel, offPhysical]]) {
-    const offline = await startVirtual({
-      apps: [virtualModel, physicalModel], getApps: () => restoredApps
-    });
-    const originalView = offline.app.streamView;
-    offline.storage.set("mw-streaming-settings", '{"others_off":true}');
-    offline.app._lastStreamingSettings.others_off = true;
-    const exit = offline.elements.get("hl-cap-privacy").onclick();
-    await offline.runTo(4000);
-    await exit;
-    assert.equal(offline.quits(), 0);
-    assert.deepEqual(offline.launches, ["1000"]);
-    assert.deepEqual(offline.backendLaunches, [["1000", false]]);
-    assert.equal(JSON.parse(offline.storage.get("mw-streaming-settings")).others_off, false);
-    assert.equal(offline.app._lastStreamingSettings.others_off, false);
-    assert.equal(offline.app.state, "streaming");
-    assert.equal(offline.app.streamView, originalView);
-    assert.equal(offline.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-    const scheduled = offline.delays.length;
-    await offline.runTo(5500);
-    assert.ok(offline.delays.length > scheduled);
-    assert.equal(offline.hidden(), true);
-    assert.ok(!offline.actions.includes("close"));
-  }
-
-  for (const exitAction of ["set_privacy_curtain", "lock_remote"]) {
-    const restored = await startVirtual({
-      apps: [virtualModel, physicalModel],
-      getApps: () => [virtualModel, offPhysical],
-      onAction: ({ action, enabled }) => action === exitAction && !enabled
-        ? { ok: true, curtainActive: false, topologyRestored: true }
-        : { ok: true }
-    });
-    const restoredView = restored.app.streamView;
-    const button = exitAction === "lock_remote" ? "hl-cap-lock" : "hl-cap-privacy";
-    const restoredExit = restored.elements.get(button).onclick();
-    await restored.runTo(4000);
-    await restoredExit;
-    assert.equal(restored.quits(), 0);
-    assert.deepEqual(restored.launches, ["1000"]);
-    assert.equal(restored.app.state, "streaming");
-    assert.equal(restored.app.streamView, restoredView);
-  }
-
-  const partial = await startVirtual({
-    getApps: () => [virtualModel, physicalModel],
-    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
-      ? { ok: true, curtainActive: false, topologyRestored: true, layoutComplete: false }
-      : { ok: true }
-  });
-  const partialSwitches = [];
-  partial.app._relaunchTransport = () => partialSwitches.push(partial.app._lastStreamApp.id);
-  await partial.elements.get("hl-cap-privacy").onclick();
-  assert.deepEqual(partialSwitches, [1]);
-  assert.equal(partial.elements.get("hl-toast").textContent, "已关闭隐私屏，部分显示器尚未恢复");
-
-  const secondPhysicalModel = { ...physicalModel, id: 3, name: "Display 3" };
-  for (const fresh of [true, false]) {
-    const appCards = [virtualCard];
-    const apps = [virtualModel, physicalModel, secondPhysicalModel];
-    let probes = 0;
-    const preferred = await startVirtual({
-      apps, appCards, fromCache: true,
-      getApps: () => [virtualModel, secondPhysicalModel, ++probes === 1 ? offPhysical : physicalModel]
-    });
-    assert.equal(probes, 1);
-    preferred.app.hostListView.appsByHost[nativeHost] = { apps: fresh ? [...apps] : apps, fromCache: false };
-    appCards.splice(0, appCards.length, secondPhysical, physical);
-    const switched = [];
-    preferred.app._relaunchTransport = function() {
-      switched.push(this._lastStreamApp.id);
-    };
-    await preferred.elements.get("hl-cap-privacy").onclick();
-    assert.deepEqual(switched, [1]);
-    assert.equal(probes, 2);
-  }
-
-  for (const fromCache of [true, undefined]) {
-    const appCards = [virtualCard];
-    let probes = 0;
-    const stalePhysicals = await startVirtual({
-      apps: [virtualModel, physicalModel, secondPhysicalModel], appCards,
-      getApps() {
-        probes++;
-        return [virtualModel, offPhysical, secondPhysicalModel];
-      }
-    });
-    assert.deepEqual(stalePhysicals.launches, ["1000"]);
-    assert.equal(probes, 0);
-    stalePhysicals.app.hostListView.appsByHost[nativeHost].fromCache = fromCache;
-    appCards.splice(0, appCards.length, physical, secondPhysical);
-    const switched = [];
-    stalePhysicals.app._relaunchTransport = function() {
-      switched.push(this._lastStreamApp.id);
-    };
-    await stalePhysicals.elements.get("hl-cap-privacy").onclick();
-    assert.equal(probes, 1);
-    assert.deepEqual(switched, [3]);
-  }
-
-  for (const state of ["streaming", "app_list"]) {
-    const appCards = [virtualCard];
-    let probes = 0;
-    const waking = await startVirtual({
-      apps: [virtualModel, physicalModel], appCards,
-      getApps: () => ++probes <= 4 ? [virtualModel] : [virtualModel, physicalModel]
-    });
-    appCards.splice(0, appCards.length, physical);
-    const relaunched = [];
-    waking.app._relaunchTransport = function() {
-      relaunched.push(String(this._lastStreamApp.id));
-      this._startStreamView({ _firstFrameRendered: true });
-    };
-    const exit = waking.elements.get("hl-cap-privacy").onclick();
-    if (state === "app_list") {
-      waking.app.state = state;
-      waking.app.streamView = null;
-    }
-    await new Promise(setImmediate);
-    assert.equal(probes, 1);
-    await waking.runTo(1099);
-    assert.equal(probes, 4);
-    assert.deepEqual(waking.launches, ["1000"]);
-    assert.deepEqual(relaunched, []);
-    await waking.runTo(1100);
-    await exit;
-    assert.equal(probes, 5);
-    assert.deepEqual(waking.launches, state === "app_list" ? ["1000", "1"] : ["1000"]);
-    assert.deepEqual(relaunched, state === "streaming" ? ["1"] : []);
-    assert.equal(waking.app._lastStreamApp.id, 1);
-  }
-
-  const restoredInListCards = [virtualCard];
-  const restoredInList = await startVirtual({
-    apps: [virtualModel, offPhysical], appCards: restoredInListCards,
-    getApps(app) {
-      assert.equal(app.state, "app_list");
-      app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
-      restoredInListCards.splice(0, restoredInListCards.length, physical);
-      return [physicalModel];
-    }
-  });
-  const restoredInListExit = restoredInList.elements.get("hl-cap-privacy").onclick();
-  restoredInList.app.state = "app_list";
-  restoredInList.app.streamView = null;
-  await restoredInListExit;
-  assert.deepEqual(restoredInList.launches, ["1000", "1"]);
-  assert.equal(restoredInList.app._lastStreamApp.id, 1);
-  assert.equal(restoredInList.app.state, "streaming");
-
-  let physicalReadyAfterDrop = false;
-  const delayedStream = await startVirtual({
-    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
-      ? { ok: true, curtainActive: false, layoutComplete: false } : undefined,
-    getApps: () => [virtualModel, physicalReadyAfterDrop ? physicalModel : offPhysical]
-  });
-  const delayedStreamExit = delayedStream.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  await delayedStream.runTo(5500);
-  await delayedStreamExit;
-  assert.equal(delayedStream.app.state, "streaming");
-  assert.equal(delayedStream.elements.get("hl-toast").textContent, "正在等待被控端恢复物理显示器...");
-  assert.deepEqual(delayedStream.launches, ["1000"]);
-  await delayedStream.app.streamView.quit({ silent: true });
-  physicalReadyAfterDrop = true;
-  await delayedStream.runTo(6999);
-  assert.equal(delayedStream.app.state, "app_list");
-  assert.ok(!delayedStream.actions.includes("close"));
-  await delayedStream.runTo(7150);
-  assert.ok(!delayedStream.actions.includes("close"));
-  assert.deepEqual(delayedStream.launches, ["1000", "1"]);
-  assert.equal(delayedStream.app.state, "streaming");
-
-  for (const [state, restorePhysical] of [["app_list", true], ["host_list", false]]) {
-    let physicalReady = false;
-    let probes = 0;
-    const delayed = await startVirtual({
-      onAction: ({ action, enabled }) => action === "set_privacy_curtain" && !enabled
-        ? { ok: true, curtainActive: false, layoutComplete: false } : undefined,
-      getApps() {
-        probes++;
-        return physicalReady ? [virtualModel, physicalModel] : [];
-      }
-    });
-    const exit = delayed.elements.get("hl-cap-privacy").onclick();
-    delayed.app.state = state;
-    delayed.app.streamView = null;
-    delayed.app._lastStreamApp = null;
-    await new Promise(setImmediate);
-    await delayed.runTo(5499);
-    const toast = delayed.elements.get("hl-toast");
-    assert.notEqual(toast.textContent, "正在等待被控端恢复物理显示器...");
-    await delayed.runTo(5500);
-    await exit;
-    assert.equal(toast.textContent, "正在等待被控端恢复物理显示器...");
-    assert.deepEqual(delayed.launches, ["1000"]);
-    const scheduled = delayed.delays.length;
-    const initialProbes = probes;
-    await delayed.runTo(6999);
-    assert.ok(delayed.delays.length > scheduled, "watchdog stopped while waiting for the physical display");
-    assert.equal(probes, initialProbes, "physical display probe ran before the retry interval");
-    assert.equal(delayed.app.state, state);
-    assert.ok(!delayed.actions.includes("close"));
-
-    physicalReady = restorePhysical;
-    await delayed.runTo(7150);
-    if (restorePhysical) {
-      assert.deepEqual(delayed.launches, ["1000", "1"]);
-      assert.equal(delayed.app._lastStreamApp.id, 1);
-      assert.equal(delayed.app.state, "streaming");
-    } else {
-      await delayed.runTo(26000);
-      assert.deepEqual(delayed.launches, ["1000"]);
-      assert.equal(delayed.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
-      const finalProbes = probes;
-      await delayed.runTo(33000);
-      assert.equal(probes, finalProbes, "physical display probes continued after retry exhaustion");
-    }
-  }
-
-  const staleOnExit = await startVirtual({
-    onAppsFetch: () => ({ ok: false })
-  });
-  staleOnExit.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
-  const virtualView = staleOnExit.app.streamView;
-  const staleExit = staleOnExit.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  await staleOnExit.runTo(3600);
-  await staleExit;
-  assert.equal(staleOnExit.app.state, "streaming");
-  assert.equal(staleOnExit.app.streamView, virtualView);
-  assert.equal(staleOnExit.app._lastStreamApp.id, 1000);
-  assert.deepEqual(staleOnExit.launches, ["1000"]);
-  assert.equal(staleOnExit.elements.get("hl-toast").textContent, "未检测到物理显示器，保持当前画面");
-
-  let betweenPollProbes = 0;
-  let stalledProbeSignal;
-  const betweenPolls = await startVirtual({
-    onAppsFetch(signal) {
-      if (++betweenPollProbes === 1) return { ok: true, json: async () => ({ apps: [virtualModel] }) };
-      stalledProbeSignal = signal;
-      return new Promise(() => {});
-    }
-  });
-  const betweenPollSwitches = [];
-  betweenPolls.app._relaunchTransport = () => betweenPollSwitches.push(String(betweenPolls.app._lastStreamApp.id));
-  const betweenPollExit = betweenPolls.elements.get("hl-cap-privacy").onclick();
-  await new Promise(setImmediate);
-  await betweenPolls.runTo(649);
-  assert.equal(betweenPollProbes, 1);
-  betweenPolls.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache: false };
-  await betweenPolls.runTo(650);
-  assert.equal(betweenPollProbes, 2);
-  assert.equal(stalledProbeSignal.aborted, false);
-  assert.deepEqual(betweenPollSwitches, []);
-  await betweenPolls.runTo(3500);
-  await betweenPollExit;
-  assert.equal(stalledProbeSignal.aborted, true);
-  assert.deepEqual(betweenPollSwitches, ["1"]);
-
-  for (const fromCache of [false, true]) {
-    let failures = 0;
-    const fallback = await startVirtual({
-      onAppsFetch() { failures++; return { ok: false }; }
-    });
-    const exit = fallback.elements.get("hl-cap-privacy").onclick();
-    fallback.app.state = "app_list";
-    fallback.app.streamView = null;
-    await new Promise(setImmediate);
-    // Replace the list between failed requests while the probe budget is still open.
-    await fallback.runTo(2000);
-    fallback.app.hostListView.appsByHost[nativeHost] = { apps: [physicalModel], fromCache };
-    await fallback.runTo(3499);
-    assert.ok(failures > 1);
-    assert.deepEqual(fallback.launches, ["1000"]);
-    await fallback.runTo(3600);
-    await exit;
-    assert.deepEqual(fallback.launches, fromCache ? ["1000"] : ["1000", "1"]);
-    assert.equal(fallback.app.state, fromCache ? "app_list" : "streaming");
-  }
-
-  const lockResult = deferred();
-  const locking = await startVirtual({
-    onAction: ({ action }) => action === "lock_remote" ? lockResult.promise : undefined,
-    getApps: () => [virtualModel, physicalModel]
-  });
-  const lock = locking.elements.get("hl-cap-lock").onclick();
-  await locking.runTo(800);
-  locking.app.state = "app_list";
-  locking.app.streamView = null;
-  await locking.runTo(1100);
-  assert.deepEqual(locking.actions, ["window_state", "set_privacy_curtain", "exclude_privacy_physical", "lock_remote"]);
-  assert.deepEqual(locking.launches, ["1000"]);
-  lockResult.resolve({ ok: true, curtainActive: false });
-  await lock;
-  await locking.runTo(1450);
-  assert.ok(!locking.actions.includes("close"));
-  assert.deepEqual(locking.launches, ["1000", "1"]);
-
-  for (const curtainActive of [false, true]) {
-    const probe = deferred();
-    const dropped = await startVirtual({
-      onAction: ({ action, includeCurtain }) =>
-        action === "window_state" && includeCurtain ? probe.promise : undefined,
-      getApps: () => [virtualModel, physicalModel]
-    });
-    await dropped.runTo(800);
-    dropped.app.state = "app_list";
-    dropped.app.streamView = null;
-    await dropped.runTo(1600);
-    assert.equal(dropped.requests.filter(request => request.includeCurtain).length, 1);
-    assert.ok(!dropped.actions.includes("close"));
-    assert.deepEqual(dropped.launches, ["1000"]);
-    probe.resolve({ ok: true, curtainActive });
-    await new Promise(setImmediate);
-    await dropped.runTo(1900);
-    assert.equal(dropped.actions.includes("close"), curtainActive);
-    assert.deepEqual(dropped.launches, curtainActive ? ["1000"] : ["1000", "1"]);
-    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
-      .map(r => r.privacyGen), curtainActive ? [] : [1]);
-  }
-
-  for (const recovers of [false, true]) {
-    let curtainState = { ok: true, curtainActive: false, curtainDesired: true };
-    const retrying = await startVirtual({
-      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
-        ? curtainState : undefined,
-      getApps: () => [physicalModel]
-    });
-    const switches = [];
-    retrying.app._relaunchTransport = function() { switches.push(String(this._lastStreamApp.id)); };
-    const button = retrying.elements.get("hl-cap-privacy");
-    const toast = retrying.elements.get("hl-toast");
-    assert.ok(button.classList.names.has("is-active"));
-    await retrying.runTo(5500);
-    assert.ok(retrying.requests.some(r => r.includeCurtain));
-    assert.ok(!retrying.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
-    assert.ok(!retrying.actions.includes("close"));
-    assert.ok(!button.classList.names.has("is-active"));
-    assert.equal(toast.textContent, "物理屏隐私遮罩未确认，正在重新保护");
-    assert.equal(toast.hidden, false);
-    assert.deepEqual(switches, []);
-
-    curtainState = { ok: true, curtainActive: recovers, curtainDesired: recovers };
-    await retrying.runTo(9500);
-    const releases = retrying.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled);
-    if (recovers) {
-      assert.ok(button.classList.names.has("is-active"));
-      assert.equal(toast.textContent, "物理屏隐私保护已恢复");
-      assert.deepEqual(releases, []);
-      assert.deepEqual(retrying.launches, ["1000"]);
-    } else {
-      assert.deepEqual(releases.map(r => r.privacyGen), [1]);
-      assert.deepEqual(switches, ["1"]);
-      assert.deepEqual(retrying.launches, ["1000"]);
-    }
-  }
-
-  for (const inDisplayList of [false, true]) {
-    let status = { ok: true, curtainActive: null, curtainDesired: null };
-    const lostContact = await startVirtual({
-      onAction: ({ action }) => action === "window_state" ? status : undefined
-    });
-    const button = lostContact.elements.get("hl-cap-privacy");
-    const toast = lostContact.elements.get("hl-toast");
-    const curtainPolls = () => lostContact.requests.filter(r => r.action === "window_state" && r.includeCurtain).length;
-    for (const time of [700, 900, 1100]) {
-      lostContact.resize();
-      await lostContact.runTo(time);
-    }
-    assert.equal(curtainPolls(), 0);
-    assert.ok(button.classList.names.has("is-active"));
-    if (inDisplayList) {
-      lostContact.app.state = "app_list";
-      lostContact.app.streamView = null;
-    }
-    const times = inDisplayList ? [1600, 5600, 9700] : [5500, 9500, 13500];
-    for (let i = 0; i < 2; i++) {
-      await lostContact.runTo(times[i]);
-      assert.equal(curtainPolls(), i + 1);
-      assert.ok(button.classList.names.has("is-active"));
-      assert.ok(!lostContact.actions.includes("close"));
-    }
-    await lostContact.runTo(times[2]);
-    assert.equal(curtainPolls(), 3);
-    assert.deepEqual(lostContact.privacyState(), {
-      privacyModeActive: true, curtainActive: false, privacyCoverageUnverified: true, nullCurtainPolls: 0
-    });
-    assert.equal(button.attributes.get("aria-pressed"), "true");
-    assert.ok(!button.classList.names.has("is-active"));
-    assert.equal(toast.textContent, "与被控端隐私状态失联");
-    assert.equal(toast.hidden, false);
-    if (inDisplayList) {
-      await lostContact.runTo(22000);
-      assert.equal(curtainPolls(), 3);
-      assert.ok(lostContact.actions.includes("close"));
-      continue;
-    }
-
-    await lostContact.runTo(25500);
-    assert.equal(curtainPolls(), 6);
-    assert.equal(toast.hidden, true, "a sustained stall must not show another toast");
-    status = { ok: true, curtainActive: true };
-    await lostContact.runTo(29500);
-    assert.equal(curtainPolls(), 7);
-    assert.deepEqual(lostContact.privacyState(), {
-      privacyModeActive: true, curtainActive: true, privacyCoverageUnverified: false, nullCurtainPolls: 0
-    });
-    assert.ok(button.classList.names.has("is-active"));
-    assert.equal(toast.textContent, "物理屏隐私保护已恢复");
-    assert.equal(toast.hidden, false);
-  }
-
-  for (const state of ["app_list", "host_list"]) {
-    const probe = deferred();
-    const ended = await startVirtual({
-      onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
-        ? probe.promise : undefined
-    });
-    await ended.runTo(8000);
-    assert.equal(ended.requests.filter(r => r.includeCurtain).length, 1);
-    probe.resolve({ ok: true, curtainActive: false, curtainDesired: true });
-    await new Promise(setImmediate);
-    const button = ended.elements.get("hl-cap-privacy");
-    assert.equal(button.attributes.get("aria-pressed"), "true");
-    assert.equal(button.title, "物理屏隐私遮罩未确认，正在重新保护");
-
-    const requestCount = ended.requests.length;
-    ended.app.state = state;
-    ended.app.streamView = null;
-    // The next tick is also due for a regular curtain status probe.
-    await ended.runTo(8500);
-    assert.deepEqual(ended.requests.slice(requestCount), [{ action: "close" }]);
-    const delayCount = ended.delays.length;
-    await ended.runTo(22000);
-    assert.equal(ended.delays.length, delayCount);
-    assert.deepEqual(ended.requests.slice(requestCount), [{ action: "close" }]);
-  }
-
-  let curtainState = { ok: true, curtainActive: false, curtainDesired: true };
-  const unreachable = await startVirtual({
-    onAction({ action, includeCurtain, enabled }) {
-      if (action === "window_state" && includeCurtain) return curtainState;
-      if (action === "set_privacy_curtain" && !enabled) return { ok: false };
-    }
-  });
-  const curtainPolls = () => unreachable.requests.filter(r => r.action === "window_state" && r.includeCurtain).length;
-  const privacyButton = unreachable.elements.get("hl-cap-privacy");
-  await unreachable.runTo(5500);
-  assert.equal(curtainPolls(), 1);
-  assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
-  curtainState = { ok: true, curtainActive: null, curtainDesired: null };
-  for (const [time, polls] of [[9500, 2], [13500, 3]]) {
-    await unreachable.runTo(time);
-    assert.equal(curtainPolls(), polls);
-    assert.equal(unreachable.app.state, "streaming");
-    assert.equal(privacyButton.attributes.get("aria-pressed"), "true");
-    assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
-  }
-  assert.equal(unreachable.privacyState().nullCurtainPolls, 2);
-  curtainState = { ok: true, curtainActive: false, curtainDesired: true };
-  await unreachable.runTo(17500);
-  assert.equal(unreachable.privacyState().nullCurtainPolls, 0);
-
-  curtainState = { ok: true, curtainActive: null, curtainDesired: null };
-  await unreachable.runTo(29500);
-  assert.equal(curtainPolls(), 7);
-  assert.equal(privacyButton.attributes.get("aria-pressed"), "true");
-  assert.equal(privacyButton.title, "物理屏隐私遮罩未确认，正在重新保护");
-  assert.equal(unreachable.elements.get("hl-toast").hidden, true);
-  await privacyButton.onclick();
-  assert.deepEqual(unreachable.requests.at(-1), { action: "set_privacy_curtain", enabled: false, privacyGen: 1 });
-
-  for (const release of [
-    () => ({ ok: false }),
-    () => Promise.reject(new Error("release request failed")),
-    () => ({ ok: true, curtainActive: true }),
-    () => ({ ok: true, curtainActive: false, curtainDesired: true })
-  ]) {
-    const guarded = await startVirtual({
-      onAction({ action, includeCurtain, enabled }) {
-        if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: false, curtainDesired: false };
-        if (action === "set_privacy_curtain" && !enabled) return release();
-      },
-      getApps: () => assert.fail("physical return requires a confirmed release")
-    });
-    const button = guarded.elements.get("hl-cap-privacy");
-    assert.equal(button.classList.contains("is-active"), true);
-    await guarded.runTo(5500);
-    assert.ok(guarded.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
-    assert.equal(guarded.privacyState().curtainActive, false);
-    assert.equal(button.classList.contains("is-active"), false);
-    const toast = guarded.elements.get("hl-toast");
-    assert.equal(toast.textContent, "宿主已关闭隐私屏，无法确认显示器已恢复");
-    assert.equal(toast.hidden, false);
-    assert.deepEqual(guarded.launches, ["1000"]);
-  }
-
-  for (const inDisplayList of [false, true]) {
-    const firstRelease = deferred();
-    const restore = deferred();
-    let release = firstRelease;
-    let liveFetches = 0;
-    const relaunched = [];
-    const dropped = await startVirtual({
-      onAction({ action, enabled, includeCurtain }) {
-        if (action === "window_state" && includeCurtain) return { ok: true, curtainActive: false };
-        if (action === "set_privacy_curtain" && !enabled) return release.promise;
-      },
-      getApps() {
-        liveFetches++;
-        return [virtualModel, physicalModel];
-      }
-    });
-    dropped.app._relaunchTransport = function() {
-      relaunched.push(String(this._lastStreamApp.id));
-      this._startStreamView({ _firstFrameRendered: true });
-    };
-    if (inDisplayList) {
-      await dropped.runTo(800);
-      dropped.app.state = "app_list";
-      dropped.app.streamView = null;
-    }
-    await dropped.runTo(5500);
-    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
-      .map(r => r.privacyGen), [1]);
-    assert.equal(liveFetches, 0, "display enumeration started before host restore completed");
-    assert.equal(dropped.privacyState().curtainActive, false);
-    assert.equal(dropped.elements.get("hl-cap-privacy").classList.contains("is-active"), false);
-    assert.deepEqual(dropped.launches, ["1000"]);
-    assert.deepEqual(relaunched, []);
-    assert.ok(!dropped.actions.includes("close"));
-
-    release = restore;
-    firstRelease.resolve({ ok: false });
-    await new Promise(setImmediate);
-    await dropped.runTo(10500);
-    assert.deepEqual(dropped.requests.filter(r => r.action === "set_privacy_curtain" && !r.enabled)
-      .map(r => r.privacyGen), [1, 1]);
-    assert.equal(liveFetches, 0, "display enumeration started before the retry completed");
-    assert.equal(dropped.privacyState().curtainActive, false);
-    assert.equal(dropped.elements.get("hl-cap-privacy").classList.contains("is-active"), false);
-    assert.ok(!dropped.actions.includes("close"));
-
-    restore.resolve({ ok: true, curtainActive: false, topologyRestored: true, layoutComplete: true });
-    await new Promise(setImmediate);
-    await dropped.runTo(11000);
-    assert.equal(liveFetches, 1);
-    assert.deepEqual(dropped.launches, inDisplayList ? ["1000", "1"] : ["1000"]);
-    assert.deepEqual(relaunched, inDisplayList ? [] : ["1"]);
-  }
-
-  const disconnected = await startVirtual({ getApps: () => [virtualModel, offPhysical] });
-  const disconnectedExit = disconnected.elements.get("hl-cap-privacy").onclick();
-  disconnected.app.state = "app_list";
-  disconnected.app.streamView = null;
-  await disconnected.runTo(4000);
-  await disconnectedExit;
-  await disconnected.runTo(7500);
-  assert.equal(disconnected.quits(), 0);
-  assert.deepEqual(disconnected.launches, ["1000"]);
-  assert.ok(!disconnected.actions.includes("close"));
-  assert.equal(disconnected.elements.get("hl-veil-title").textContent, "未检测到可用桌面显示器");
-
-  const capturedCard = { ...virtualCard };
-  const appCards = [capturedCard];
-  const curtain = deferred();
-  const launchArgs = [];
-  const detached = setup({
+  const virtualCard = { id: "1000", name: "VDD by MTT", art: "host" };
+  const physicalModel = { id: 1, name: "Display 1", device: true };
+  const virtualModel = { id: 1000, name: "VDD by MTT", device: { display: "virtual" } };
+  const opening = deferred();
+  const launches = [];
+  const startup = setup({
     context: { defaultPrivacyMode: true, virtualDisplayReady: true },
-    appCards, hostCards: appCards, apps: [virtualModel],
-    onAction: ({ action, enabled }) => action === "set_privacy_curtain" && enabled ? curtain.promise : undefined,
-    launch(app, _, host, model) {
-      launchArgs.push([host, model]);
+    appCards: [{ ...physical, name: "Display 1" }, virtualCard],
+    hostCards: [virtualCard],
+    apps: [physicalModel, virtualModel],
+    onAction: ({ action }) => action === "set_privacy_curtain" ? opening.promise : undefined,
+    launch(app, id) {
+      app._lastStreamApp = physicalModel;
+      app._startStreamView({ _firstFrameRendered: true });
+      return backend.launchApp("native", id, { others_off: true });
+    }
+  });
+  const backend = { launchApp: (_, id, settings) => launches.push([id, settings.others_off]) };
+  startup.configure(backend);
+  startup.app.hostListView.appsByHost[nativeHost].fromCache = true;
+  await startup.runTo(151);
+  assert.deepEqual(startup.launches, []);
+  assert.deepEqual(startup.requests[1], { action: "set_privacy_curtain", enabled: true, excludePhysical: false });
+  assert.equal(startup.elements.get("hl-crt-fx").classList.contains("is-playing"), true);
+  opening.resolve({ ok: true, curtainActive: true, privacyGen: 5 });
+  await new Promise(setImmediate);
+  await startup.runTo(300);
+  assert.deepEqual(startup.launches, ["1"]);
+  assert.deepEqual(launches, [["1", false]]);
+  assert.equal(startup.elements.get("hl-cap-privacy").attributes.get("aria-pressed"), "true");
+  assert.equal(JSON.parse(startup.storage.get("mw-streaming-settings")).others_off, false);
+  assert.deepEqual(startup.actions, ["window_state", "set_privacy_curtain"]);
+
+  const noVdd = setup({ context: { defaultPrivacyMode: true, virtualDisplayReady: true }, appCards: [physical] });
+  await noVdd.runTo(151);
+  assert.deepEqual(noVdd.launches, ["1"]);
+  assert.deepEqual(noVdd.actions, ["window_state", "set_privacy_curtain"]);
+
+  const manual = setup({
+    appCards: [physical, secondPhysical, virtualCard], apps: [...models, virtualModel],
+    launch(app) {
+      app._lastStreamApp = physicalModel;
+      app._lastStreamingSettings = { others_off: true };
+      app._sizeOnVirtualDisplay = false;
       app._startStreamView({ _firstFrameRendered: true });
     }
   });
-  const host = { uuid: nativeHost, apps: [virtualModel] };
-  detached.app._selectedHost = host;
-  await detached.runTo(151);
-  assert.equal(detached.requests.some(r => r.action === "set_privacy_curtain" && r.enabled), true);
-  assert.deepEqual(detached.launches, []);
-  capturedCard.isConnected = false;
-  appCards.length = 0;
-  curtain.resolve({ ok: true, curtainActive: true });
-  await new Promise(setImmediate);
-  assert.deepEqual(detached.launches, ["1000"]);
-  assert.deepEqual(launchArgs, [[host, virtualModel]]);
+  await manual.runTo(300);
+  const view = manual.app.streamView;
+  manual.app._relaunchTransport = () => assert.fail("privacy changed the stream");
+  const button = manual.elements.get("hl-cap-privacy");
+  await button.onclick();
+  assert.equal(button.classList.contains("is-active"), true);
+  assert.equal(manual.elements.get("hl-toast").textContent, "已开启隐私屏保护");
+  assert.equal(manual.elements.get("hl-cap-screen").style.display, "inline-flex");
+  assert.equal(manual.elements.get("hl-cap-split").style.display, "inline-flex");
+  await manual.runTo(5000);
+  await button.onclick();
+  assert.equal(button.classList.contains("is-active"), false);
+  assert.equal(manual.elements.get("hl-toast").textContent, "已关闭隐私屏");
+  assert.equal(manual.app.streamView, view);
+  assert.equal(manual.app._lastStreamApp, physicalModel);
+  assert.equal(manual.app._sizeOnVirtualDisplay, false);
+  assert.equal(manual.app._lastStreamingSettings.others_off, false);
+  assert.deepEqual(manual.launches, ["1"]);
+  assert.deepEqual(manual.requests, [
+    { action: "window_state" },
+    { action: "set_privacy_curtain", enabled: true, excludePhysical: false },
+    { action: "window_state", includeCurtain: true },
+    { action: "set_privacy_curtain", enabled: false, privacyGen: 1 }
+  ]);
+  assert.deepEqual(manual.actions, manual.requests.map(request => request.action));
+
+  const fallback = setup({
+    context: { defaultPrivacyMode: true },
+    appCards: [physical, secondPhysical, virtualCard], apps: [...models, virtualModel],
+    launch(app, id) {
+      if (id === "3") app._startStreamView({ _firstFrameRendered: true });
+    }
+  });
+  await fallback.runTo(31000);
+  assert.deepEqual(fallback.launches, ["1", "3"]);
 }
 
 async function checkWindowState() {
@@ -6009,6 +4101,7 @@ async function checkWindowState() {
     appCards: [...cards, secondPhysical],
     context: { controllerMonitors: monitors },
     onAction({ action }) {
+      if (action === "split_status") return { ok: true, open: false };
       if (action === "toggle_fullscreen") {
         fullscreen = !fullscreen;
         monitors = 1;
@@ -6026,6 +4119,7 @@ async function checkWindowState() {
   assert.equal(sim.delays.at(-1), 1000);
   const split = sim.elements.get("hl-cap-split");
   assert.equal(split.style.display, "none");
+  assert.equal(split.disabled, true);
   await split.onclick();
   assert.deepEqual(sim.actions, ["window_state"]);
   assert.match(sim.elements.get("hl-toast").textContent, /无法开启分屏/);
@@ -6039,6 +4133,9 @@ async function checkWindowState() {
   await sim.runTo(750);
   assert.deepEqual(sim.actions, ["window_state", "window_state"]);
   assert.equal(split.style.display, "inline-flex");
+  assert.equal(split.disabled, false);
+  await split.onclick();
+  assert.deepEqual(sim.requests.at(-1), { action: "open_split", display_id: "3", display_name: "Secondary Monitor" });
 
   await sim.elements.get("hl-cap-fs").onclick();
   assert.equal(sim.fullscreen(), true);
@@ -6075,31 +4172,6 @@ async function checkWindowState() {
 }
 
 async function checkPrivacyAcknowledgement() {
-  const waitingForApps = deferred();
-  const nativeHost = "moonlightweb-native-host";
-  const virtualModel = { id: 2, name: "Virtual Display", device: { display: "virtual" } };
-  const startup = setup({
-    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
-    appCards: [virtual], hostCards: [virtual], apps: [virtualModel],
-    onFetch: url => url === "/api/hosts/" + nativeHost + "/apps" ? waitingForApps.promise : undefined,
-    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : undefined
-  });
-  startup.app.hostListView.appsByHost[nativeHost].fromCache = true;
-  await startup.runTo(5000);
-  assert.ok(startup.actions.includes("window_state"));
-  assert.ok(!startup.requests.some(r => r.includeCurtain));
-  const startupPrivacy = startup.elements.get("hl-cap-privacy");
-  assert.equal(startupPrivacy.classList.names.has("is-active"), true);
-  startup.resize();
-  await startup.runTo(5300);
-  assert.equal(startupPrivacy.classList.names.has("is-active"), true);
-  assert.ok(!startup.actions.includes("set_privacy_curtain"));
-  assert.deepEqual(startup.launches, []);
-  waitingForApps.resolve({ ok: true, json: async () => ({ apps: [virtualModel] }) });
-  await new Promise(setImmediate);
-  await startup.runTo(6000);
-  assert.deepEqual(startup.launches, ["2"]);
-
   let allow = false;
   const pendingOff = deferred();
   const sim = setup({
@@ -6143,112 +4215,64 @@ async function checkPrivacyAcknowledgement() {
   assert.deepEqual(failedPhysical.launches, []);
   assert.equal(failedPhysical.elements.get("hl-veil-title").textContent, "无法开启隐私屏");
 
-  const curtainOnly = setup({
+  let status = { curtainActive: false, curtainDesired: true };
+  const dropped = setup({
     context: { defaultPrivacyMode: true },
-    appCards: [physical], hostCards: [physical], apps: [{ id: 1, device: true }],
     launch(app) { app._startStreamView({ _firstFrameRendered: true }); },
-    onAction({ action, enabled }) {
-      if (action === "set_privacy_curtain" && enabled) {
-        return { ok: true, curtainActive: true, backupReady: false, privacyGen: 17 };
-      }
-    }
+    onAction: ({ action, includeCurtain }) =>
+      action === "window_state" && includeCurtain ? { ok: true, ...status } : undefined
   });
-  await curtainOnly.runTo(600);
-  assert.deepEqual(curtainOnly.launches, ["1"]);
-  const curtainButton = curtainOnly.elements.get("hl-cap-privacy");
-  assert.equal(curtainButton.classList.names.has("is-active"), true);
-  await curtainButton.onclick();
-  assert.deepEqual(curtainOnly.requests.filter(r => r.action === "set_privacy_curtain"), [
-    { action: "set_privacy_curtain", enabled: true, excludePhysical: false },
-    { action: "set_privacy_curtain", enabled: false, privacyGen: 17 }
-  ]);
-  assert.equal(curtainButton.classList.names.has("is-active"), false);
+  await dropped.runTo(600);
+  const droppedButton = dropped.elements.get("hl-cap-privacy");
+  const view = dropped.app.streamView;
+  assert.equal(droppedButton.classList.contains("is-active"), true);
+  await dropped.runTo(5000);
+  assert.equal(droppedButton.classList.contains("is-active"), false);
+  assert.equal(droppedButton.attributes.get("aria-pressed"), "true");
+  status = { curtainActive: true, curtainDesired: true };
+  await dropped.runTo(9000);
+  assert.equal(droppedButton.classList.contains("is-active"), true);
+  status = { curtainActive: false, curtainDesired: false };
+  await dropped.runTo(13000);
+  assert.equal(droppedButton.attributes.get("aria-pressed"), "false");
+  assert.equal(dropped.elements.get("hl-toast").textContent, "宿主已关闭隐私屏保护");
+  await dropped.runTo(18000);
+  assert.equal(dropped.app.streamView, view);
+  assert.deepEqual(dropped.launches, ["1"]);
+  assert.deepEqual(dropped.actions, ["window_state", "set_privacy_curtain", ...Array(3).fill("window_state")]);
 
-  // H2/H4: Host-side curtain teardown syncs via window_state; unplugged physical fallback uses virtual display.
-  let virtualHostOnly = false;
-  const hostClearSim = setup({
-    context: { defaultPrivacyMode: true, remoteOs: "macos" },
-    appCards: [physical, secondPhysical],
-    hostCards: [physical, secondPhysical],
-    onAction: ({ action }) => action === "window_state" ? { ok: true, curtainActive: false } : undefined
+  const pendingStatus = deferred();
+  const staleStatus = setup({
+    context: { defaultPrivacyMode: true },
+    launch(app) { app._startStreamView({ _firstFrameRendered: true }); },
+    onAction: ({ action, includeCurtain }) =>
+      action === "window_state" && includeCurtain ? pendingStatus.promise : undefined
   });
-  await hostClearSim.runTo(300);
-  hostClearSim.app._startStreamView({ _firstFrameRendered: true });
-  await hostClearSim.runTo(500);
-  assert.equal(hostClearSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
-  await hostClearSim.runTo(5500);
-  assert.equal(hostClearSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), false);
+  await staleStatus.runTo(5000);
+  const staleButton = staleStatus.elements.get("hl-cap-privacy");
+  await staleButton.onclick();
+  await staleButton.onclick();
+  pendingStatus.resolve({ ok: true, curtainActive: false, curtainDesired: false });
+  await new Promise(setImmediate);
+  assert.equal(staleButton.classList.contains("is-active"), true);
+  assert.deepEqual(staleStatus.launches, ["1"]);
 
-  const recoveryCards = [physical, secondPhysical, virtual];
-  const virtualOnlyRecovery = setup({
-    appCards: recoveryCards,
-    hostCards: recoveryCards,
-    launch: (app, id) => {
-      if (id === "1") virtualHostOnly = true;
-      else app._startStreamView({ connected: true, _firstFrameRendered: true });
-    }
-  });
-  virtualOnlyRecovery.app.hostListView.hosts = [{ uuid: "moonlightweb-native-host", nativeDisplay: { input_permission: true } }];
-  virtualOnlyRecovery.elements.get("view-apps");
-  await virtualOnlyRecovery.runTo(300);
-  recoveryCards.splice(0, 2);
-  await virtualOnlyRecovery.runTo(32000);
-  if (virtualHostOnly) assert.ok(virtualOnlyRecovery.launches.includes("2"));
-
-  const defaultMac = setup({
-    context: { defaultPrivacyMode: true, remoteOs: "macos" },
-    appCards: [physical],
-    onAction: () => ({ ok: true })
-  });
-  await defaultMac.runTo(300);
-  assert.deepEqual(defaultMac.launches, ["1"]);
-  assert.deepEqual(defaultMac.actions.filter(a => a !== "window_state"), ["set_privacy_curtain"]);
-  assert.equal(defaultMac.elements.get("hl-cap-privacy").classList.names.has("is-active"), true);
-  assert.equal(JSON.parse(defaultMac.storage.get("mw-streaming-settings")).others_off, false);
-
-  const virtualPrivacy = setup({ context: { defaultPrivacyMode: true } });
+  const relaunch = setup({ context: { defaultPrivacyMode: true } });
   const launchSettings = [];
   const backend = { launchApp: (_, __, settings) => launchSettings.push(settings) };
-  virtualPrivacy.configure(undefined);
-  virtualPrivacy.configure(backend);
-  virtualPrivacy.app._lastStreamingSettings = { others_off: true };
-  virtualPrivacy.app._restoreLiveQuality = function() { this._lastStreamingSettings.others_off = true; };
-  virtualPrivacy.app._seamlessRelaunch = () => assert.fail("privacy must use an in-place relaunch");
-  virtualPrivacy.app._relaunchTransport = index => backend.launchApp("native", "2", { index, others_off: true });
-  await virtualPrivacy.runTo(300);
-  assert.equal(JSON.parse(virtualPrivacy.storage.get("mw-streaming-settings")).others_off, false);
-  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, false);
-  virtualPrivacy.app._restoreLiveQuality();
-  await virtualPrivacy.app._seamlessRelaunch(2);
-  assert.equal(virtualPrivacy.app._lastStreamingSettings.others_off, false);
+  relaunch.configure(undefined);
+  relaunch.configure(backend);
+  relaunch.app._lastStreamingSettings = { others_off: true };
+  relaunch.app._restoreLiveQuality = function() { this._lastStreamingSettings.others_off = true; };
+  relaunch.app._seamlessRelaunch = () => assert.fail("privacy must use an in-place relaunch");
+  relaunch.app._relaunchTransport = index => backend.launchApp("native", "1", { index, others_off: true });
+  await relaunch.runTo(300);
+  assert.equal(relaunch.app._lastStreamingSettings.others_off, false);
+  relaunch.app._restoreLiveQuality();
+  await relaunch.app._seamlessRelaunch(2);
+  assert.equal(relaunch.app._lastStreamingSettings.others_off, false);
   assert.equal(launchSettings[0].others_off, false);
   assert.equal(launchSettings[0].index, 2);
-
-  // When host clears curtain while streaming Virtual Display mid-relaunch, controller defers and returns once switchable.
-  const virtualRecoverSwitches = [];
-  const virtualRecoverSim = setup({
-    context: { defaultPrivacyMode: true, virtualDisplayReady: true },
-    appCards: [physical, virtual],
-    hostCards: [physical, virtual],
-    onAction: ({ action, includeCurtain }) => action === "window_state" && includeCurtain
-      ? { ok: true, curtainActive: false } : undefined
-  });
-  virtualRecoverSim.app._lastStreamingSettings = { others_off: true };
-  virtualRecoverSim.app._relaunchTransport = function() {
-    virtualRecoverSwitches.push([this._lastStreamApp.id, this._lastStreamingSettings.others_off]);
-    this._startStreamView({ _firstFrameRendered: true });
-  };
-  await virtualRecoverSim.runTo(300);
-  virtualRecoverSim.app._startStreamView({ _firstFrameRendered: true });
-  virtualRecoverSim.app._relaunching = true;
-  await virtualRecoverSim.runTo(5500);
-  assert.equal(virtualRecoverSim.elements.get("hl-cap-privacy").classList.names.has("is-active"), false);
-  assert.equal(virtualRecoverSim.requests.filter(r => r.action === "set_privacy_curtain" && r.enabled === false).length, 1);
-  assert.equal(virtualRecoverSim.requests.find(r => r.action === "set_privacy_curtain" && !r.enabled).privacyGen, 1);
-  assert.deepEqual(virtualRecoverSwitches, []);
-  virtualRecoverSim.app._relaunching = false;
-  await virtualRecoverSim.runTo(5800);
-  assert.deepEqual(virtualRecoverSwitches, [[1, false]]);
 
   // Quitting mid-relaunch (streamView === null) aborts startup and asks host to quit.
   const midRelaunchSim = setup();
@@ -6333,7 +4357,7 @@ let simulationCompleted = false;
 process.once("beforeExit", () => {
   if (!process.exitCode) assert.ok(simulationCompleted, "display simulation did not finish");
 });
-run().then(checkDisplayDetection).then(checkPhysicalReturn).then(checkWindowState)
+run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkWindowState)
   .then(checkPrivacyAcknowledgement).then(checkStreamSettings)
   .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });

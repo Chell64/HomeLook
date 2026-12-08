@@ -918,7 +918,7 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
     map.insert("setup_completed".to_string(), json!(true));
     map.insert("native_host_enabled".to_string(), json!(true));
-    map.insert("virtual_display_enabled".to_string(), json!(true));
+    map.insert("virtual_display_enabled".to_string(), json!(false));
     map.insert("virtual_display_exclusive".to_string(), json!(false));
 
     // Strictly run MoonlightWeb as headless local core: disable public rendezvous, tray notices & telemetry
@@ -3837,7 +3837,7 @@ where
             access_pin: String::new(),
             cert_sha256: mgr.cert_sha256.clone(),
             input_permission_ok: mgr.accessibility_ok,
-            virtual_display_ready: mgr.virtual_display_installed,
+            virtual_display_ready: false,
             default_privacy_mode: mgr.config.default_privacy_mode,
         };
         (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
@@ -3909,7 +3909,15 @@ mod tests {
             "homelook-test-mw-{}.json",
             rand::random::<u64>()
         ));
-        fs::write(&tmp_path, r#"{"internet_access_enabled":true,"stream_notifications":true,"upnp_enabled":true,"rendezvous_server":"stale"}"#).unwrap();
+        let existing = json!({
+            "internet_access_enabled": true,
+            "stream_notifications": true,
+            "upnp_enabled": true,
+            "rendezvous_server": "stale",
+            "virtual_display_enabled": true,
+            "virtual_display_exclusive": true,
+        });
+        fs::write(&tmp_path, existing.to_string()).unwrap();
         let ss = StreamSettings::default();
         prepare_moonlightweb_config(&tmp_path, &ss).unwrap();
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&tmp_path).unwrap()).unwrap();
@@ -3918,7 +3926,7 @@ mod tests {
         assert_eq!(parsed.get("internet_access_enabled"), Some(&json!(false)));
         assert_eq!(parsed.get("stream_notifications"), Some(&json!(false)));
         assert_eq!(parsed.get("native_host_enabled"), Some(&json!(true)));
-        assert_eq!(parsed.get("virtual_display_enabled"), Some(&json!(true)));
+        assert_eq!(parsed.get("virtual_display_enabled"), Some(&json!(false)));
         assert_eq!(parsed.get("virtual_display_exclusive"), Some(&json!(false)));
         assert_eq!(parsed.get("setup_completed"), Some(&json!(true)));
         assert_eq!(parsed.get("upnp_enabled"), Some(&json!(false)));
@@ -4444,6 +4452,7 @@ mod tests {
         let mut mgr = session_test_manager();
         mgr.host_status = "ready".into();
         mgr.cert_sha256 = "test-cert".into();
+        mgr.virtual_display_installed = true;
         mgr.record_session_handshake(Some("A"));
         assert!(mgr.prepare_session_end(Some("A"), None).is_some());
         let handshake_generation = mgr.handshake_generation;
@@ -4475,6 +4484,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.access_pin, "123456");
+        assert!(!result.virtual_display_ready);
         let mgr = state.lock().await;
         assert!(mgr.session_has_ended(Some("A")));
         assert_eq!(live_session_ids(&mgr), ["B"]);

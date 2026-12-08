@@ -149,8 +149,11 @@ jobs:
       - name: Build macOS App bundle
         run: cargo tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Restore nested app, sign and create macOS DMG
+      - name: Restore nested app, sign and create macOS PKG and DMG
         shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
           set -euo pipefail
 
@@ -170,31 +173,95 @@ jobs:
           mkdir -p "$BIN_DIR/moonlightweb"
           ditto "$MW_SOURCE" "$MW_DEST"
 
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          P12_PATH="$RUNNER_TEMP/cert.p12"
+          CERT_PATH="$RUNNER_TEMP/HomeLookCodeSign.cer"
+          STAGING_DIR=$(mktemp -d "$RUNNER_TEMP/homelook-package.XXXXXX")
+          CERT_TRUSTED=false
+          cleanup() {
+            if "$CERT_TRUSTED"; then
+              sudo /usr/bin/security remove-trusted-cert -d "$CERT_PATH" || true
+            fi
+            if [[ -f "$KEYCHAIN_PATH" ]]; then
+              security delete-keychain "$KEYCHAIN_PATH" || true
+            fi
+            rm -f "$P12_PATH" "$CERT_PATH"
+            rm -rf "$STAGING_DIR"
+          }
+          trap cleanup EXIT
+
+          SIGN_IDENTITY="-"
+          SIGN_ARGS=(--force)
+          if [[ -n "$MACOS_CERT_P12_BASE64" ]]; then
+            (umask 077; printf '%s' "$MACOS_CERT_P12_BASE64" | base64 -D > "$P12_PATH")
+            KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "$MACOS_CERT_PASSWORD" -A -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            KEYCHAINS=("$KEYCHAIN_PATH")
+            while IFS= read -r keychain; do
+              KEYCHAINS+=("$keychain")
+            done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"|"$//g')
+            security list-keychains -d user -s "${KEYCHAINS[@]}"
+
+            openssl pkcs12 -in "$P12_PATH" -passin "pass:$MACOS_CERT_PASSWORD" -clcerts -nokeys | \
+              openssl x509 -outform der -out "$CERT_PATH"
+            # codesign needs a trusted anchor for the self-signed certificate.
+            sudo /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign "$CERT_PATH"
+            CERT_TRUSTED=true
+            SIGN_IDENTITY="HomeLook Self-Signed Code Signing"
+            SIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+          fi
+          SIGN_ARGS+=(--sign "$SIGN_IDENTITY")
+
           # Sign the executables under Resources explicitly before sealing HomeLook.app.
           xattr -cr "$APP_PATH"
-          codesign --force --deep --sign - "$MW_DEST"
+          codesign "${SIGN_ARGS[@]}" --deep "$MW_DEST"
           codesign --verify --deep --strict "$MW_DEST"
           for binary in easytier-core easytier-cli; do
-            codesign --force --sign - "$BIN_DIR/easytier/$binary"
-            codesign --verify --strict "$BIN_DIR/easytier/$binary"
+            codesign "${SIGN_ARGS[@]}" "$BIN_DIR/easytier/$binary"
+            codesign --verify --deep --strict "$BIN_DIR/easytier/$binary"
           done
-          codesign --force --deep --sign - "$APP_PATH"
+          codesign "${SIGN_ARGS[@]}" --deep "$APP_PATH"
           codesign --verify --deep --strict "$APP_PATH"
 
           VERSION=$(node -p 'require("./package.json").version')
-          DMG_ROOT=$(mktemp -d "$RUNNER_TEMP/homelook-dmg.XXXXXX")
-          trap 'rm -rf "$DMG_ROOT"' EXIT
+          PKG_ROOT="$STAGING_DIR/pkg-root"
+          PKG_SCRIPTS="$STAGING_DIR/pkg-scripts"
+          mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS" "$BUNDLE_DIR/pkg"
+          ditto "$APP_PATH" "$PKG_ROOT/Applications/HomeLook.app"
+          if [[ -f "$CERT_PATH" ]]; then
+            CERT_DIR="$PKG_ROOT/Library/Application Support/HomeLook"
+            mkdir -p "$CERT_DIR"
+            install -m 644 "$CERT_PATH" "$CERT_DIR/HomeLookCodeSign.cer"
+          fi
+          cat > "$PKG_SCRIPTS/postinstall" <<'POSTINSTALL'
+          #!/bin/bash
+          CERT="/Library/Application Support/HomeLook/HomeLookCodeSign.cer"
+          if [ -f "$CERT" ]; then
+            /usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CERT" || true
+          fi
+          exit 0
+          POSTINSTALL
+          chmod +x "$PKG_SCRIPTS/postinstall"
+          pkgbuild --root "$PKG_ROOT" --scripts "$PKG_SCRIPTS" --identifier io.homelook.app \
+            --version "$VERSION" --install-location / "$BUNDLE_DIR/pkg/HomeLook_${VERSION}_aarch64.pkg"
+
+          DMG_ROOT="$STAGING_DIR/dmg-root"
+          mkdir -p "$DMG_ROOT" "$BUNDLE_DIR/dmg"
           ditto "$APP_PATH" "$DMG_ROOT/HomeLook.app"
           ln -s /Applications "$DMG_ROOT/Applications"
-          mkdir -p "$BUNDLE_DIR/dmg"
           hdiutil create -ov -format UDZO -volname HomeLook -srcfolder "$DMG_ROOT" \
             "$BUNDLE_DIR/dmg/HomeLook_${VERSION}_aarch64.dmg"
 
-      - name: Upload macOS DMG artifact
+      - name: Upload macOS installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: HomeLook-macos-arm64
-          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/pkg/*.pkg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
 
   release:
@@ -210,9 +277,10 @@ jobs:
       - name: Create Draft Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.5-ci-{0}', github.run_number) }}
-          name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.5-ci-{0}', github.run_number) }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.6-ci-{0}', github.run_number) }}
+          name: HomeLook ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.2.6-ci-{0}', github.run_number) }}
           draft: true
           files: |
             artifacts/HomeLook-windows-x64/**/*.exe
+            artifacts/HomeLook-macos-arm64/**/*.pkg
             artifacts/HomeLook-macos-arm64/**/*.dmg

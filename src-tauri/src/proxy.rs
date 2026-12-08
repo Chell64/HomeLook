@@ -1,8 +1,7 @@
 use crate::host::{
     build_direct_http_client, configure_hidden_command, fallback_cached_bootstrap_peers,
     find_easytier_core, patch_stream_settings_with_emit, resolve_bootstrap_peers_direct, unix_now,
-    HandshakeResponse, HostManager, StreamSettings, HANDSHAKE_PORT, HOST_RPC_PORT,
-    MOONLIGHT_HTTPS_PORT,
+    HandshakeResponse, HostManager, HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake, sign_host_action};
 use rand::Rng;
@@ -3040,7 +3039,7 @@ fn valid_vdd_enter_action(action: &str) -> bool {
         return false;
     };
     let Some((width, height)) = size.split_once('x') else { return false };
-    let in_range = |value: &str, min, max, even| {
+    let in_range = |value: &str, min: u32, max: u32, even: bool| -> bool {
         value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|value| {
             (min..=max).contains(&value) && (!even || value % 2 == 0)
         })
@@ -4896,7 +4895,7 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
     fn display_launch_and_transport_recovery() {
         let context = json!({
             "origin": "http://localhost:49200", "hostName": "Test host", "safePin": "123456",
-            "controllerMonitors": 2, "rawStreamSettings": StreamSettings::default(),
+            "controllerMonitors": 2, "rawStreamSettings": crate::host::StreamSettings::default(),
         });
         let init = serde_json::to_string(&build_direct_stream_init_js("{}", &context.to_string())).unwrap();
         // Inject context overrides into separate copies of the initialization script.

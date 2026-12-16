@@ -1,6 +1,6 @@
 use crate::host::{resume_host_after_failed_shutdown, shutdown_host, update_host};
 use crate::proxy::shutdown_all_sessions;
-use crate::{vdd_client, AppShared, CLEANING_UP, EXIT_APPROVED, RUNNING};
+use crate::{AppShared, CLEANING_UP, EXIT_APPROVED, RUNNING};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
@@ -76,10 +76,7 @@ pub(crate) fn request_exit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         match cleanup_for_exit(&shared).await {
-            Ok(()) => {
-                shared.exit.phase.store(EXIT_APPROVED, Ordering::SeqCst);
-                app.exit(0);
-            }
+            Ok(()) => app.exit(0),
             Err(error) => {
                 let message = format!("退出清理失败: {error}");
                 resume_host_after_failed_shutdown(&shared.host, &message).await;
@@ -108,36 +105,36 @@ async fn cleanup_sessions_for_exit(shared: &AppShared) -> Result<(), String> {
 }
 
 pub(crate) async fn cleanup_for_exit(shared: &AppShared) -> Result<(), String> {
-    let (mut host, sessions) = tokio::join!(shutdown_host(&shared.host), cleanup_sessions_for_exit(shared));
-    if host.is_err() {
-        let state = shared.host.clone();
-        let child_stopped = tokio::task::spawn_blocking(move || {
-            let Ok(mut host) = state.try_lock() else { return false };
-            host.stop_children_sync();
-            !host.has_running_children()
-        }).await.unwrap_or(false);
-        if child_stopped {
-            host = shutdown_host(&shared.host).await;
+    // Finish startup first. shutdown_host releases the lease and stops both services.
+    let _vdd = shared.vdd_lifecycle.lock().await;
+    // The run loop's final cleanup may have waited here for the tray exit task.
+    if shared.exit.phase.load(Ordering::SeqCst) == EXIT_APPROVED {
+        return Ok(());
+    }
+    let (mut host, sessions) = tokio::join!(
+        shutdown_host(&shared.host),
+        cleanup_sessions_for_exit(shared)
+    );
+    if let Err(error) = &mut host {
+        // Reap remaining children without retrying service shutdown or losing its error.
+        let mut state = shared.host.clone().lock_owned().await;
+        if state.has_running_children() {
+            if let Err(join_error) =
+                tokio::task::spawn_blocking(move || state.stop_children_sync()).await
+            {
+                *error = format!("{error}；停止被控进程任务失败: {join_error}");
+            }
         }
     }
     match (host, sessions) {
-        (Ok(()), Ok(())) if !shared.host.lock().await.has_running_children() => Ok(()),
-        (Ok(()), Ok(())) => Err("仍有被控进程在运行".into()),
+        (Ok(()), Ok(())) if shared.host.lock().await.has_running_children() => {
+            Err("仍有被控进程在运行".into())
+        }
+        (Ok(()), Ok(())) => {
+            shared.exit.phase.store(EXIT_APPROVED, Ordering::SeqCst);
+            Ok(())
+        }
         (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
         (Err(host), Err(sessions)) => Err(format!("{host}；{sessions}")),
-    }?;
-
-    // Finish startup first. Shutdown asks the service to release its lease before exiting.
-    let _vdd = shared.vdd_lifecycle.lock().await;
-    tokio::task::spawn_blocking(|| {
-        let vdd_stopped = vdd_client::stop_service();
-        let worker_stopped = vdd_client::stop_moonlight_worker_service();
-        match (vdd_stopped, worker_stopped) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(vdd), Err(worker)) => Err(format!("{vdd}；{worker}")),
-        }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    }
 }

@@ -15,7 +15,8 @@ mod windows {
     use self::ffi::*;
     use crate::vdd_protocol::{
         render_vdd_settings_xml, sanitize_dimensions, VddRequest, VddResponse, VddStatus,
-        VDD_PIPE_NAME, VDD_SERVICE_NAME, VDD_SETTINGS_PATH,
+        VDD_CLIENT_RPC_TIMEOUT_SECS, VDD_DISABLE_WAIT_SECS, VDD_ENABLE_WAIT_SECS, VDD_PIPE_NAME,
+        VDD_SERVICE_NAME, VDD_SETTINGS_PATH,
     };
     use serde::{Deserialize, Serialize};
     use std::ffi::{c_void, OsStr};
@@ -37,7 +38,7 @@ mod windows {
     type Mode = (u32, u32, u32);
     const WATCH_TICK: Duration = Duration::from_millis(500);
     const OWNER_GRACE: Duration = Duration::from_secs(20);
-    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const IO_TIMEOUT: Duration = Duration::from_secs(VDD_CLIENT_RPC_TIMEOUT_SECS);
     const VDD_LEASE_PATH: &str = r"C:\VirtualDisplayDriver\.homelook_vdd_lease";
     const VDD_SETTINGS_BACKUP_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml.hl_bak";
     const MAX_LINE: usize = 8192;
@@ -468,6 +469,12 @@ mod windows {
                     }
                     self.cleanup_for(client)
                 }
+                // A successful Release already restored the device and settings.
+                VddRequest::Shutdown
+                    if !self.cleanup_needed && matches!(self.lease, Lease::Idle) =>
+                {
+                    Ok(())
+                }
                 VddRequest::CleanupOrphaned | VddRequest::Shutdown => self.cleanup_for(client),
             }
         }
@@ -575,7 +582,9 @@ mod windows {
         fn verify_inactive(&mut self) -> ServiceResult<()> {
             self.status.virtual_active = self.display(self.session, DisplayAction::WaitInactive)?;
             if self.status.virtual_active {
-                return Err("MTT1337 is still active after 8 seconds".into());
+                return Err(format!(
+                    "MTT1337 is still active after {VDD_DISABLE_WAIT_SECS} seconds"
+                ));
             }
             Ok(())
         }
@@ -589,7 +598,9 @@ mod windows {
             match code {
                 DISPLAY_INACTIVE => Ok(false),
                 DISPLAY_ACTIVE => Ok(true),
-                DISPLAY_TIMEOUT => Err("MTT1337 did not become active within 10 seconds".into()),
+                DISPLAY_TIMEOUT => Err(format!(
+                    "MTT1337 did not become active within {VDD_ENABLE_WAIT_SECS} seconds"
+                )),
                 DISPLAY_AMBIGUOUS => {
                     Err("MTT1337 does not have an exclusive display source".into())
                 }
@@ -1009,8 +1020,8 @@ mod windows {
         fn run(self) -> u32 {
             let timeout = match self {
                 Self::Status => return u32::from(active_displays().0),
-                Self::WaitInactive => Duration::from_secs(8),
-                Self::Apply(_) => Duration::from_secs(10),
+                Self::WaitInactive => Duration::from_secs(VDD_DISABLE_WAIT_SECS),
+                Self::Apply(_) => Duration::from_secs(VDD_ENABLE_WAIT_SECS),
             };
             let deadline = Instant::now() + timeout;
             loop {
@@ -1040,11 +1051,20 @@ mod windows {
         }
 
         fn run_in_session(self, session: u32) -> ServiceResult<u32> {
-            let (args, timeout) = match self {
-                Self::Status => ("status".into(), 3000),
-                Self::WaitInactive => ("wait-inactive".into(), 10_000),
-                Self::Apply((w, h, hz)) => (format!("apply {w} {h} {hz}"), 12_000),
+            // Allow each helper to start and exit while leaving time for device and XML updates.
+            const HELPER_GRACE_SECS: u64 = 1;
+            let (args, timeout_secs) = match self {
+                Self::Status => ("status".into(), 3),
+                Self::WaitInactive => (
+                    "wait-inactive".into(),
+                    VDD_DISABLE_WAIT_SECS + HELPER_GRACE_SECS,
+                ),
+                Self::Apply((w, h, hz)) => (
+                    format!("apply {w} {h} {hz}"),
+                    VDD_ENABLE_WAIT_SECS + HELPER_GRACE_SECS,
+                ),
             };
+            let timeout = Duration::from_secs(timeout_secs).as_millis() as u32;
             if session == u32::MAX {
                 return self.without_session();
             }

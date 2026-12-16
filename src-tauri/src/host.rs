@@ -1,10 +1,10 @@
+use crate::credentials;
 use crate::protocol::{
     clean_device_id, derive_mesh_credentials, generate_device_id, generate_passcode,
-    is_fake_ip, is_usable_public_ip, sanitize_bootstrap_peers, verify_handshake,
-    verify_host_action, DEFAULT_BOOTSTRAP_PEERS,
+    is_fake_ip, is_usable_public_ip, parse_host_action, sanitize_bootstrap_peers, verify_handshake,
+    verify_host_action as verify_host_action_request, HostAction, PrivacyAction, DEFAULT_BOOTSTRAP_PEERS,
 };
-use crate::vdd_protocol::{sanitize_dimensions, VddStatus, DEFAULT_LEASE_TTL_SECS};
-use hmac::{Hmac, Mac};
+use crate::vdd_protocol::{VddStatus, DEFAULT_LEASE_TTL_SECS};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -205,6 +205,161 @@ fn apply_v028_config_migration(config: &mut PersistedConfig) {
     }
 }
 
+fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true).create_new(create_new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    if create_new && result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn preserve_corrupt_state(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let snapshot = path.with_extension("json.corrupt");
+    if snapshot.is_file() {
+        return Ok(());
+    }
+    // Never expose a partial snapshot or reuse a temp file left by an interrupted write.
+    let tmp = path.with_extension(format!("json.corrupt.{:016x}.tmp", rand::random::<u64>()));
+    write_synced(&tmp, bytes, true)?;
+    let published = fs::hard_link(&tmp, &snapshot);
+    let _ = fs::remove_file(&tmp);
+    match published {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && snapshot.is_file() => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn replace_state_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
+    }
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (source, destination) = (wide(source), wide(destination));
+    let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_state_file(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(source, destination)
+}
+
+fn primary_state(path: &Path) -> io::Result<Option<(PersistedConfig, Vec<u8>)>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(config) => Ok(Some((config, bytes))),
+        Err(_) => {
+            // Keep the first broken snapshot, including invalid UTF-8, across restarts.
+            preserve_corrupt_state(path, &bytes)?;
+            Ok(None)
+        }
+    }
+}
+
+fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> PersistedConfig {
+    let mut config = primary_state(path)
+        .unwrap_or_else(|error| {
+            eprintln!("读取或保留主配置失败: {error}");
+            None
+        })
+        .map(|(config, _)| config)
+        .or_else(|| {
+            let bytes = fs::read(path.with_extension("json.bak")).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        })
+        .unwrap_or_else(|| PersistedConfig {
+            migrated_v023_defaults: true,
+            migrated_v028_defaults: true,
+            ..PersistedConfig::default()
+        });
+    for peer in &mut config.recent_peers {
+        if peer.passcode.is_empty() {
+            if let Some(passcode) = load_passcode(&peer.device_id) {
+                peer.passcode = passcode;
+            }
+        }
+    }
+    config
+}
+
+fn save_state(
+    path: &Path,
+    config: &PersistedConfig,
+    store_passcode: impl Fn(&str, &str) -> Result<(), String>,
+) -> io::Result<()> {
+    let previous = primary_state(path)?;
+    let mut persisted = config.clone();
+    let mut secured = HashSet::new();
+    for peer in &mut persisted.recent_peers {
+        if !peer.passcode.is_empty() && store_passcode(&peer.device_id, &peer.passcode).is_ok() {
+            secured.insert(clean_device_id(&peer.device_id));
+            peer.passcode.clear();
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    write_synced(&tmp, &serde_json::to_vec_pretty(&persisted)?, false)?;
+    let backup_path = path.with_extension("json.bak");
+    let rotate = previous.is_some();
+    // A recovered backup may itself be the legacy file being migrated.
+    let backup = previous.or_else(|| {
+        if secured.is_empty() {
+            return None;
+        }
+        let bytes = fs::read(&backup_path).ok()?;
+        Some((serde_json::from_slice(&bytes).ok()?, bytes))
+    });
+    if let Some((config, mut bytes)) = backup {
+        // Keep the original bytes unless they would reintroduce a migrated secret.
+        let mut redact = config.recent_peers.iter().enumerate()
+            .filter(|(_, peer)| {
+                !peer.passcode.is_empty() && secured.contains(&clean_device_id(&peer.device_id))
+            })
+            .peekable();
+        let migrating = redact.peek().is_some();
+        if migrating {
+            let mut document: Value = serde_json::from_slice(&bytes)?;
+            for (index, _) in redact {
+                document["recent_peers"][index]["passcode"] = json!("");
+            }
+            bytes = serde_json::to_vec_pretty(&document)?;
+        }
+        if rotate || migrating {
+            let backup_tmp = path.with_extension("json.bak.tmp");
+            write_synced(&backup_tmp, &bytes, false)?;
+            replace_state_file(&backup_tmp, &backup_path)?;
+        }
+    }
+    replace_state_file(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UiState {
     pub hostname: String,
@@ -254,6 +409,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy)]
+struct Disconnect {
+    handshake_gen: u64,
+    should_lock: bool,
+}
+
 pub struct HostManager {
     hostname: String,
     config: PersistedConfig,
@@ -285,6 +446,7 @@ pub struct HostManager {
     live_sessions: Vec<(String, Instant)>,
     ended_sessions: VecDeque<String>,
     legacy_session_seen_at: Option<Instant>,
+    pending_disconnect: Option<Disconnect>,
     active_remote_session: Option<String>,
     active_session_handshake_gen: u64,
     handshake_generation: u64,
@@ -313,14 +475,7 @@ impl HostManager {
         crate::native_ui::init_display_recovery(&base_dir);
         let config_path = base_dir.join("state.json");
 
-        let mut config: PersistedConfig = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_else(|| PersistedConfig {
-                migrated_v023_defaults: true,
-                migrated_v028_defaults: true,
-                ..PersistedConfig::default()
-            });
+        let mut config = load_state(&config_path, credentials::load_peer_passcode);
         apply_v023_config_migration(&mut config);
         apply_v028_config_migration(&mut config);
 
@@ -343,7 +498,7 @@ impl HostManager {
             #[cfg(windows)]
             recovery,
         );
-        mgr.save_sync();
+        mgr.save_best_effort();
         Arc::new(Mutex::new(mgr))
     }
 
@@ -392,6 +547,7 @@ impl HostManager {
             live_sessions: Vec::new(),
             ended_sessions: VecDeque::new(),
             legacy_session_seen_at: None,
+            pending_disconnect: None,
             active_remote_session: None,
             active_session_handshake_gen: 0,
             handshake_generation: 0,
@@ -408,10 +564,13 @@ impl HostManager {
         }
     }
 
-    fn save_sync(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
-            let _ = std::fs::write(&self.config_path, json);
-        }
+    fn save_sync(&self) -> io::Result<()> {
+        save_state(&self.config_path, &self.config, credentials::store_peer_passcode)
+            .inspect_err(|error| eprintln!("保存 HomeLook 配置失败: {error}"))
+    }
+
+    fn save_best_effort(&self) {
+        let _ = self.save_sync();
     }
 
     fn prune_stale_live_sessions(&mut self, now: Instant) {
@@ -424,6 +583,7 @@ impl HostManager {
         keep_session: Option<&str>,
         keep_legacy_session: bool,
     ) {
+        let had_sessions = self.has_live_sessions();
         if !keep_legacy_session
             && self.legacy_session_seen_at.is_some_and(|last_activity| {
                 now.saturating_duration_since(last_activity) > LIVE_SESSION_TTL
@@ -447,6 +607,24 @@ impl HostManager {
         if self.vdd_lease_id.is_some() && !vdd_owner_is_live {
             self.cancel_active_vdd_lease();
         }
+        // A handshake or request can observe the last expiry before the monitor does.
+        if had_sessions && !self.has_live_sessions() {
+            self.queue_disconnect();
+        }
+    }
+
+    fn queue_disconnect(&mut self) {
+        self.pending_disconnect = Some(Disconnect {
+            handshake_gen: self.handshake_generation,
+            should_lock: self.config.auto_lock_on_disconnect,
+        });
+    }
+
+    fn disconnect_live_sessions(&mut self) {
+        if self.has_live_sessions() {
+            self.clear_remote_session();
+            self.queue_disconnect();
+        }
     }
 
     fn has_live_sessions(&self) -> bool {
@@ -457,6 +635,7 @@ impl HostManager {
         if self.session_has_ended(req_session) {
             return;
         }
+        self.pending_disconnect = None;
         let now = Instant::now();
         self.handshake_generation = self.handshake_generation.wrapping_add(1);
         if let Some(sid) = req_session {
@@ -471,6 +650,7 @@ impl HostManager {
     }
 
     fn register_live_session(&mut self, sid: &str, now: Instant) {
+        self.pending_disconnect = None;
         self.live_sessions.retain(|(session, _)| session != sid);
         self.live_sessions.push((sid.to_string(), now));
         let overflow = self.live_sessions.len().saturating_sub(MAX_LIVE_SESSIONS);
@@ -499,6 +679,7 @@ impl HostManager {
             return true;
         }
         self.prune_stale_live_sessions(now);
+        self.pending_disconnect = None;
         let Some(sid) = req_session else {
             self.legacy_session_seen_at = Some(now);
             return true;
@@ -580,6 +761,7 @@ impl HostManager {
     }
 
     fn clear_remote_session(&mut self) {
+        self.pending_disconnect = None;
         self.last_remote_activity = None;
         self.clear_curtain_owner();
         self.live_sessions.clear();
@@ -648,6 +830,11 @@ impl HostManager {
         self.vdd_lease_id.is_some() || self.vdd_pending_release.is_some()
     }
 
+    fn needs_disconnect_cleanup(&self) -> bool {
+        self.pending_disconnect.is_some()
+            || (self.vdd_pending_release.is_some() && !self.has_live_sessions())
+    }
+
     fn authorized_vdd_session<'a>(
         &'a self,
         req_session: Option<&'a str>,
@@ -678,13 +865,80 @@ impl HostManager {
         Ok(())
     }
 
-    async fn restore_host_display(&mut self) -> Result<(), String> {
+    // The caller holds both the curtain and host locks until the display is safe.
+    async fn release_before_restore(&mut self) -> Result<bool, &'static str> {
         let release = self.release_active_vdd_lease().await;
-        if let Err(error) = &release {
+        self.lock_after_release(release, try_lock_workstation).await
+    }
+
+    async fn lock_after_release(
+        &mut self,
+        release: Result<(), String>,
+        lock: impl AsyncFnOnce() -> bool,
+    ) -> Result<bool, &'static str> {
+        release.map_err(|error| {
             eprintln!("释放虚拟显示器失败: {error}");
+            "503 Service Unavailable"
+        })?;
+        let should_lock = self.pending_disconnect.is_some_and(|pending| {
+            pending.should_lock && self.can_retry_session_end_lock(pending.handshake_gen)
+        });
+        let locked = should_lock && lock().await;
+        if should_abort_on_lock_failure(should_lock, locked) {
+            // Windows and macOS keep the curtain and retry on the next monitor tick.
+            // Unsupported platforms cannot retry a lock or display a curtain.
+            #[cfg(not(any(windows, target_os = "macos")))]
+            self.clear_remote_session();
+            return Err("500 Internal Server Error");
         }
-        crate::native_ui::clear_privacy_curtain_sync();
-        release
+        if let Some(pending) = &mut self.pending_disconnect {
+            // A curtain retry must not lock the workstation twice.
+            pending.should_lock = false;
+        }
+        Ok(locked)
+    }
+
+    async fn finish_disconnect(
+        &mut self,
+        app: &AppHandle,
+    ) -> Result<(bool, crate::native_ui::PrivacyCurtainOutcome), &'static str> {
+        // A leftover curtain or VDD needs retries even if no session requested a lock.
+        self.pending_disconnect.get_or_insert(Disconnect {
+            handshake_gen: self.handshake_generation,
+            should_lock: false,
+        });
+        let locked = self.release_before_restore().await?;
+        let restored = timeout(
+            PRIVACY_ACTION_TIMEOUT,
+            crate::native_ui::disable_privacy_curtain_for_gen(app, None),
+        )
+        .await
+        .unwrap_or(Err("privacy curtain update timed out"));
+        match restored {
+            Ok(outcome) if should_clear_curtain_owner_on_disable(&outcome) => {
+                self.clear_remote_session();
+                Ok((locked, outcome))
+            }
+            Ok(_) => Err("503 Service Unavailable"),
+            Err(error) => {
+                eprintln!("结束远程会话后恢复显示失败: {error}");
+                Err("503 Service Unavailable")
+            }
+        }
+    }
+
+    async fn restore_host_display(&mut self, app: Option<&AppHandle>) -> Result<(), String> {
+        self.disconnect_live_sessions();
+        let restored = if let Some(app) = app {
+            self.finish_disconnect(app).await.map(|_| ())
+        } else {
+            // Shutdown has no app handle and may already be leaving the UI event loop.
+            self.release_before_restore().await.map(|_| {
+                crate::native_ui::clear_privacy_curtain_sync();
+                self.clear_remote_session();
+            })
+        };
+        restored.map_err(|status| format!("结束远程会话时恢复显示失败 ({status})"))
     }
 
     fn update_permission_status(&mut self, health: NativeHealth) -> bool {
@@ -696,51 +950,74 @@ impl HostManager {
         true
     }
 
-    pub fn record_recent_peer(&mut self, device_id: &str, passcode: &str, hostname: &str, os: &str) {
+    fn save_recent_peers(&mut self, peers: Vec<RecentPeer>) -> io::Result<()> {
+        let previous = std::mem::replace(&mut self.config.recent_peers, peers);
+        if let Err(error) = self.save_sync() {
+            self.config.recent_peers = previous;
+            return Err(error);
+        }
+        for peer in previous {
+            if !self.config.recent_peers.iter().any(|p| p.device_id == peer.device_id) {
+                credentials::delete_peer_passcode(&peer.device_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the save error, if any, without changing the previous history on failure.
+    pub fn record_recent_peer(
+        &mut self,
+        device_id: &str,
+        passcode: &str,
+        hostname: &str,
+        os: &str,
+    ) -> Option<io::Error> {
         let clean = clean_device_id(device_id);
-        let now = unix_now();
-        self.config.recent_peers.retain(|p| p.device_id != clean);
-        self.config.recent_peers.insert(
+        let mut peers = self.config.recent_peers.clone();
+        peers.retain(|p| p.device_id != clean);
+        peers.insert(
             0,
             RecentPeer {
                 device_id: clean,
                 passcode: passcode.to_uppercase(),
                 hostname: hostname.to_string(),
                 os: os.to_string(),
-                last_used: now,
+                last_used: unix_now(),
             },
         );
-        self.config.recent_peers.truncate(12);
-        self.save_sync();
+        peers.truncate(12);
+        self.save_recent_peers(peers).err()
     }
 
-    pub fn remove_recent_peer(&mut self, device_id: &str) {
+    /// Returns the save error, if any, leaving the peer and its credential intact.
+    pub fn remove_recent_peer(&mut self, device_id: &str) -> Option<io::Error> {
         let clean = clean_device_id(device_id);
-        self.config.recent_peers.retain(|p| p.device_id != clean);
-        self.save_sync();
+        let mut peers = self.config.recent_peers.clone();
+        peers.retain(|p| p.device_id != clean);
+        self.save_recent_peers(peers).err()
     }
 
     pub fn set_bootstrap_peers(&mut self, peers: Vec<String>) {
         self.config.bootstrap_peers = sanitize_bootstrap_peers(peers);
-        self.save_sync();
+        self.save_best_effort();
     }
 
     pub fn rotate_passcode(&mut self) -> String {
         self.config.passcode = generate_passcode();
-        self.save_sync();
+        self.save_best_effort();
         self.config.passcode.clone()
     }
 
     pub fn set_custom_passcode(&mut self, raw: &str) -> Result<String, String> {
         let cleaned = normalize_custom_passcode(raw)?;
         self.config.passcode = cleaned.clone();
-        self.save_sync();
+        self.save_best_effort();
         Ok(cleaned)
     }
 
     pub fn set_enabled_flag(&mut self, enabled: bool) {
         self.config.host_enabled = enabled;
-        self.save_sync();
+        self.save_best_effort();
     }
 
     pub fn config_snapshot(&self) -> PersistedConfig {
@@ -765,7 +1042,7 @@ impl HostManager {
 
     pub fn stop_children_sync(&mut self) {
         self.request_shutdown();
-        if !self.has_vdd_lease() {
+        if !self.has_vdd_lease() && self.pending_disconnect.is_none() {
             crate::native_ui::clear_privacy_curtain_sync();
         }
         let mut stopped = true;
@@ -1301,22 +1578,6 @@ fn issued_pin_is_protected(prior: &str, elapsed: Duration, status: Option<&Value
         return false;
     }
     pin_value(status).is_none_or(|pin| pin == prior)
-}
-
-pub async fn sync_moonlightweb_local_core(
-    https_port: u16,
-    stream_settings: Option<&StreamSettings>,
-) -> (Option<String>, bool) {
-    let Some(api) = MoonlightApi::local(https_port).await else {
-        return (None, false);
-    };
-    if api.probe_capabilities().await.health != NativeHealth::Ready {
-        return (None, false);
-    }
-    if let Some(settings) = stream_settings {
-        api.apply_settings(settings).await;
-    }
-    (api.ensure_pin().await, true)
 }
 
 fn resource_candidates(app: &AppHandle, rel: &str) -> Vec<PathBuf> {
@@ -2475,23 +2736,47 @@ pub async fn probe_local_cert_sha256(port: u16) -> Result<String, String> {
     Ok(fp)
 }
 
-pub async fn refresh_vdd_capabilities(app: &AppHandle, host: &Arc<Mutex<HostManager>>) {
+fn ensure_vdd_connection() -> Result<VddStatus, String> {
+    let pid = std::process::id();
+    match crate::vdd_client::status() {
+        Ok(status) if status.service_running && status.owner_pid == Some(pid) => Ok(status),
+        _ => crate::vdd_client::ensure_service_started(pid),
+    }
+}
+
+async fn refresh_vdd_capabilities(app: &AppHandle, host: &Arc<Mutex<HostManager>>, start: bool) {
     if !crate::vdd_client::is_supported() {
         return;
     }
-    let installed = tokio::task::spawn_blocking(crate::vdd_client::status)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|status| status.mttvdd_installed);
+    let generation = {
+        let mgr = host.lock().await;
+        if mgr.shutting_down || !mgr.config.host_enabled {
+            return;
+        }
+        mgr.lifecycle_generation
+    };
+    let status = tokio::task::spawn_blocking(if start {
+        ensure_vdd_connection
+    } else {
+        crate::vdd_client::status
+    }).await;
+    let installed = match status {
+        Ok(Ok(status)) => Some(status.mttvdd_installed),
+        Ok(Err(error)) if start => {
+            eprintln!("虚拟显示器服务启动失败: {error}");
+            None
+        }
+        _ => None,
+    };
     let mut mgr = host.lock().await;
-    if !mgr.shutting_down && mgr.set_vdd_capabilities(true, installed) {
+    if !mgr.shutting_down && mgr.config.host_enabled && mgr.lifecycle_generation == generation
+        && mgr.set_vdd_capabilities(true, installed)
+    {
         let _ = app.emit("homelook://state", mgr.ui_state());
     }
 }
 
 pub async fn start_or_restart_host(app: &AppHandle, state: &Arc<Mutex<HostManager>>) {
-    refresh_vdd_capabilities(app, state).await;
     let generation = state.lock().await.lifecycle_generation;
     restart_generation(app, state, generation, false, false).await;
 }
@@ -2562,18 +2847,35 @@ async fn restart_processes(
 ) -> Result<(), String> {
     let (cfg, old_ports, mut changes) = {
         let mgr = state.lock().await;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            return Ok(());
+        }
         (mgr.config_snapshot(), mgr.easytier_ports, mgr.generation_changed.subscribe())
     };
-    if !moonlight_only {
+    let moonlight_only = moonlight_only && cfg.host_enabled;
+    let display = {
         let lock = state.lock().await.curtain_action_lock.clone();
         let _curtain_action = lock.lock().await;
         let mut mgr = state.lock().await;
         if mgr.shutting_down || mgr.lifecycle_generation != generation {
             return Ok(());
         }
-        let _ = mgr.restore_host_display().await;
+        if !moonlight_only || mgr.has_live_sessions() || mgr.pending_disconnect.is_some()
+            || mgr.has_vdd_lease()
+        {
+            mgr.restore_host_display(Some(app)).await
+        } else {
+            Ok(())
+        }
+    };
+    let children = stop_children(state, moonlight_only).await;
+    if !cfg.host_enabled {
+        let services = stop_host_services(state, display).await;
+        children.and(services)?;
+    } else {
+        display?;
+        children?;
     }
-    stop_children(state, moonlight_only).await?;
 
     #[cfg(windows)]
     if cfg.host_enabled || sweep_disabled || state.lock().await.sweep_when_disabled {
@@ -2602,6 +2904,9 @@ async fn restart_processes(
         }
         return Ok(());
     }
+    // Await service startup under the lifecycle lock. Cancelling a blocking SCM
+    // call in the select below could let it finish after a subsequent disable.
+    refresh_vdd_capabilities(app, state, true).await;
     let start = async {
         if !moonlight_only {
             if let Some(ports) = old_ports {
@@ -2768,7 +3073,7 @@ pub async fn apply_stream_settings(
         }
         mgr.config.stream_settings = settings;
         mgr.pending_settings = true;
-        mgr.save_sync();
+        mgr.save_best_effort();
         mgr.lifecycle_lock.clone()
     };
     {
@@ -2814,7 +3119,7 @@ pub async fn patch_stream_settings_with_emit(
         if core_changed {
             mgr.pending_settings = true;
         }
-        mgr.save_sync();
+        mgr.save_best_effort();
         let ui = mgr.ui_state();
         let _ = app.emit("homelook://state", &ui);
         (ui, core_changed, mgr.lifecycle_lock.clone())
@@ -2844,7 +3149,7 @@ pub async fn apply_security_settings(
     if let Some(enabled) = default_virtual_display.into() {
         mgr.config.default_virtual_display = enabled;
     }
-    mgr.save_sync();
+    mgr.save_best_effort();
     let ui = mgr.ui_state();
     let _ = app.emit("homelook://state", &ui);
     Ok(ui)
@@ -2941,7 +3246,7 @@ pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String
     };
     let _operation = lifecycle.lock().await;
     let _curtain_action = curtain_lock.lock().await;
-    let display = state.lock().await.restore_host_display().await;
+    let display = state.lock().await.restore_host_display(None).await;
     let children = async {
         stop_children(state, false).await?;
         #[cfg(windows)]
@@ -2967,38 +3272,42 @@ pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String
         Ok::<(), String>(())
     }
     .await;
-    let vdd_service = timeout(
-        STOP_TIMEOUT,
+    let services = stop_host_services(state, display).await;
+    children.and(services)
+}
+
+async fn stop_host_services(
+    state: &Arc<Mutex<HostManager>>,
+    display: Result<(), String>,
+) -> Result<(), String> {
+    // The clients enforce their own deadlines. Join both calls before a new
+    // lifecycle operation can restart either service.
+    let (vdd, worker) = tokio::join!(
         tokio::task::spawn_blocking(crate::vdd_client::stop_service),
+        tokio::task::spawn_blocking(crate::vdd_client::stop_moonlight_worker_service),
     );
-    #[cfg(windows)]
-    let (vdd_service, worker_service) = tokio::join!(
-        vdd_service,
-        timeout(
-            STOP_TIMEOUT,
-            tokio::task::spawn_blocking(crate::vdd_client::stop_moonlight_worker_service),
-        ),
-    );
-    #[cfg(not(windows))]
-    let vdd_service = vdd_service.await;
-    let vdd_service = match vdd_service {
-        Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
-        Err(_) => Err("等待 HomeLookVddService 停止超时".into()),
-    };
-    if let Err(error) = display {
-        if let Err(stop_error) = &vdd_service {
-            return Err(format!("释放虚拟显示器失败: {error}；{stop_error}"));
+    let vdd = vdd.map_err(|error| error.to_string()).and_then(|result| result);
+    let worker = worker.map_err(|error| error.to_string()).and_then(|result| result);
+    let mut mgr = state.lock().await;
+    mgr.set_vdd_capabilities(false, Some(false));
+    if vdd.is_ok() {
+        mgr.vdd_pending_release = None;
+        if let Err(error) = display {
+            if !mgr.shutting_down && mgr.pending_disconnect.is_some() {
+                // Finish stopping the disabled host. The monitor owns the remaining cleanup.
+                mgr.last_error = Some(error);
+            } else if mgr.pending_disconnect.is_some_and(|pending| pending.should_lock) {
+                return Err(error);
+            } else {
+                crate::native_ui::clear_privacy_curtain_sync();
+                mgr.clear_remote_session();
+            }
         }
-        state.lock().await.vdd_pending_release = None;
-        crate::native_ui::clear_privacy_curtain_sync();
     }
-    let result = children.and(vdd_service);
-    #[cfg(windows)]
-    let result = result.and(match worker_service {
-        Ok(result) => result.map_err(|error| error.to_string()).and_then(|result| result),
-        Err(_) => Err("等待 MoonlightWeb Worker 停止超时".into()),
-    });
-    result
+    match (vdd, worker) {
+        (Err(vdd), Err(worker)) => Err(format!("{vdd}；{worker}")),
+        (vdd, worker) => vdd.and(worker),
+    }
 }
 
 pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, message: &str) {
@@ -3011,7 +3320,10 @@ pub async fn resume_host_after_failed_shutdown(state: &Arc<Mutex<HostManager>>, 
 
 pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
     tokio::spawn(async move {
-        let curtain_lock = state.lock().await.curtain_action_lock.clone();
+        let (lifecycle, curtain_lock) = {
+            let mgr = state.lock().await;
+            (mgr.lifecycle_lock.clone(), mgr.curtain_action_lock.clone())
+        };
         let mut unhealthy_ticks = 0u8;
         let mut no_peer_curtain_ticks = 0u8;
         let mut observed_generation = None;
@@ -3022,7 +3334,7 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
             let curtain_active = crate::native_ui::is_privacy_curtain_active();
             let waiting_ready = {
                 let mgr = state.lock().await;
-                !mgr.config.host_enabled || mgr.host_status != "ready"
+                !mgr.config.host_enabled || mgr.host_status != "ready" || mgr.needs_disconnect_cleanup()
             };
             let wait_for = Duration::from_secs(if curtain_active || waiting_ready { 3 } else { 12 });
             tokio::select! {
@@ -3031,8 +3343,27 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
             }
 
             let (generation, mw, et, ports, subnet, prev_p2p, prev_relay) = {
-                let mgr = state.lock().await;
-                if !mgr.config.host_enabled || mgr.shutting_down || mgr.host_status == "starting" {
+                // Serialize retries with service shutdown, including after Host is disabled.
+                let _operation = lifecycle.lock().await;
+                let _curtain_action = curtain_lock.lock().await;
+                let mut mgr = state.lock().await;
+                if mgr.shutting_down || mgr.host_status == "starting" {
+                    unhealthy_ticks = 0;
+                    no_peer_curtain_ticks = 0;
+                    continue;
+                }
+                if mgr.needs_disconnect_cleanup() {
+                    if let Err(status) = mgr.finish_disconnect(&app).await {
+                        eprintln!("断开后恢复显示失败 ({status})");
+                        continue;
+                    }
+                    if !mgr.config.host_enabled && mgr.host_status == "stopped"
+                        && mgr.last_error.take().is_some()
+                    {
+                        let _ = app.emit("homelook://state", mgr.ui_state());
+                    }
+                }
+                if !mgr.config.host_enabled {
                     unhealthy_ticks = 0;
                     no_peer_curtain_ticks = 0;
                     continue;
@@ -3096,14 +3427,16 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     mgr.has_vdd_lease() && (child_dead || !mgr.has_live_sessions());
                 if child_dead {
                     no_peer_curtain_ticks = 0;
-                    restore_display |= curtain_active;
+                    restore_display |= curtain_active || mgr.has_live_sessions();
                 } else if curtain_active {
                     match et_status {
                         Some((_, _, true)) => no_peer_curtain_ticks = 0,
                         Some((_, _, false)) => {
                             let recent_remote = mgr.last_remote_activity
                                 .is_some_and(|at| at.elapsed() < Duration::from_secs(15));
-                            if !recent_remote {
+                            if recent_remote {
+                                no_peer_curtain_ticks = 0;
+                            } else {
                                 no_peer_curtain_ticks = no_peer_curtain_ticks.saturating_add(1);
                                 if no_peer_curtain_ticks >= 4 {
                                     restore_display = true;
@@ -3117,7 +3450,13 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     no_peer_curtain_ticks = 0;
                 }
                 if restore_display {
-                    let _ = mgr.restore_host_display().await;
+                    mgr.disconnect_live_sessions();
+                }
+                if mgr.pending_disconnect.is_some() || restore_display {
+                    if let Err(status) = mgr.finish_disconnect(&app).await {
+                        eprintln!("断开后恢复显示失败 ({status})");
+                        continue;
+                    }
                 } else if mgr.vdd_pending_release.is_some() {
                     if let Err(error) = mgr.release_active_vdd_lease().await {
                         eprintln!("释放虚拟显示器失败: {error}");
@@ -3157,13 +3496,12 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                 unhealthy_ticks = 0;
                 restart_generation(&app, &state, generation, moonlight_only, false).await;
             } else if pending {
-                let lifecycle = state.lock().await.lifecycle_lock.clone();
                 if let Ok(_operation) = lifecycle.try_lock() {
                     apply_pending_settings(&state).await;
                 };
             }
             if retry_vdd_probe {
-                refresh_vdd_capabilities(&app, &state).await;
+                refresh_vdd_capabilities(&app, &state, false).await;
             }
         }
     });
@@ -3434,15 +3772,7 @@ pub fn lock_local_workstation() -> Result<(), String> {
     {
         return Ok(());
     }
-    if std::process::Command::new("/usr/bin/pmset")
-        .arg("displaysleepnow")
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        Ok(())
-    } else {
-        Err("锁屏失败".into())
-    }
+    Err("macOS 锁屏失败，SACLockScreenImmediate 和 CGSession 均未成功".into())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -3557,92 +3887,6 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
     received.await.unwrap_or(false)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum PrivacyAction {
-    Enable { prepare_backup: bool },
-    Exclude(u64),
-    Disable(Option<u64>),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum HostAction {
-    LockScreen,
-    SessionEndGen(Option<u64>),
-    PrivacyStatus,
-    Privacy(PrivacyAction),
-    VddEnter { width: u32, height: u32, refresh_hz: u32 },
-    VddExit,
-}
-
-fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
-    use HostAction::Privacy;
-    let parse_generation = |value: &str| {
-        value
-            .parse::<u64>()
-            .ok()
-            .filter(|&generation| generation > 0)
-            .ok_or("400 Bad Request")
-    };
-
-    let (name, suffix) = action
-        .split_once(':')
-        .map_or((action, None), |(name, suffix)| (name, Some(suffix)));
-    match (name, suffix) {
-        ("lock_screen", None) => Ok(HostAction::LockScreen),
-        ("session_end", None) => Ok(HostAction::SessionEndGen(None)),
-        ("session_end", Some(value)) => value
-            .parse::<u64>()
-            .map(|generation| HostAction::SessionEndGen(Some(generation)))
-            .map_err(|_| "400 Bad Request"),
-        ("privacy_status", None) => Ok(HostAction::PrivacyStatus),
-        ("privacy_on" | "privacy_on_curtain_only", None) => Ok(Privacy(PrivacyAction::Enable {
-            prepare_backup: name == "privacy_on",
-        })),
-        ("privacy_off", suffix) => {
-            let expected_gen = suffix.map(parse_generation).transpose()?;
-            Ok(Privacy(PrivacyAction::Disable(expected_gen)))
-        }
-        ("privacy_exclude_physical", Some(value)) => {
-            Ok(Privacy(PrivacyAction::Exclude(parse_generation(value)?)))
-        }
-        ("vdd_enter", Some(mode)) => {
-            const BAD_REQUEST: &str = "400 Bad Request";
-            let (dimensions, refresh_hz) = mode.split_once('@').ok_or(BAD_REQUEST)?;
-            let (width, height) = dimensions.split_once('x').ok_or(BAD_REQUEST)?;
-            let parse = |value: &str| {
-                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(BAD_REQUEST);
-                }
-                value.parse::<u32>().map_err(|_| BAD_REQUEST)
-            };
-            let (width, height, refresh_hz) =
-                sanitize_dimensions(parse(width)?, parse(height)?, parse(refresh_hz)?);
-            Ok(HostAction::VddEnter { width, height, refresh_hz })
-        }
-        ("vdd_exit", None) => Ok(HostAction::VddExit),
-        _ => Err("400 Bad Request"),
-    }
-}
-
-fn verify_host_action_request(passcode: &str, action: &str, ts: u64, sig: &str, now: u64) -> bool {
-    // These actions sign the full argument as part of the existing host-action message.
-    if !action.starts_with("vdd_enter:") && !action.starts_with("session_end:") {
-        return verify_host_action(passcode, action, ts, sig, now);
-    }
-    if now.abs_diff(ts) > 120 {
-        return false;
-    }
-    let Ok(signature) = hex::decode(sig.trim()) else {
-        return false;
-    };
-    let key = passcode.trim().to_uppercase();
-    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key.as_bytes()) else {
-        return false;
-    };
-    mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
-    mac.verify_slice(&signature).is_ok()
-}
-
 async fn enter_vdd(
     state: &Arc<Mutex<HostManager>>,
     req_session: Option<&str>,
@@ -3663,14 +3907,9 @@ async fn enter_vdd(
         (mgr.lifecycle_generation, owner_session)
     };
     let owner_pid = std::process::id();
-    tokio::task::spawn_blocking(move || {
-        if crate::vdd_client::status().is_err() {
-            crate::vdd_client::ensure_service_started(owner_pid)?;
-        }
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|error| error.to_string())??;
+    tokio::task::spawn_blocking(ensure_vdd_connection)
+        .await
+        .map_err(|error| error.to_string())??;
     {
         let mut mgr = state.lock().await;
         mgr.release_active_vdd_lease().await?;
@@ -3946,6 +4185,9 @@ impl HostManager {
         ) else {
             return None;
         };
+        if allow_lock {
+            self.queue_disconnect();
+        }
         Some(SessionEnd {
             should_lock: allow_lock && self.config.auto_lock_on_disconnect,
             disable_gen,
@@ -3958,6 +4200,9 @@ impl HostManager {
 
     fn rollback_failed_session_end(&mut self, req_session: Option<&str>, end: SessionEnd) {
         let now = Instant::now();
+        if end.handshake_gen_to_clear == Some(self.handshake_generation) {
+            self.pending_disconnect = None;
+        }
         if let Some(sid) = req_session {
             self.ended_sessions.retain(|session| session != sid);
             if let Some(evicted) = end.evicted_ended_session {
@@ -4006,47 +4251,6 @@ fn should_clear_curtain_owner_on_disable(outcome: &crate::native_ui::PrivacyCurt
     !outcome.curtain_active && !outcome.curtain_desired
 }
 
-async fn retry_session_end_lock(
-    app: AppHandle,
-    state: Arc<Mutex<HostManager>>,
-    handshake_gen: u64,
-    disable_gen: Option<u64>,
-) {
-    let action_lock = state.lock().await.curtain_action_lock.clone();
-    for _ in 0..10 {
-        sleep(Duration::from_secs(2)).await;
-        let _curtain_action = action_lock.lock().await;
-        {
-            let mut mgr = state.lock().await;
-            if !mgr.config.host_enabled
-                || mgr.shutting_down
-                || !mgr.can_retry_session_end_lock(handshake_gen)
-            {
-                return;
-            }
-            // Hold the state lock so a new session cannot register during the lock attempt.
-            if !try_lock_workstation().await {
-                continue;
-            }
-            if let Err(error) = mgr.release_active_vdd_lease().await {
-                eprintln!("锁屏后释放虚拟显示器失败: {error}");
-                continue;
-            }
-            mgr.clear_remote_session();
-        }
-        let restored = timeout(
-            PRIVACY_ACTION_TIMEOUT,
-            crate::native_ui::disable_privacy_curtain_for_gen(&app, disable_gen),
-        )
-        .await
-        .unwrap_or(Err("privacy curtain update timed out"));
-        if let Err(error) = restored {
-            eprintln!("锁屏重试成功后恢复显示拓扑失败: {error}");
-        }
-        return;
-    }
-}
-
 async fn serve_host_action(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
@@ -4087,7 +4291,10 @@ async fn serve_host_action(
             return Err("401 Unauthorized");
         }
         let parsed_action = parsed_action?;
-        if !mgr.accept_action_session(&parsed_action, req_session, Instant::now()) {
+        let accepted = mgr.accept_action_session(&parsed_action, req_session, Instant::now());
+        let retry_disconnect = matches!(parsed_action, HostAction::SessionEndGen(_))
+            && mgr.pending_disconnect.is_some();
+        if !accepted && !retry_disconnect {
             return Ok(match parsed_action {
                 HostAction::VddEnter { .. } => vdd_fallback("远程会话已结束".into()),
                 HostAction::VddExit if mgr.has_vdd_lease() => {
@@ -4101,7 +4308,12 @@ async fn serve_host_action(
         let (should_lock, privacy_action) = match parsed_action {
             HostAction::LockScreen => (true, PrivacyAction::Disable(None)),
             HostAction::SessionEndGen(expected_gen) => {
-                let Some(end) = mgr.prepare_session_end(req_session, expected_gen) else {
+                let end = mgr.prepare_session_end(req_session, expected_gen);
+                if mgr.pending_disconnect.is_some() {
+                    let (locked, status) = mgr.finish_disconnect(app).await?;
+                    return Ok(host_action_payload(locked, status));
+                }
+                let Some(end) = end else {
                     return Ok(host_action_payload(false, crate::native_ui::privacy_curtain_status_detailed()));
                 };
                 let action = (end.should_lock, PrivacyAction::Disable(end.disable_gen));
@@ -4164,13 +4376,7 @@ async fn serve_host_action(
                 });
             }
         };
-        let locked = should_lock && try_lock_workstation().await;
-        let last_session_ended = session_end
-            .as_ref()
-            .is_some_and(|end| end.handshake_gen_to_clear.is_some());
-        if last_session_ended
-            || (mgr.vdd_pending_release.is_some() && matches!(privacy_action, PrivacyAction::Disable(_)))
-        {
+        if mgr.vdd_pending_release.is_some() && matches!(privacy_action, PrivacyAction::Disable(_)) {
             if let Err(error) = mgr.release_active_vdd_lease().await {
                 eprintln!("结束远程会话时释放虚拟显示器失败: {error}");
                 if let Some(end) = session_end {
@@ -4179,18 +4385,8 @@ async fn serve_host_action(
                 return Err("503 Service Unavailable");
             }
         }
+        let locked = should_lock && try_lock_workstation().await;
         if should_abort_on_lock_failure(should_lock, locked) {
-            if let (true, PrivacyAction::Disable(disable_gen)) =
-                (session_end.is_some(), privacy_action)
-            {
-                let handshake_gen = mgr.handshake_generation;
-                tokio::spawn(retry_session_end_lock(
-                    app.clone(),
-                    state.clone(),
-                    handshake_gen,
-                    disable_gen,
-                ));
-            }
             return Err("500 Internal Server Error");
         }
         if session_end.is_none() && locked {
@@ -4347,6 +4543,155 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_test_state(test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("homelook-state-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        test(&dir.join("state.json"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_save_keeps_previous_state_until_replacement_succeeds() {
+        with_test_state(|path| {
+            let mut config = PersistedConfig::default();
+            save_state(path, &config, |_, _| unreachable!()).unwrap();
+            let first = fs::read(path).unwrap();
+            assert!(!path.with_extension("json.bak").exists());
+            config.host_enabled = false;
+            let blocked = path.with_extension("json.bak.tmp");
+            fs::create_dir(&blocked).unwrap();
+            assert!(save_state(path, &config, |_, _| unreachable!()).is_err());
+            assert_eq!(fs::read(path).unwrap(), first);
+            fs::remove_dir(&blocked).unwrap();
+            save_state(path, &config, |_, _| unreachable!()).unwrap();
+            assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), first);
+            assert!(!load_state(path, |_| None).host_enabled);
+            assert!(!path.with_extension("json.tmp").exists());
+            assert!(!blocked.exists());
+        });
+    }
+
+    #[test]
+    fn corrupt_primary_recovers_backup_without_rotating_in_bad_data() {
+        with_test_state(|path| {
+            let config = PersistedConfig::default();
+            let backup = path.with_extension("json.bak");
+            let bytes = serde_json::to_vec(&config).unwrap();
+            fs::write(&backup, &bytes).unwrap();
+            fs::write(path, b"{\"device_id\":").unwrap();
+            let recovered = load_state(path, |_| None);
+            assert_eq!(recovered.device_id, config.device_id);
+            assert_eq!(recovered.passcode, config.passcode);
+            save_state(path, &recovered, |_, _| unreachable!()).unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
+            assert_eq!(load_state(path, |_| None).device_id, config.device_id);
+        });
+    }
+
+    #[test]
+    fn corrupt_state_preserves_first_snapshot_even_without_a_backup() {
+        with_test_state(|path| {
+            let corrupt = path.with_extension("json.corrupt");
+            fs::write(path, b"invalid\xff").unwrap();
+            assert_eq!(load_state(path, |_| None).device_id.len(), 9);
+            fs::write(path, b"also invalid").unwrap();
+            let _ = load_state(path, |_| None);
+            assert_eq!(fs::read(corrupt).unwrap(), b"invalid\xff");
+        });
+    }
+
+    #[test]
+    fn failed_corrupt_snapshot_publication_leaves_no_temp_and_can_retry() {
+        with_test_state(|path| {
+            let corrupt = path.with_extension("json.corrupt");
+            fs::write(path, b"invalid\xff").unwrap();
+            fs::create_dir(&corrupt).unwrap();
+            assert!(primary_state(path).is_err());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+            fs::remove_dir(&corrupt).unwrap();
+            assert!(primary_state(path).unwrap().is_none());
+            assert_eq!(fs::read(&corrupt).unwrap(), b"invalid\xff");
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    fn failed_peer_removal_and_eviction_keep_saved_history() {
+        with_test_state(|path| {
+            let mut mgr = session_test_manager();
+            mgr.config_path = path.to_path_buf();
+            mgr.config.recent_peers = (0..12).map(|id| RecentPeer {
+                device_id: id.to_string(),
+                passcode: String::new(),
+                hostname: String::new(),
+                os: String::new(),
+                last_used: 0,
+            }).collect();
+            mgr.save_sync().unwrap();
+            let saved = fs::read(path).unwrap();
+            let peers = serde_json::to_value(&mgr.config.recent_peers).unwrap();
+            fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            assert!(mgr.remove_recent_peer("0").is_some());
+            assert_eq!(serde_json::to_value(&mgr.config.recent_peers).unwrap(), peers);
+            assert!(mgr.record_recent_peer("12", "", "new", "").is_some());
+            assert_eq!(serde_json::to_value(&mgr.config.recent_peers).unwrap(), peers);
+            assert_eq!(fs::read(path).unwrap(), saved);
+        });
+    }
+
+    #[test]
+    fn recovered_legacy_backup_migrates_peer_secrets_without_losing_unknown_fields() {
+        with_test_state(|path| {
+            let backup = path.with_extension("json.bak");
+            let legacy = json!({
+                "future_setting": 42,
+                "recent_peers": [{
+                    "device_id": "123456789", "passcode": "peer-secret",
+                    "hostname": "peer", "last_used": 1
+                }]
+            });
+            fs::write(&backup, legacy.to_string()).unwrap();
+            fs::write(path, "broken").unwrap();
+            let config = load_state(path, |_| None);
+            save_state(path, &config, |_, _| Ok(())).unwrap();
+            let saved: Value = serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+            assert_eq!(saved["future_setting"], 42);
+            assert_eq!(saved["recent_peers"][0]["passcode"], "");
+        });
+    }
+
+    #[test]
+    fn recent_peer_migration_redacts_both_snapshots_and_hydrates_only_empty_passcodes() {
+        with_test_state(|path| {
+            let mut config = PersistedConfig::default();
+            config.recent_peers.push(RecentPeer {
+                device_id: "123456789".into(),
+                passcode: "peer-secret".into(),
+                hostname: "peer".into(),
+                os: String::new(),
+                last_used: 1,
+            });
+            save_state(path, &config, |_, _| Err("unsupported".into())).unwrap();
+            let legacy = load_state(path, |_| panic!("plaintext must take precedence"));
+            assert_eq!(legacy.recent_peers[0].passcode, "peer-secret");
+            save_state(path, &legacy, |id, passcode| {
+                assert_eq!((id, passcode), ("123456789", "peer-secret"));
+                Ok(())
+            }).unwrap();
+            assert_eq!(legacy.recent_peers[0].passcode, "peer-secret");
+            for file in [path.to_owned(), path.with_extension("json.bak")] {
+                let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                assert_eq!(saved["recent_peers"][0]["passcode"], "");
+            }
+            let hydrated = load_state(path, |id| {
+                assert_eq!(id, "123456789");
+                Some("peer-secret".into())
+            });
+            assert_eq!(hydrated.recent_peers[0].passcode, "peer-secret");
+            assert!(load_state(path, |_| None).recent_peers[0].passcode.is_empty());
+        });
+    }
 
     #[test]
     fn test_stream_settings_to_moonlight_json() {
@@ -4537,6 +4882,20 @@ mod tests {
     }
 
     #[test]
+    fn signed_host_actions_round_trip_through_request_verification() {
+        let ts = 1_700_000_000;
+        for action in [
+            "privacy_off:42", "privacy_exclude_physical:42", "session_end:17",
+            "vdd_enter:2560x1440@120", "privacy_on", "privacy_on_curtain_only",
+            "privacy_off", "privacy_status", "lock_screen", "vdd_exit", "session_end",
+        ] {
+            let sig = crate::protocol::sign_host_action("K9M4PQ", action, ts);
+            assert!(verify_host_action_request("k9m4pq", action, ts, &sig, ts), "{action}");
+            assert!(parse_host_action(action).is_ok(), "{action}");
+        }
+    }
+
+    #[test]
     fn vdd_enter_signature_covers_the_requested_mode() {
         let ts = 1_700_000_000;
         let passcode = "K9M4PQ";
@@ -4652,7 +5011,40 @@ mod tests {
         assert!(mgr.vdd_lease_id.is_none());
         assert!(mgr.vdd_lease_owner_session.is_none());
         assert_eq!(mgr.vdd_pending_release.as_deref(), Some("lease"));
+        assert!(!mgr.needs_disconnect_cleanup());
         assert_eq!(mgr.authorized_vdd_session(None).unwrap(), Some("caller"));
+    }
+
+    #[tokio::test]
+    async fn disabled_host_retries_release_then_locks_once_before_curtain_cleanup() {
+        let mut mgr = session_test_manager();
+        mgr.record_session_handshake(Some("owner"));
+        mgr.config.host_enabled = false;
+        mgr.disconnect_live_sessions();
+        mgr.vdd_pending_release = Some("lease".into());
+
+        let result = mgr.lock_after_release(Err("offline".into()), async || {
+            panic!("must not lock before release")
+        }).await;
+        assert_eq!(result, Err("503 Service Unavailable"));
+        assert_eq!(mgr.vdd_pending_release.as_deref(), Some("lease"));
+        assert!(mgr.pending_disconnect.unwrap().should_lock);
+
+        mgr.vdd_pending_release = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let result = mgr.lock_after_release(Ok(()), async || false).await;
+            assert_eq!(result, Err("500 Internal Server Error"));
+            assert!(mgr.pending_disconnect.unwrap().should_lock);
+        }
+        assert!(mgr.needs_disconnect_cleanup());
+        assert_eq!(mgr.lock_after_release(Ok(()), async || true).await, Ok(true));
+        assert!(!mgr.pending_disconnect.unwrap().should_lock);
+        assert!(mgr.needs_disconnect_cleanup());
+        let retry = mgr.lock_after_release(Ok(()), async || panic!("duplicate lock")).await;
+        assert_eq!(retry, Ok(false));
+        mgr.clear_remote_session();
+        assert!(!mgr.needs_disconnect_cleanup());
     }
 
     #[test]
@@ -4668,6 +5060,47 @@ mod tests {
 
         assert!(mgr.set_vdd_capabilities(true, Some(false)));
         assert!(!mgr.virtual_display_installed);
+    }
+
+    #[test]
+    fn expiring_the_last_live_session_obeys_auto_lock_even_without_a_lease_or_curtain() {
+        for enabled in [true, false] {
+            for session in [Some("controller"), None] {
+                let mut mgr = session_test_manager();
+                mgr.config.auto_lock_on_disconnect = enabled;
+                mgr.record_session_handshake(session);
+                let deadline = mgr.last_remote_activity.unwrap() + LIVE_SESSION_TTL;
+                mgr.prune_stale_live_sessions(deadline);
+                assert!(mgr.pending_disconnect.is_none());
+                mgr.prune_stale_live_sessions(deadline + Duration::from_millis(1));
+                let end = mgr.pending_disconnect.unwrap();
+                assert_eq!(end.should_lock, enabled);
+                assert_eq!(end.handshake_gen, mgr.handshake_generation);
+                assert!(!mgr.has_live_sessions());
+                mgr.clear_remote_session();
+                mgr.prune_stale_live_sessions(deadline + Duration::from_secs(1));
+                assert!(mgr.pending_disconnect.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_is_pending_only_until_a_live_session_resumes() {
+        let mut mgr = session_test_manager();
+        let now = Instant::now();
+        mgr.register_live_session("expired", now - LIVE_SESSION_TTL - Duration::from_secs(1));
+        mgr.legacy_session_seen_at = Some(now);
+        mgr.prune_stale_live_sessions(now);
+        assert!(mgr.pending_disconnect.is_none());
+        let later = now + LIVE_SESSION_TTL + Duration::from_secs(1);
+        assert!(mgr.accept_action_session(&HostAction::SessionEndGen(None), Some("other"), later));
+        assert!(mgr.pending_disconnect.unwrap().should_lock);
+        assert!(mgr.accept_action_session(&HostAction::PrivacyStatus, Some("resumed"), later));
+        assert!(mgr.pending_disconnect.is_none());
+        mgr.disconnect_live_sessions();
+        assert!(mgr.pending_disconnect.unwrap().should_lock);
+        mgr.record_session_handshake(None);
+        assert!(mgr.pending_disconnect.is_none());
     }
 
     #[test]

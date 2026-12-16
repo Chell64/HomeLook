@@ -9,6 +9,12 @@ pub const VDD_PIPE_NAME: &str = r"\\.\pipe\HomeLookVddService";
 pub const VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 25;
 
+pub const VDD_DISABLE_WAIT_SECS: u64 = 6;
+pub const VDD_ENABLE_WAIT_SECS: u64 = 10;
+pub const VDD_CLIENT_ACQUIRE_TIMEOUT_SECS: u64 = 20;
+pub const VDD_CLIENT_RELEASE_TIMEOUT_SECS: u64 = 10;
+pub const VDD_CLIENT_RPC_TIMEOUT_SECS: u64 = 5;
+
 pub fn sanitize_dimensions(width: u32, height: u32, refresh_hz: u32) -> (u32, u32, u32) {
     (
         width.clamp(640, 4096) & !1,
@@ -117,6 +123,20 @@ pub struct VddResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquire_timeout_leaves_time_for_both_display_transitions() {
+        const {
+            assert!(VDD_CLIENT_ACQUIRE_TIMEOUT_SECS > VDD_DISABLE_WAIT_SECS + VDD_ENABLE_WAIT_SECS);
+        }
+    }
+
+    #[test]
+    fn release_timeout_leaves_time_to_restore_settings_after_disable() {
+        const {
+            assert!(VDD_CLIENT_RELEASE_TIMEOUT_SECS > VDD_DISABLE_WAIT_SECS);
+        }
+    }
 
     #[test]
     fn dimensions_are_clamped_and_rounded_down() {

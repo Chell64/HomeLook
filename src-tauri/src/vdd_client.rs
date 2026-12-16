@@ -67,7 +67,9 @@ pub fn release(_lease_id: String) -> Result<VddStatus, String> {
 #[cfg(windows)]
 mod windows {
     use crate::vdd_protocol::{
-        VddRequest, VddResponse, VddStatus, VDD_PIPE_NAME, VDD_SERVICE_NAME,
+        VddRequest, VddResponse, VddStatus, VDD_CLIENT_ACQUIRE_TIMEOUT_SECS,
+        VDD_CLIENT_RELEASE_TIMEOUT_SECS, VDD_CLIENT_RPC_TIMEOUT_SECS, VDD_PIPE_NAME,
+        VDD_SERVICE_NAME,
     };
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
@@ -81,10 +83,15 @@ mod windows {
 
     const MOONLIGHT_WORKER_SERVICE_NAME: &str = "MoonlightWeb Worker";
     static MOONLIGHT_WORKER_OWNED: AtomicBool = AtomicBool::new(false);
-    const RPC_TIMEOUT: Duration = Duration::from_secs(4);
+    const RPC_TIMEOUT: Duration = Duration::from_secs(VDD_CLIENT_RPC_TIMEOUT_SECS);
+    const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(VDD_CLIENT_ACQUIRE_TIMEOUT_SECS);
+    const RELEASE_TIMEOUT: Duration = Duration::from_secs(VDD_CLIENT_RELEASE_TIMEOUT_SECS);
+    // The pipe exists while the service cleans up orphaned leases before its first reply.
+    const REGISTER_OWNER_TIMEOUT: Duration =
+        Duration::from_secs(VDD_CLIENT_RELEASE_TIMEOUT_SECS + 2);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
     const START_TIMEOUT: Duration = Duration::from_secs(3);
-    const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+    const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
     const MAX_REQUEST: usize = 8192;
     const MAX_RESPONSE: usize = 64 * 1024;
@@ -125,9 +132,9 @@ mod windows {
         };
         pipe.request(
             VddRequest::RegisterOwner { owner_pid },
-            Instant::now() + RPC_TIMEOUT,
+            Instant::now() + REGISTER_OWNER_TIMEOUT,
         )?;
-        rpc(VddRequest::CleanupOrphaned, RPC_TIMEOUT)
+        rpc(VddRequest::CleanupOrphaned, RELEASE_TIMEOUT)
     }
 
     fn start_service() -> Result<(), String> {
@@ -174,10 +181,16 @@ mod windows {
     }
 
     pub fn stop_moonlight_worker_service() -> Result<(), String> {
-        if !MOONLIGHT_WORKER_OWNED.swap(false, Ordering::SeqCst) {
+        if !MOONLIGHT_WORKER_OWNED.load(Ordering::SeqCst) {
             return Ok(());
         }
 
+        stop_owned_moonlight_worker()?;
+        MOONLIGHT_WORKER_OWNED.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stop_owned_moonlight_worker() -> Result<(), String> {
         let service_name = MOONLIGHT_WORKER_SERVICE_NAME;
         let manager = ScHandle::manager()?;
         let service = match manager.open(service_name, SERVICE_STOP | SERVICE_QUERY_STATUS) {
@@ -189,11 +202,7 @@ mod windows {
         };
 
         let mut status = service.status(service_name)?.status;
-        if status.current_state == SERVICE_STOPPED {
-            return Ok(());
-        }
-
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + WORKER_STOP_TIMEOUT;
         let mut stop_requested = false;
         while status.current_state != SERVICE_STOPPED {
             let remaining =
@@ -210,22 +219,21 @@ mod windows {
             status = service.status(service_name)?.status;
         }
         if status.win32_exit_code != 0 {
-            eprintln!(
+            return Err(format!(
                 "{service_name} 停止时返回错误: {} ({})",
                 io::Error::from_raw_os_error(status.win32_exit_code as i32),
                 status.service_specific_exit_code,
-            );
+            ));
         }
         Ok(())
     }
 
     pub fn stop_service() -> Result<(), String> {
-        let pipe_deadline = Instant::now() + CONNECT_TIMEOUT;
-        let pipe = Pipe::connect(pipe_deadline, false);
+        let pipe = Pipe::connect(Instant::now() + CONNECT_TIMEOUT, false);
         let mut was_running = pipe.is_ok();
         let shutdown = pipe
             .map_err(|error| format!("连接 {VDD_PIPE_NAME} 失败: {error}"))
-            .and_then(|pipe| pipe.request(VddRequest::Shutdown, pipe_deadline));
+            .and_then(|pipe| pipe.request(VddRequest::Shutdown, Instant::now() + RELEASE_TIMEOUT));
         let manager = ScHandle::manager()?;
         let (service, stop_denied) =
             match manager.open_with_query_fallback(VDD_SERVICE_NAME, SERVICE_STOP) {
@@ -236,7 +244,7 @@ mod windows {
                 Err(error) => return Err(open_service_error(VDD_SERVICE_NAME, error)),
             };
 
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
         let mut stop_requested = shutdown.is_ok();
         loop {
             let status = service.status(VDD_SERVICE_NAME)?.status;
@@ -293,7 +301,7 @@ mod windows {
                 refresh_hz,
                 ttl_secs,
             },
-            Duration::from_secs(12),
+            ACQUIRE_TIMEOUT,
         )
     }
 
@@ -309,7 +317,7 @@ mod windows {
     }
 
     pub fn release(lease_id: String) -> Result<VddStatus, String> {
-        rpc(VddRequest::Release { lease_id }, Duration::from_secs(10))
+        rpc(VddRequest::Release { lease_id }, RELEASE_TIMEOUT)
     }
 
     fn rpc(request: VddRequest, timeout: Duration) -> Result<VddStatus, String> {

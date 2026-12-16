@@ -1,4 +1,4 @@
-name: Check (Ubuntu)
+name: Check
 
 on:
   push:
@@ -40,3 +40,63 @@ jobs:
 
       - name: Run cargo check
         run: cargo check --manifest-path src-tauri/Cargo.toml
+
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run library tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Check VDD service
+        run: cargo check --manifest-path src-tauri/Cargo.toml --bin homelook-vdd-service
+
+  check-macos:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies and build
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Check macOS arm64
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin

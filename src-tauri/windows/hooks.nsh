@@ -1,6 +1,33 @@
+!include LogicLib.nsh
 !include StrFunc.nsh
 ${Using:StrFunc} StrStr
 ${Using:StrFunc} UnStrStr
+
+; Pass the path as data so spaces and PowerShell metacharacters stay literal.
+; A shared MoonlightWeb install is ours only with HomeLook's --config argument.
+!macro HomeLookStopManagedProcess image subdir
+  Push $0
+  StrCpy $0 "$INSTDIR\resources\bin\${subdir}${image}"
+  System::Call 'kernel32::SetEnvironmentVariableW(w "HOMELOOK_NSIS_EXE", w r0) i.r0'
+  ${If} $0 != 0
+    nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "\
+      $$ErrorActionPreference = 'Stop'; \
+      $$config = '[\\/]io\.homelook\.app[\\/]moonlightweb[\\/]settings\.json'; \
+      $$arg = '(?:^|\s)--config(?:\s+|=)(?:\x22[^\x22]*' + $$config + '\x22|[^\s\x22]*' + $$config + ')(?:\s|\z)'; \
+      Get-CimInstance Win32_Process -Filter 'Name = ''${image}''' | Where-Object { \
+        $$_.ExecutablePath -eq $$env:HOMELOOK_NSIS_EXE -or \
+        ($$_.Name -eq 'MoonlightWeb.exe' -and $$_.CommandLine -match $$arg) \
+      } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+    Pop $0
+    System::Call 'kernel32::SetEnvironmentVariableW(w "HOMELOOK_NSIS_EXE", p 0)'
+    ${If} $0 != 0
+      DetailPrint "Warning: Could not complete scoped cleanup of ${image} (PowerShell exit code $0)."
+    ${EndIf}
+  ${Else}
+    DetailPrint "Warning: Could not pass the HomeLook path for ${image} cleanup."
+  ${EndIf}
+  Pop $0
+!macroend
 
 !macro HomeLookWaitForVddStop phase
   Push $0
@@ -28,8 +55,7 @@ ${Using:StrFunc} UnStrStr
     Goto hl_${phase}_vdd_query
   hl_${phase}_vdd_timeout:
     DetailPrint "Timed out waiting for HomeLookVddService to stop."
-    nsExec::Exec 'taskkill /IM "homelook-vdd-service.exe" /F'
-    Pop $0
+    !insertmacro HomeLookStopManagedProcess "homelook-vdd-service.exe" ""
   hl_${phase}_vdd_wait_done:
     Pop $2
     Pop $1
@@ -67,29 +93,28 @@ ${Using:StrFunc} UnStrStr
     Pop $0
 !macroend
 
+!macro HomeLookStopProcesses phase
+  Push $0
+  ; Windows image names are case-insensitive. Stop the parent before its children.
+  nsExec::Exec 'taskkill /IM "homelook.exe" /F'
+  Pop $0
+  nsExec::Exec 'sc stop HomeLookVddService'
+  Pop $0
+  !insertmacro HomeLookWaitForVddStop ${phase}
+  nsExec::Exec 'sc stop "MoonlightWeb Worker"'
+  Pop $0
+  !insertmacro HomeLookWaitForMoonlightWorkerStop ${phase}
+  !insertmacro HomeLookStopManagedProcess "easytier-core.exe" "easytier\"
+  !insertmacro HomeLookStopManagedProcess "MoonlightWeb.exe" "moonlightweb\"
+  Pop $0
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
-  ; Release the previous service binary before the installer copies resources
-  IfFileExists "$INSTDIR\resources\bin\homelook-vdd-service.exe" 0 hl_pre_vdd_done
-    Push $0
-    nsExec::Exec 'sc stop HomeLookVddService'
-    Pop $0
-    !insertmacro HomeLookWaitForVddStop pre
-    Pop $0
-  hl_pre_vdd_done:
+  ; Unlock bundled executables before an upgrade copies resources.
+  !insertmacro HomeLookStopProcesses pre
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; Stop running instances cleanly on upgrade so binaries and configs update safely
-  nsExec::Exec 'taskkill /IM "homelook.exe" /F'
-  nsExec::Exec 'taskkill /IM "HomeLook.exe" /F'
-  nsExec::Exec 'taskkill /IM "easytier-core.exe" /F'
-  Push $0
-  nsExec::Exec 'sc stop "MoonlightWeb Worker"'
-  Pop $0
-  !insertmacro HomeLookWaitForMoonlightWorkerStop post_pre
-  Pop $0
-  nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
-
   ; Replace the service registration and allow authenticated users to start and stop it
   Push $0
   Push $1
@@ -132,14 +157,15 @@ ${Using:StrFunc} UnStrStr
   IfFileExists "$INSTDIR\resources\bin\moonlightweb\MoonlightWeb-installer.exe" 0 hl_post_mw_done
     ExecWait '"$INSTDIR\resources\bin\moonlightweb\MoonlightWeb-installer.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
     ; Remove standalone MoonlightWeb logon task and stop auto-launched instance so HomeLook manages it
-    nsExec::Exec 'schtasks /End /TN "MoonlightWeb"'
-    nsExec::Exec 'schtasks /Delete /TN "MoonlightWeb" /F'
     Push $0
+    nsExec::Exec 'schtasks /End /TN "MoonlightWeb"'
+    Pop $0
+    nsExec::Exec 'schtasks /Delete /TN "MoonlightWeb" /F'
+    Pop $0
     nsExec::Exec 'sc stop "MoonlightWeb Worker"'
     Pop $0
     !insertmacro HomeLookWaitForMoonlightWorkerStop post
-    nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
-    Pop $0
+    !insertmacro HomeLookStopManagedProcess "MoonlightWeb.exe" "moonlightweb\"
     nsExec::Exec 'sc query "MoonlightWeb Worker"'
     Pop $0
     StrCmp $0 "1060" 0 hl_post_mw_config
@@ -203,18 +229,8 @@ ${Using:StrFunc} UnStrStr
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::Exec 'taskkill /IM "homelook.exe" /F'
-  nsExec::Exec 'taskkill /IM "HomeLook.exe" /F'
-  nsExec::Exec 'taskkill /IM "easytier-core.exe" /F'
+  !insertmacro HomeLookStopProcesses uninstall
   Push $0
-  nsExec::Exec 'sc stop "MoonlightWeb Worker"'
-  Pop $0
-  !insertmacro HomeLookWaitForMoonlightWorkerStop uninstall
-  nsExec::Exec 'taskkill /IM "MoonlightWeb.exe" /F'
-  Pop $0
-  nsExec::Exec 'sc stop HomeLookVddService'
-  Pop $0
-  !insertmacro HomeLookWaitForVddStop uninstall
   nsExec::Exec 'sc delete HomeLookVddService'
   Pop $0
   Pop $0

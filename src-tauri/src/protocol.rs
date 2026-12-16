@@ -178,29 +178,85 @@ pub fn verify_handshake(passcode: &str, ts: u64, sig_hex: &str, now_unix: u64) -
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-pub fn sign_host_action(passcode: &str, action: &str, ts: u64) -> String {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrivacyAction {
+    Enable { prepare_backup: bool },
+    Exclude(u64),
+    Disable(Option<u64>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostAction {
+    LockScreen,
+    SessionEndGen(Option<u64>),
+    PrivacyStatus,
+    Privacy(PrivacyAction),
+    VddEnter { width: u32, height: u32, refresh_hz: u32 },
+    VddExit,
+}
+
+pub(crate) fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
+    use HostAction::Privacy;
+    const BAD_REQUEST: &str = "400 Bad Request";
+    fn decimal<T: std::str::FromStr>(value: &str) -> Result<T, &'static str> {
+        if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(BAD_REQUEST);
+        }
+        value.parse().map_err(|_| BAD_REQUEST)
+    }
+    let generation = |value| match decimal::<u64>(value)? {
+        0 => Err(BAD_REQUEST),
+        value => Ok(value),
+    };
+    let (name, suffix) = action
+        .split_once(':')
+        .map_or((action, None), |(name, suffix)| (name, Some(suffix)));
+    match (name, suffix) {
+        ("lock_screen", None) => Ok(HostAction::LockScreen),
+        ("session_end", suffix) => Ok(HostAction::SessionEndGen(suffix.map(decimal).transpose()?)),
+        ("privacy_status", None) => Ok(HostAction::PrivacyStatus),
+        ("privacy_on" | "privacy_on_curtain_only", None) => Ok(Privacy(PrivacyAction::Enable {
+            prepare_backup: name == "privacy_on",
+        })),
+        ("privacy_off", suffix) => Ok(Privacy(PrivacyAction::Disable(
+            suffix.map(generation).transpose()?,
+        ))),
+        ("privacy_exclude_physical", Some(value)) => {
+            Ok(Privacy(PrivacyAction::Exclude(generation(value)?)))
+        }
+        ("vdd_enter", Some(mode)) => {
+            let (dimensions, refresh_hz) = mode.split_once('@').ok_or(BAD_REQUEST)?;
+            let (width, height) = dimensions.split_once('x').ok_or(BAD_REQUEST)?;
+            let (width, height, refresh_hz) = crate::vdd_protocol::sanitize_dimensions(
+                decimal(width)?, decimal(height)?, decimal(refresh_hz)?,
+            );
+            Ok(HostAction::VddEnter { width, height, refresh_hz })
+        }
+        ("vdd_exit", None) => Ok(HostAction::VddExit),
+        _ => Err(BAD_REQUEST),
+    }
+}
+
+fn host_action_mac(passcode: &str, action: &str, ts: u64) -> HmacSha256 {
     let key = passcode.trim().to_uppercase();
     let mut mac = HmacSha256::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    // Authenticate the original wire value, including any unsanitized arguments.
     mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    mac
+}
+
+pub fn sign_host_action(passcode: &str, action: &str, ts: u64) -> String {
+    hex::encode(host_action_mac(passcode, action, ts).finalize().into_bytes())
 }
 
 pub fn verify_host_action(passcode: &str, action: &str, ts: u64, sig_hex: &str, now_unix: u64) -> bool {
-    if action.is_empty()
-        || !action.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-        || now_unix.abs_diff(ts) > 120
-    {
+    if now_unix.abs_diff(ts) > 120 || parse_host_action(action).is_err() {
         return false;
     }
     let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
         return false;
     };
-    let key = passcode.trim().to_uppercase();
-    let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
-        return false;
-    };
-    mac.update(format!("homelook-action-v1:{action}:{ts}").as_bytes());
-    mac.verify_slice(&sig_bytes).is_ok()
+    host_action_mac(passcode, action, ts).verify_slice(&sig_bytes).is_ok()
 }
 
 #[allow(dead_code)]
@@ -281,9 +337,24 @@ mod tests {
     }
 
     #[test]
+    fn host_action_signatures_include_all_arguments() {
+        let ts = 1_700_000_000;
+        for (action, altered) in [
+            ("privacy_off:42", "privacy_off"),
+            ("privacy_exclude_physical:42", "privacy_exclude_physical:43"),
+            ("session_end:17", "session_end:0"),
+            ("vdd_enter:2560x1440@120", "vdd_enter:2561x1440@120"),
+        ] {
+            let sig = sign_host_action(" K9M4PQ ", action, ts);
+            assert!(verify_host_action("k9m4pq", action, ts, &sig, ts), "{action}");
+            assert!(!verify_host_action("k9m4pq", altered, ts, &sig, ts), "{altered}");
+        }
+    }
+
+    #[test]
     fn test_hmac_host_action_rejects_invalid_actions() {
         let ts = 1_700_000_000;
-        for action in ["", "lock:screen", "lock screen", "锁屏"] {
+        for action in ["", "lock:screen", "lock screen", "锁屏", "privacy_off:+1", "session_end:1:2"] {
             let sig = sign_host_action("K9M4PQ", action, ts);
             assert!(!verify_host_action("K9M4PQ", action, ts, &sig, ts));
         }

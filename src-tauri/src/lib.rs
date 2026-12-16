@@ -1,4 +1,5 @@
 mod autostart;
+mod credentials;
 mod host;
 mod native_ui;
 mod protocol;
@@ -318,7 +319,6 @@ pub fn run() {
             tray::reveal_main_window(handle);
         }
         RunEvent::ExitRequested { api, .. } => {
-            native_ui::clear_privacy_curtain_sync();
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
                     api.prevent_exit();
@@ -327,7 +327,6 @@ pub fn run() {
             }
         }
         RunEvent::Exit => {
-            native_ui::clear_privacy_curtain_sync();
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
                     shared.exit.phase.store(CLEANING_UP, Ordering::SeqCst);

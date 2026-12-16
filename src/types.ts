@@ -1,5 +1,13 @@
 export type ThemeMode = "system" | "light" | "dark";
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  notes: string;
+}
+
 export interface StreamSettings {
   quality_preset: "auto" | "smooth" | "hd" | "original" | "custom" | string;
   bitrate_mbps: number;
@@ -14,6 +22,8 @@ export interface StreamSettings {
   audio_source: "system" | "focused" | string;
   video_enhancement: boolean;
 }
+
+export type StreamSettingsPatch = Partial<StreamSettings>;
 
 export interface RecentPeer {
   device_id: string;
@@ -38,6 +48,8 @@ export interface UiState {
     | string;
   auto_lock_on_disconnect: boolean;
   default_privacy_mode: boolean;
+  default_virtual_display?: boolean;
+  autostart_enabled?: boolean;
   screen_recording_ok: boolean;
   accessibility_ok: boolean;
   virtual_display_supported: boolean;

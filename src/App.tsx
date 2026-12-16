@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  ExternalLink,
   Laptop,
   Monitor,
   Pencil,
@@ -21,14 +22,11 @@ import type {
   ConnectResult,
   RecentPeer,
   StreamSettings,
+  StreamSettingsPatch,
   ThemeMode,
-  UiState as BaseUiState,
+  UiState,
+  UpdateInfo,
 } from "./types";
-
-interface UiState extends BaseUiState {
-  autostart_enabled?: boolean;
-  default_virtual_display?: boolean;
-}
 
 type NavTab = "remote" | "devices" | "media" | "settings";
 
@@ -165,6 +163,12 @@ export default function App() {
     "starting" | "stopping" | null
   >(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const writesInFlightRef = useRef(0);
+  const stateSeqRef = useRef(0);
+  const pendingStreamRef = useRef<StreamSettingsPatch | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const updateCheckRef = useRef(false);
 
   const [showPass, setShowPass] = useState(false);
   const [editingPass, setEditingPass] = useState(false);
@@ -175,8 +179,8 @@ export default function App() {
   const [connecting, setConnecting] = useState(false);
 
   const [customPassInput, setCustomPassInput] = useState("");
-  const [peersText, setPeersText] = useState(DEFAULT_PEERS.join("\n"));
-  const [peersDirty, setPeersDirty] = useState(false);
+  const [peersDraft, setPeersDraft] = useState<string | null>(null);
+  const peersText = peersDraft ?? (state?.bootstrap_peers ?? DEFAULT_PEERS).join("\n");
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -213,34 +217,76 @@ export default function App() {
     return () => mq.removeEventListener("change", apply);
   }, [themeMode]);
 
-  const refreshState = async () => {
+  const openReleasePage = (info: UpdateInfo) =>
+    invoke<void>("open_release_page", { releaseUrl: info.release_url })
+      .catch((err) => showToast(String(err)));
+
+  const checkForUpdates = async (manual = false) => {
+    if (updateCheckRef.current) return;
+    updateCheckRef.current = true;
+    setCheckingUpdates(true);
     try {
-      const s = await invoke<UiState>("get_state");
-      setState(s);
-      setPeersText((prev) =>
-        peersDirty ? prev : (s.bootstrap_peers || DEFAULT_PEERS).join("\n")
-      );
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+      if (manual) {
+        if (info.has_update) void openReleasePage(info);
+        else showToast("已是最新版本");
+      }
+    } catch (err) {
+      if (manual) showToast(String(err));
+    } finally {
+      updateCheckRef.current = false;
+      setCheckingUpdates(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkForUpdates();
+  }, []);
+
+  const refreshState = async () => {
+    if (writesInFlightRef.current) return;
+    const seq = ++stateSeqRef.current;
+    try {
+      const next = await invoke<UiState>("get_state");
+      if (seq !== stateSeqRef.current) return;
+      setState(next);
+      // Only a current snapshot can safely re-enable the security switches.
+      setSavingSettings(false);
+    } catch (err) {
+      if (seq === stateSeqRef.current) showToast(String(err));
+    }
+  };
+
+  // Invalidate reads started before a save. Overlapping writes can return snapshots
+  // in either order, so reconcile once after the last one settles.
+  const saveSettings = async (write: () => Promise<unknown>) => {
+    ++stateSeqRef.current;
+    ++writesInFlightRef.current;
+    setSavingSettings(true);
+    try {
+      await write();
+      return true;
     } catch (err) {
       showToast(String(err));
+      return false;
+    } finally {
+      if (--writesInFlightRef.current === 0) await refreshState();
     }
   };
 
   useEffect(() => {
     void refreshState();
-    let unlisten: (() => void) | undefined;
-    void listen<UiState>("homelook://state", (ev) => {
-      setState(ev.payload);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    const timer = setInterval(() => {
+    // Events have no revision and can arrive after a newer save has completed.
+    const unlisten = listen("homelook://state", () => {
       void refreshState();
-    }, 10000);
+    });
+    const timer = setInterval(refreshState, 10000);
     return () => {
-      if (unlisten) unlisten();
+      void unlisten.then((stop) => stop());
       clearInterval(timer);
     };
-  }, [peersDirty]);
+  }, []);
 
   const copyText = async (text: string, label: string, key?: string) => {
     try {
@@ -259,83 +305,44 @@ export default function App() {
     if (!state || pendingHostAction) return;
     const enabled = !state.host_enabled;
     setPendingHostAction(enabled ? "starting" : "stopping");
-    try {
-      const next = await invoke<UiState>("set_host_enabled", { enabled });
-      setState(next);
-    } catch (err) {
-      showToast(String(err));
-      void refreshState();
-    } finally {
-      setPendingHostAction(null);
-    }
+    await saveSettings(() => invoke("set_host_enabled", { enabled }));
+    setPendingHostAction(null);
   };
 
-  const openPermissionSettings = async (kind: "screen" | "accessibility") => {
-    try {
-      const next = await invoke<UiState>("open_permission_settings", { kind });
-      setState(next);
-    } catch (err) {
-      showToast(String(err));
-    }
-  };
+  const openPermissionSettings = (kind: "screen" | "accessibility") =>
+    saveSettings(() => invoke("open_permission_settings", { kind }));
 
-  const handleToggleAutostart = async () => {
-    setSavingSettings(true);
-    try {
-      const next = await invoke<UiState>("set_autostart", {
-        enabled: !state?.autostart_enabled,
-      });
-      setState(next);
-    } catch (err) {
-      showToast(String(err));
-    } finally {
-      setSavingSettings(false);
-    }
-  };
+  const handleToggleAutostart = () =>
+    saveSettings(() => invoke("set_autostart", { enabled: !state?.autostart_enabled }));
 
-  const updateSecuritySettings = async (
+  const updateSecuritySettings = (
     nextAutoLock: boolean,
     nextDefaultPrivacy: boolean,
     nextDefaultVirtualDisplay: boolean
   ) => {
-    setSavingSettings(true);
-    try {
-      const next = await invoke<UiState>("save_security_settings", {
+    if (!state || savingSettings || writesInFlightRef.current) return;
+    return saveSettings(() =>
+      invoke("save_security_settings", {
         autoLockOnDisconnect: nextAutoLock,
         defaultPrivacyMode: nextDefaultPrivacy,
         defaultVirtualDisplay: nextDefaultVirtualDisplay,
-      });
-      setState(next);
-    } catch (err) {
-      showToast(String(err));
-    } finally {
-      setSavingSettings(false);
-    }
+      })
+    );
   };
 
   const handleRotatePass = async () => {
-    try {
-      const next = await invoke<UiState>("rotate_passcode");
-      setState(next);
+    if (await saveSettings(() => invoke("rotate_passcode"))) {
       setShowPass(true);
       showToast("验证码已刷新");
-    } catch (err) {
-      showToast(String(err));
     }
   };
 
   const handleApplyPasscode = async (raw: string) => {
-    try {
-      const next = await invoke<UiState>("set_custom_passcode", {
-        passcode: raw,
-      });
-      setState(next);
+    if (await saveSettings(() => invoke("set_custom_passcode", { passcode: raw }))) {
       setEditingPass(false);
-      setCustomPassInput("");
+      setCustomPassInput((value) => (value === raw ? "" : value));
       setShowPass(true);
       showToast("验证码已更新");
-    } catch (err) {
-      showToast(String(err));
     }
   };
 
@@ -373,30 +380,44 @@ export default function App() {
   };
 
   const handleRemovePeer = async (deviceId: string) => {
-    try {
-      const next = await invoke<UiState>("remove_recent_peer", { deviceId });
-      setState(next);
+    if (await saveSettings(() => invoke("remove_recent_peer", { deviceId }))) {
       showToast("已移除设备");
-    } catch (err) {
-      showToast(String(err));
     }
   };
 
   const streamSettings = state?.stream_settings || DEFAULT_STREAM_SETTINGS;
 
-  const updateStreamSettings = async (patch: Partial<StreamSettings>) => {
-    const updated: StreamSettings = { ...streamSettings, ...patch };
-    if (state) {
-      setState({ ...state, stream_settings: updated });
+  const updateStreamSettings = async (patch: StreamSettingsPatch) => {
+    if (!state) return;
+    setState((prev) => prev && {
+      ...prev,
+      stream_settings: { ...prev.stream_settings, ...patch },
+    });
+    if (pendingStreamRef.current) {
+      Object.assign(pendingStreamRef.current, patch);
+      return;
     }
-    try {
-      const next = await invoke<UiState>("save_stream_settings", {
-        settings: updated,
-      });
-      setState(next);
-    } catch (err) {
-      showToast(String(err));
-    }
+
+    // Collect edits made during each IPC call in a fresh patch. Once a field is
+    // saved, a later slider tick must not replay it over a remote window edit.
+    await saveSettings(async () => {
+      let dirty = patch;
+      try {
+        while (Object.keys(dirty).length) {
+          const queued: StreamSettingsPatch = {};
+          pendingStreamRef.current = queued;
+          try {
+            await invoke("save_stream_settings", { settings: { patch: dirty } });
+            dirty = queued;
+          } catch (err) {
+            if (!Object.keys(queued).length) throw err;
+            dirty = { ...dirty, ...queued };
+          }
+        }
+      } finally {
+        pendingStreamRef.current = null;
+      }
+    });
   };
 
   const handleSavePeers = async () => {
@@ -404,13 +425,9 @@ export default function App() {
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    try {
-      const next = await invoke<UiState>("save_bootstrap_peers", { peers });
-      setState(next);
-      setPeersDirty(false);
+    if (await saveSettings(() => invoke("save_bootstrap_peers", { peers }))) {
+      setPeersDraft((current) => (current === peersDraft ? null : current));
       showToast("节点已保存");
-    } catch (err) {
-      showToast(String(err));
     }
   };
 
@@ -534,6 +551,9 @@ export default function App() {
         >
           <Settings className="w-4 h-4" />
           <span>设置</span>
+          {updateInfo?.has_update && (
+            <span className="ml-auto size-1.5 rounded-full bg-sky-500" title="有新版本" />
+          )}
         </button>
       </aside>
 
@@ -994,7 +1014,8 @@ export default function App() {
                     { value: 30, label: "30" },
                     { value: 60, label: "60" },
                     { value: 120, label: "120" },
-                    { value: 144, label: "144 FPS" },
+                    { value: 144, label: "144" },
+                    { value: 240, label: "240 FPS" },
                   ]}
                   onChange={(val) => void updateStreamSettings({ fps: val })}
                 />
@@ -1127,7 +1148,30 @@ export default function App() {
 
         {tab === "settings" && (
           <div className="flex flex-col gap-4">
-            <h2 className="text-base font-bold">设置</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold">设置</h2>
+              <div className="flex items-center gap-3 text-xs font-semibold">
+                {updateInfo?.has_update && (
+                  <button
+                    type="button"
+                    onClick={() => void openReleasePage(updateInfo)}
+                    className="inline-flex items-center gap-1 rounded-full bg-sky-500/10 px-2 py-1 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20 cursor-pointer"
+                  >
+                    新版 v{updateInfo.latest_version}
+                    <ExternalLink className="size-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingUpdates}
+                  onClick={() => void checkForUpdates(true)}
+                  className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 hover:text-sky-500 cursor-pointer disabled:cursor-default"
+                >
+                  <RefreshCw className={`size-3 ${checkingUpdates ? "animate-spin" : ""}`} />
+                  {checkingUpdates ? "检查中…" : "检查更新"}
+                </button>
+              </div>
+            </div>
 
             <div className="card-surface rounded-2xl p-4 flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
@@ -1221,20 +1265,14 @@ export default function App() {
               <textarea
                 rows={4}
                 value={peersText}
-                onChange={(e) => {
-                  setPeersDirty(true);
-                  setPeersText(e.target.value);
-                }}
+                onChange={(e) => setPeersDraft(e.target.value)}
                 className="mono w-full px-3 py-2 text-xs rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
               />
 
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setPeersDirty(true);
-                    setPeersText(DEFAULT_PEERS.join("\n"));
-                  }}
+                  onClick={() => setPeersDraft(DEFAULT_PEERS.join("\n"))}
                   className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition cursor-pointer"
                 >
                   恢复默认
@@ -1242,6 +1280,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void handleSavePeers()}
+                  disabled={savingSettings}
                   className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
                 >
                   保存节点

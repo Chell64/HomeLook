@@ -1,7 +1,7 @@
 use crate::host::{
     build_direct_http_client, configure_hidden_command, fallback_cached_bootstrap_peers,
-    find_easytier_core, patch_stream_settings_with_emit, resolve_bootstrap_peers_direct, unix_now,
-    HandshakeResponse, HostManager, HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
+    find_easytier_cli, find_easytier_core, patch_stream_settings_with_emit, resolve_bootstrap_peers_direct, unix_now,
+    HandshakeResponse, HostManager, StreamSettings, HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake, sign_host_action};
 use rand::Rng;
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, TcpListener as StdTcpListener, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +48,8 @@ enum SessionPhase {
         split_windows: HashMap<String, WebviewWindow>,
         failed_split_window: Option<WebviewWindow>,
         proxy_task: JoinHandle<()>,
+        first_frame: Option<oneshot::Sender<()>>,
+        tunnel_command: Box<Command>,
         end_lock_meta: (u16, String),
         session_id: String,
         end_notified: AtomicBool,
@@ -64,7 +66,7 @@ struct SessionProxyMeta {
     hostname: String,
     local_port: u16,
     fwd_hs: u16,
-    stream_settings_json: String,
+    route: TunnelRoute,
     stream_context: Value,
     window_token: String,
     last_privacy_gen: Arc<AtomicU64>,
@@ -84,10 +86,12 @@ impl SessionProxyMeta {
         format!("http://localhost:{}", self.local_port)
     }
 
-    fn init_script(&self, label: &str) -> String {
+    fn init_script(&self, label: &str, settings: &StreamSettings) -> String {
         let mut context = self.stream_context.clone();
         context["windowLabel"] = json!(label);
-        build_direct_stream_init_js(&self.stream_settings_json, &context.to_string())
+        context["rawStreamSettings"] = json!(settings);
+        context["moonlightSettings"] = Value::Object(settings.to_moonlight_json());
+        build_direct_stream_init_js(&context.to_string())
     }
 }
 
@@ -133,6 +137,7 @@ impl SessionHandle {
             end_notified,
             last_privacy_gen,
             vdd_needs_exit,
+            ..
         } = std::mem::replace(&mut self.phase, SessionPhase::Stopping(None)) {
             let gen = last_privacy_gen.load(Ordering::Acquire);
             proxy_task.abort();
@@ -303,6 +308,14 @@ pub async fn shutdown_all_sessions(state: &Arc<Mutex<SessionManager>>) -> Result
     }
 }
 
+async fn close_session_generation(state: Arc<Mutex<SessionManager>>, device_id: String, generation: u64) {
+    let mut manager = state.lock().await;
+    if manager.session_mut(&device_id, generation).is_some() {
+        // The reaper retries if the tunnel or proxy hasn't stopped yet.
+        let _ = manager.close_session(&device_id).await;
+    }
+}
+
 async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, generation: u64) {
     loop {
         tokio::time::sleep(SESSION_POLL).await;
@@ -312,10 +325,8 @@ async fn reap_session(state: Arc<Mutex<SessionManager>>, device_id: String, gene
         };
         let should_stop = match &session.phase {
             SessionPhase::Starting(cancel_tx) => cancel_tx.is_closed(),
-            SessionPhase::Active { proxy_task, .. } => {
-                proxy_task.is_finished()
-                    || !matches!(session.easytier_child.as_mut().map(Child::try_wait), Some(Ok(None)))
-            }
+            // The loopback window can restart a lost tunnel on the original ports.
+            SessionPhase::Active { proxy_task, .. } => proxy_task.is_finished(),
             SessionPhase::Stopping(_) => true,
         };
         if should_stop && manager.close_session(&device_id).await.is_ok() {
@@ -514,6 +525,52 @@ fn bind_mesh_listeners(addr: &str, excluded: &[u16]) -> io::Result<(StdTcpListen
     Err(io::Error::new(io::ErrorKind::AddrInUse, "没有可用的 EasyTier 监听端口"))
 }
 
+struct TunnelRoute {
+    cli: Option<PathBuf>,
+    rpc: u16,
+    host_ip: String,
+}
+
+impl TunnelRoute {
+    async fn read(&self) -> Option<Value> {
+        let mut cmd = Command::new(self.cli.as_ref()?);
+        configure_hidden_command(&mut cmd);
+        cmd.kill_on_drop(true).args([
+            "--rpc-portal", &format!("127.0.0.1:{}", self.rpc), "-o", "json", "peer",
+        ]);
+        let output = tokio::time::timeout(Duration::from_millis(900), cmd.output()).await.ok()?.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_tunnel_route(&output.stdout, &self.host_ip)
+    }
+}
+
+fn parse_tunnel_route(peers: &[u8], host_ip: &str) -> Option<Value> {
+    let peers: Vec<Value> = serde_json::from_slice(peers).ok()?;
+    let peer = peers.iter().find(|entry| {
+        ["ipv4", "cidr"].iter().any(|key| {
+            entry[*key].as_str().and_then(|ip| ip.trim().split('/').next()) == Some(host_ip)
+        })
+    })?;
+    let cost = peer["cost"].as_str()?.trim().to_ascii_lowercase();
+    let path = match cost.split('(').next()?.trim() {
+        "p2p" | "direct" => "direct",
+        "relay" | "relayed" => "relay",
+        _ if cost.parse::<u32>().is_ok_and(|hops| hops > 1) => "relay",
+        _ => return None,
+    };
+    Some(json!({ "path": path, "rttMs": peer["lat_ms"], "loss": peer["loss_rate"] }))
+}
+
+struct ClientTunnel {
+    command: Box<Command>,
+    rpc: u16,
+    handshake: u16,
+    https: u16,
+    media: u16,
+}
+
 fn spawn_easytier_client(
     et_bin: &Path,
     instance_name: &str,
@@ -522,7 +579,7 @@ fn spawn_easytier_client(
     network_name: &str,
     network_secret: &str,
     bootstrap_peers: &[String],
-) -> Result<(Child, u16, u16, u16), String> {
+) -> Result<(Child, ClientTunnel), String> {
     let (rpc, fwd_hs, fwd_https, fwd_media_udp, v4_listen, v6_listen) = (|| -> io::Result<_> {
         let rpc = StdTcpListener::bind("127.0.0.1:0")?;
         let handshake = StdTcpListener::bind("127.0.0.1:0")?;
@@ -584,7 +641,40 @@ fn spawn_easytier_client(
         cmd.arg("-p").arg(peer);
     }
     let child = cmd.spawn().map_err(|e| format!("启动客户端 EasyTier 失败: {e}"))?;
-    Ok((child, fwd_hs, fwd_https, fwd_media_udp))
+    Ok((child, ClientTunnel {
+        command: Box::new(cmd), rpc, handshake: fwd_hs, https: fwd_https, media: fwd_media_udp,
+    }))
+}
+
+fn handshake_url(port: u16, passcode: &str, session_id: &str) -> String {
+    let ts = unix_now();
+    let sig = sign_handshake(passcode, ts);
+    format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}&session={session_id}")
+}
+
+fn safe_pin(pin: &str) -> &str {
+    let pin = pin.trim();
+    if pin.len() == 6 && pin.bytes().all(|c| c.is_ascii_digit()) { pin } else { "" }
+}
+
+async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
+    let Ok(client) = build_direct_http_client(Duration::from_secs(4)) else {
+        return json!({ "ok": false });
+    };
+    let url = handshake_url(meta.fwd_hs, &meta.passcode, &meta.session_id);
+    let Ok(response) = client.get(url).send().await else {
+        return json!({ "ok": false });
+    };
+    if !response.status().is_success() {
+        return json!({ "ok": false, "refused": response.status() == reqwest::StatusCode::UNAUTHORIZED });
+    }
+    let Ok(hs) = response.json::<HandshakeResponse>().await else {
+        return json!({ "ok": false });
+    };
+    if !hs.cert_sha256.trim().eq_ignore_ascii_case(meta.stream_context["certSha256"].as_str().unwrap_or("")) {
+        return json!({ "ok": false, "refused": true });
+    }
+    json!({ "ok": true, "safePin": safe_pin(&hs.access_pin) })
 }
 
 async fn wait_for_remote_handshake(
@@ -601,9 +691,7 @@ async fn wait_for_remote_handshake(
     let handshake = async {
         let mut failed_attempts = 0;
         loop {
-            let ts = unix_now();
-            let sig = sign_handshake(passcode, ts);
-            let url = format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}&session={session_id}");
+            let url = handshake_url(port, passcode, session_id);
             handshake_attempted.store(true, Ordering::Release);
             if let Ok(resp) = http_client.get(&url).send().await {
                 if resp.status().is_success() {
@@ -694,7 +782,7 @@ pub async fn connect_to_remote(
             .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
             .ok_or_else(|| CONNECTION_CANCELLED.to_string())?;
         let salt: u8 = rand::thread_rng().gen();
-        let (child, hs, https, media) = spawn_easytier_client(
+        let (child, tunnel) = spawn_easytier_client(
             &et_bin,
             &format!("homelook-client-{device_id}"),
             &creds.controller_ip(salt),
@@ -704,15 +792,16 @@ pub async fn connect_to_remote(
             &resolved_peers,
         )?;
         session.easytier_child = Some(child);
-        Ok((hs, https, media))
+        Ok(tunnel)
     };
 
     let connect = async {
-        let (fwd_hs, fwd_https, fwd_media_udp) = tokio::select! {
+        let tunnel = tokio::select! {
             biased;
             _ = &mut cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
             result = start_tunnel => result,
         }?;
+        let fwd_hs = tunnel.handshake;
         let session_id = hex::encode(rand::thread_rng().gen::<[u8; 16]>());
         let hs = wait_for_remote_handshake(
             session_state, device_id, generation, fwd_hs, passcode, &session_id, &mut cancel_rx,
@@ -720,14 +809,17 @@ pub async fn connect_to_remote(
         // Publish cleanup before any further await so stopping can notify through the live tunnel.
         let _ = pending_end_tx.send(SessionEndNotification {
             port: fwd_hs, passcode: passcode.to_owned(), session_id: session_id.clone(),
-            privacy_gen: 0, vdd_needs_exit: false,
+            privacy_gen: 0, vdd_needs_exit: hs.virtual_display_active,
         });
         let expected_sha256: [u8; 32] = hex::decode(hs.cert_sha256.trim())
             .map_err(|_| "远端证书指纹格式无效".to_string())?
             .try_into()
             .map_err(|_| "远端证书指纹长度无效".to_string())?;
 
-        let controller_monitors = controller_monitor_count(app).await;
+        let route = TunnelRoute {
+            cli: find_easytier_cli(app), rpc: tunnel.rpc, host_ip: creds.host_ip.clone(),
+        };
+        let (controller_monitors, initial_route) = tokio::join!(controller_monitor_count(app), route.read());
         let mut manager = session_state.lock().await;
         let session = manager.session_mut(device_id, generation)
             .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
@@ -735,15 +827,9 @@ pub async fn connect_to_remote(
         let (ipv4, ipv6) = bind_loopback_listeners(device_id)
             .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
         let local_port = ipv4.local_addr().map_err(|e| e.to_string())?.port();
-        let raw_pin = hs.access_pin.trim();
-        let safe_pin = if raw_pin.len() == 6 && raw_pin.bytes().all(|c| c.is_ascii_digit()) {
-            raw_pin
-        } else {
-            ""
-        };
         let window_token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
         let last_privacy_gen = Arc::new(AtomicU64::new(0));
-        let vdd_needs_exit = Arc::new(AtomicBool::new(false));
+        let vdd_needs_exit = Arc::new(AtomicBool::new(hs.virtual_display_active));
         let meta = Arc::new(SessionProxyMeta {
             device_id: device_id.to_owned(),
             generation,
@@ -751,19 +837,21 @@ pub async fn connect_to_remote(
             hostname: hs.hostname.clone(),
             local_port,
             fwd_hs,
-            stream_settings_json: Value::Object(cfg.stream_settings.to_moonlight_json()).to_string(),
+            route,
             stream_context: json!({
-                "safePin": safe_pin,
-                "mediaPort": fwd_media_udp,
+                "safePin": safe_pin(&hs.access_pin),
+                "mediaPort": tunnel.media,
+                "tunnel": true,
+                "route": initial_route,
                 "hostName": hs.hostname,
                 "remoteOs": hs.os,
                 "controllerOs": std::env::consts::OS,
                 "controllerMonitors": controller_monitors,
                 "initialFullscreen": false,
-                "rawStreamSettings": cfg.stream_settings,
                 "certSha256": hex::encode(expected_sha256),
                 "defaultPrivacyMode": cfg.default_privacy_mode || hs.default_privacy_mode,
                 "virtualDisplayReady": hs.virtual_display_ready,
+                "virtualDisplayActive": hs.virtual_display_active,
                 "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
                 "origin": format!("http://localhost:{local_port}"),
@@ -780,7 +868,7 @@ pub async fn connect_to_remote(
         let label = meta.primary_label();
         let local_url = meta.local_url();
         let proxy_task = start_tls_loopback_proxy(
-            app.clone(), meta.clone(), (ipv4, ipv6), fwd_https, expected_sha256,
+            app.clone(), meta.clone(), (ipv4, ipv6), tunnel.https, expected_sha256,
         )?;
         let open_window = || {
             let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
@@ -788,7 +876,7 @@ pub async fn connect_to_remote(
                 .title(format!("HomeLook 远控 — {}", hs.hostname))
                 .inner_size(1280.0, 800.0)
                 .resizable(true)
-                .initialization_script(&meta.init_script(&label))
+                .initialization_script(&meta.init_script(&label, &cfg.stream_settings))
                 .build()
                 .map_err(|e| format!("打开控屏窗口失败: {e}"))
         };
@@ -805,28 +893,32 @@ pub async fn connect_to_remote(
         let device_ref = device_id.to_string();
         win.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
-                let state = Arc::clone(&session_ref);
-                let device = device_ref.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut manager = state.lock().await;
-                    if manager.session_mut(&device, generation).is_some() {
-                        let _ = manager.close_session(&device).await;
-                    }
-                });
+                tauri::async_runtime::spawn(close_session_generation(
+                    Arc::clone(&session_ref), device_ref.clone(), generation,
+                ));
             }
         });
+        let (first_frame, rendered) = oneshot::channel();
         session.pending_end = None;
         session.phase = SessionPhase::Active {
             primary_window: win,
             split_windows: HashMap::new(),
             failed_split_window: None,
             proxy_task,
+            first_frame: Some(first_frame),
+            tunnel_command: tunnel.command,
             end_lock_meta: (fwd_hs, passcode.to_owned()),
             end_notified: AtomicBool::new(false),
             last_privacy_gen,
             vdd_needs_exit,
             session_id,
         };
+        // connect_remote returning success is the main window's "connected" signal.
+        // Release the manager before the webview posts its first frame or closes.
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(180), rendered).await
+            .map_err(|_| "等待远程桌面首帧超时".to_string())?
+            .map_err(|_| CONNECTION_CANCELLED.to_string())?;
         Ok((hs, label, local_url))
     };
 
@@ -1001,7 +1093,7 @@ fn windows_virtual_display(name: &str) -> bool {
     false
 }
 
-fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) -> String {
+fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     format!(
         r###"(function() {{
   const ctx = {hl_ctx_json};
@@ -1023,8 +1115,14 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
   let onSplitFailure;
   try {{
     localStorage.setItem("mw_self_stream_warn", "off");
-    if (!isSplitWindow) {{
-      const desired = {stream_settings_json};
+    const desired = {{ ...ctx.moonlightSettings, quality_preset: ctx.rawStreamSettings?.quality_preset }};
+    if (isSplitWindow) {{
+      // Both windows share storage. Refresh saved preferences without replacing primary-only fields.
+      const saved = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
+      if (Object.keys(desired).some(key => saved[key] !== desired[key])) {{
+        localStorage.setItem("mw-streaming-settings", JSON.stringify({{ ...saved, ...desired }}));
+      }}
+    }} else {{
       desired.others_off = wantsOthersOff();
       localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
       if (ctx.certSha256) {{
@@ -1057,7 +1155,14 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     }};
   }}
 
-  const {{ safePin, hostName }} = ctx;
+  const {{ hostName }} = ctx;
+  let safePin = ctx.safePin;
+  const launchRates = new WeakMap();
+  const viewAttempts = new WeakMap();
+  let reconnect = null;
+  let closingSent = false;
+  let launchEpoch = 0;
+  let prepareLaunch = settings => ({{ settings, adaptive: false }});
 
   function postWindowAction(action, fields = {{}}, keepalive = false) {{
     return fetch("/__homelook__/window", {{
@@ -1129,9 +1234,25 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     const launch = backend?.launchApp;
     if (typeof launch !== "function") return;
     backend.launchApp = async function(host, id, settings = {{}}) {{
+      const epoch = launchEpoch;
+      const attemptId = reconnect?.attempt?.id ?? 0;
+      const requested = settings.stream_bitrate;
+      const prepared = prepareLaunch(settings);
+      settings = prepared.settings;
+      const start = async options => {{
+        if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
+        const result = await launch.call(this, host, id, options);
+        if (result && typeof result === "object") {{
+          viewAttempts.set(result, attemptId);
+          if (options.stream_bitrate > 0) {{
+            launchRates.set(result, {{ requested, effective: options.stream_bitrate, adaptive: prepared.adaptive }});
+          }}
+        }}
+        return result;
+      }};
       if (isSplitWindow) {{
         if (splitFailed) return {{ status: "dual_unavailable" }};
-        const result = await launch.call(this, host, id, {{
+        const result = await start({{
           ...settings, standby: true, session_slot: 1,
           client_uniqueid: backend.clientUniqueIdForSlot(1), others_off: false
         }});
@@ -1150,7 +1271,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }} else {{
         settings = {{ ...settings, others_off: wantsOthersOff() }};
       }}
-      return launch.call(this, host, id, settings);
+      return start(settings);
     }};
     if (!isSplitWindow) return;
 
@@ -1189,8 +1310,10 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       </div>`;
     document.body.appendChild(veil);
     document.getElementById("hl-veil-sub").textContent = hostName + " · 正在建立媒体通道";
-    document.getElementById("hl-btn-retry").onclick = () => location.reload();
-    document.getElementById("hl-btn-close").onclick = () => void postWindowAction("close");
+    const retryButton = document.getElementById("hl-btn-retry");
+    const closeButton = document.getElementById("hl-btn-close");
+    retryButton.onclick = () => location.reload();
+    closeButton.onclick = closeRemoteWindow;
 
     const zone = document.createElement("div");
     zone.id = "homelook-capsule-zone";
@@ -1226,6 +1349,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           <label>帧率<select id="hl-sp-fps">
             <option value="0">自动</option><option value="30">30</option><option value="60">60</option>
             <option value="120">120</option><option value="144">144</option>
+            <option value="240">240</option>
           </select></label>
           <label>画面缩放<select id="hl-sp-scale">
             <option value="contain">等比适应</option><option value="fill">铺满全屏</option>
@@ -1273,7 +1397,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
     const privacyButton = document.getElementById("hl-cap-privacy");
     const vddButton = document.getElementById("hl-cap-vdd");
-    const vddAvailable = Boolean(ctx.virtualDisplayReady) && !isSplitWindow;
+    const preAcquiredVdd = !isSplitWindow && ctx.virtualDisplayActive === true;
+    const vddAvailable = preAcquiredVdd || (!isSplitWindow && Boolean(ctx.virtualDisplayReady));
     vddButton.style.display = vddAvailable ? "inline-flex" : "none";
     const splitButton = document.getElementById("hl-cap-split");
     const permBanner = document.getElementById("hl-perm-banner");
@@ -1286,11 +1411,52 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       permBanner.hidden = true;
     }};
     let toastTimer;
+    let noticeUntil = 0;
     function showToast(text, duration = 2200) {{
+      if (text === "已应用" && Date.now() < noticeUntil) return;
       toast.textContent = text;
       toast.hidden = false;
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {{ toast.hidden = true; }}, duration);
+    }}
+    const checkedFormats = new WeakSet();
+    const pendingDowngrades = new Set();
+    let pendingApply = null;
+    window.__HOMELOOK_ON_DOWNGRADE__ = reasons => {{
+      reasons.forEach(reason => pendingDowngrades.add(reason));
+    }};
+    function showStreamNotice(reasons, failure, success) {{
+      const notice = reasons?.join("；");
+      if (notice || failure) {{
+        noticeUntil = Date.now() + 4500;
+        showToast(failure && notice ? failure + "（" + notice + "）" : failure || notice, 4500);
+      }} else if (success) showToast(success);
+    }}
+    function launchDowngrades(app, view, reasons) {{
+      if (checkedFormats.has(view)) return [];
+      checkedFormats.add(view);
+      const notices = [...new Set([...(reasons || []), ...pendingDowngrades])];
+      pendingDowngrades.clear();
+      const settings = app._lastStreamingSettings;
+      const hdr = view._hdrEnabled ?? app._nativeFormat?.hdr ?? settings?.hdr_enabled;
+      const chroma = view._yuv444 ?? settings?.chroma_444_enabled;
+      if (draftStreamSettings.hdr && hdr === false && !notices.some(s => /HDR|SDR/.test(s))) {{
+        notices.push("当前屏幕或编解码器不支持 HDR，已回退至 SDR");
+      }}
+      if (draftStreamSettings.chroma_444 && chroma === false && !notices.some(s => s.includes("4:4:4"))) {{
+        notices.push("当前编解码器不支持 4:4:4，已回退至 4:2:0");
+      }}
+      return notices;
+    }}
+    function settleApply(app, view) {{
+      if (!pendingApply) return;
+      const {{ target, downgrades, deadline }} = pendingApply;
+      if (hasLiveFrame && view === target) {{
+        showStreamNotice(launchDowngrades(app, view, downgrades), null, "已应用");
+      }} else if (Date.now() >= deadline || (view !== target && app._standbyView !== target) || reconnect) {{
+        showStreamNotice(downgrades, "串流设置已保存，重新连接失败");
+      }} else return;
+      pendingApply = null;
     }}
     function refreshPermissionBanner(app) {{
       const currentHost = app?.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
@@ -1329,8 +1495,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       nextPrivacyPoll = Date.now() + 4000;
       refreshPrivacyButton();
     }}
-    async function setPrivacyCurtain(app, enabled) {{
-      ++clientPrivacySeq;
+    async function setPrivacyCurtain(app, enabled, current = () => !closingSent) {{
+      const seq = ++clientPrivacySeq;
       privacyChanging = true;
       if (enabled) playCrtTransition();
       const res = await postWindowAction("set_privacy_curtain", enabled ? {{
@@ -1339,6 +1505,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         enabled: false, ...(activePrivacyGen > 0 ? {{ privacyGen: activePrivacyGen }} : {{}})
       }});
       privacyChanging = false;
+      if (seq !== clientPrivacySeq || !current()) return false;
       if (!res?.ok || res.curtainActive !== enabled) {{
         showToast(enabled ? "无法开启隐私屏" : "无法关闭隐私屏");
         return false;
@@ -1362,7 +1529,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let everStreamed = false;
     let switchingScreen = false;
     let stoppingStream = false;
-    let closingSent = false;
     let currentDisplayIdx = 0;
     let queuedDisplayId = null;
     let ignoredView = null;
@@ -1373,13 +1539,12 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     let relaunchStartedAt = 0;
     let startedViewEpoch = -1;
     let reconnectViewCount = 0;
-    let launchEpoch = 0;
     let lastLaunchEpoch = 0;
     let pendingSwitch = null;
     const vddDiscoveryTimeout = 26000;
-    let vddState = "off";
+    let vddState = preAcquiredVdd ? "active" : "off";
     const vddBusy = () => vddState === "entering" || vddState === "exiting";
-    let defaultVddPending = vddAvailable && ctx.defaultVirtualDisplay === true;
+    let defaultVddPending = vddAvailable && !preAcquiredVdd && ctx.defaultVirtualDisplay === true;
     let previousPhysicalDisplayId = null;
     let vddTransition = null;
     let vddCleanup = null;
@@ -1409,24 +1574,167 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         bitrate_mbps: clampBitrate(settings.bitrate_mbps),
       }};
     }}
+    let hasLiveFrame = false;
+    let nextAttemptId = 0;
+    const retiredViews = new WeakSet();
+    let route = ctx.route ?? ctx.connectionPath;
+    let icePath = null;
+    let sampleView, mediaStats, nextSample = 0, nextRouteCheck = 0;
+    let badSamples = 0, goodSamples = 0, congested = false;
+    function connectionPath() {{
+      const path = String(route?.path ?? route ?? "").toLowerCase();
+      if (icePath) return icePath;
+      if (/relay|turn/.test(path)) return "relay";
+      if (/^(direct|lan|p2p)$/.test(path)) return "direct";
+      return null;
+    }}
+    function adaptiveBitrate(settings) {{
+      // Leave custom CBR and Moonlight's own dynamic bitrate controller alone.
+      return settings?.stream_bitrate_auto !== true
+        && (settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom";
+    }}
+    function limitedRate(kbps, adaptive) {{
+      return adaptive && (connectionPath() === "relay" || congested)
+        ? Math.min(kbps, 24000) : kbps;
+    }}
+    // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
+    prepareLaunch = settings => {{
+      const adaptive = adaptiveBitrate(settings);
+      const rate = limitedRate(settings.stream_bitrate, adaptive);
+      if (rate > 0 && rate < settings.stream_bitrate) {{
+        settings = {{ ...settings, stream_bitrate: rate, stream_bitrate_auto: false }};
+      }}
+      return {{ settings, adaptive }};
+    }};
+    function configuredRate() {{
+      return presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
+    }}
+    function streamRate(app) {{
+      const launched = launchRates.get(app?.streamView);
+      if (launched) return launched;
+      const requested = app?._degradeOverrides?.stream_bitrate || app?._lastStreamingSettings?.stream_bitrate || configuredRate() * 1000;
+      return {{ requested, effective: requested, adaptive: adaptiveBitrate(app?._lastStreamingSettings) }};
+    }}
+    function codecName(codec) {{
+      const name = String(codec ?? "").toLowerCase().replace(/^video\//, "").replace(".", "");
+      if (/^(hevc|h265|hev1|hvc1)/.test(name)) return "HEVC";
+      if (/^(av1|av01)/.test(name)) return "AV1";
+      if (/^(h264|avc)/.test(name)) return "H.264";
+      if (/^vp[89]$/.test(name)) return name.toUpperCase();
+      return null;
+    }}
     function refreshStreamStatusBadge(app = window.__HOMELOOK_APP__) {{
-      const settings = app?._lastStreamingSettings;
-      const liveCodec = app?.streamView?.videoCodec;
-      const codec = (liveCodec && liveCodec !== "auto" ? liveCodec : settings?.video_codec)
-        ?? draftStreamSettings.video_codec;
-      const normalized = String(codec ?? "").toLowerCase().replace(/^video\//, "").replace(".", "");
-      let codecLabel = "自动";
-      if (/^(hevc|h265|hev1|hvc1)/.test(normalized)) codecLabel = "HEVC";
-      else if (/^(av1|av01)/.test(normalized)) codecLabel = "AV1";
-      else if (/^(h264|avc)/.test(normalized)) codecLabel = "H.264";
-      const bitrate = settings?.stream_bitrate > 0
-        ? settings.stream_bitrate / 1000
-        : presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
-      const bitrateLabel = settings?.stream_bitrate_auto === true ? "动态" : `CBR ${{clampBitrate(bitrate)}}M`;
-      const status = `${{codecLabel}} · ${{bitrateLabel}}`;
-      if (streamStatus.textContent === status) return;
-      streamStatus.textContent = status;
-      hostButton.title = `${{hostName}} · 串流设置 · ${{status}}`;
+      const view = app?.streamView;
+      const live = hasLiveFrame && view && (codecName(sampleView === view && mediaStats?.codec) || codecName(view.videoCodec));
+      const configured = codecName(draftStreamSettings.video_codec) || "自动";
+      const codec = live ? "实况 " + live : "配置 " + configured;
+      const path = connectionPath();
+      const pathLabel = path === "relay" ? "中继" : path === "direct" ? "直连" : "路径未知";
+      const {{ requested, effective }} = streamRate(app);
+      const rate = effective / 1000 + "M";
+      const bitrate = effective < requested
+        ? (path === "relay" ? "中继自适应 " : pathLabel + " · 弱网自适应 ") + rate
+        : pathLabel + " · " + (app?._lastStreamingSettings?.stream_bitrate_auto ? "动态" : "CBR " + rate);
+      const status = codec + " · " + bitrate;
+      if (streamStatus.textContent !== status) streamStatus.textContent = status;
+      hostButton.title = hostName + " · 串流设置 · " + status + "（配置 " + configured + " · CBR " + configuredRate() + "M）";
+    }}
+    function readMediaStats(report, sample) {{
+      let pair, selected, inbound;
+      report.forEach(stat => {{
+        if (stat.type === "transport" && stat.selectedCandidatePairId) selected = report.get(stat.selectedCandidatePairId);
+        if (stat.type === "candidate-pair" && (stat.selected || (stat.nominated && stat.state === "succeeded"))) pair = stat;
+        if (stat.type === "inbound-rtp" && (stat.kind ?? stat.mediaType) === "video" && !stat.isRemote
+            && (!inbound || stat.bytesReceived > inbound.bytesReceived)) inbound = stat;
+      }});
+      pair = selected || pair;
+      if (pair) {{
+        const local = report.get(pair.localCandidateId);
+        const remote = report.get(pair.remoteCandidateId);
+        const types = [local?.candidateType, remote?.candidateType];
+        const address = remote?.address ?? remote?.ip;
+        // The injected loopback ICE candidate can itself be carried over an EasyTier relay.
+        if (types.includes("relay")) icePath = "relay";
+        else if (types.every(t => ["host", "srflx", "prflx"].includes(t))) {{
+          icePath = ctx.tunnel && (!address || address === "127.0.0.1" || address === "::1") ? null : "direct";
+        }}
+      }}
+      let loss;
+      if (inbound) {{
+        sample.codec = report.get(inbound.codecId)?.mimeType;
+        const prev = sample.previous;
+        if (prev && prev.id === inbound.id) {{
+          const received = inbound.packetsReceived - prev.packetsReceived;
+          const lost = Math.max(0, inbound.packetsLost - prev.packetsLost);
+          if (received >= 0 && received + lost > 0) loss = lost / (received + lost);
+        }}
+        sample.previous = inbound;
+      }}
+      return {{ rtt: pair?.currentRoundTripTime * 1000, loss }};
+    }}
+    function observeQuality(rtt, loss) {{
+      if (!Number.isFinite(rtt) && !Number.isFinite(loss)) return;
+      const poor = rtt >= 180 || loss >= 0.05;
+      badSamples = poor ? badSamples + 1 : 0;
+      goodSamples = !poor && !(rtt > 120 || loss > 0.02) ? goodSamples + 1 : 0;
+      if (badSamples >= 3) congested = true;
+      if (goodSamples >= 5) congested = false;
+    }}
+    async function sampleNetwork(app, view, now) {{
+      const pc = view.webrtc?.pc ?? view.pc;
+      if (view !== sampleView || mediaStats?.pc !== pc) {{
+        sampleView = view;
+        mediaStats = {{ pc }};
+        nextSample = 0;
+        if (!pc) icePath = null;
+      }}
+      if (now < nextSample || mediaStats.pending) return;
+      nextSample = now + 2000;
+      const sample = mediaStats;
+      sample.pending = true;
+      const current = () => sample === mediaStats && view === app.streamView && hasLiveFrame && !closingSent && !reconnect;
+      try {{
+        let tunnelStats;
+        if (ctx.tunnel && now >= nextRouteCheck) {{
+          nextRouteCheck = now + 6000;
+          const status = await postWindowAction("tunnel_status");
+          if (!current()) return;
+          if (status?.tunnelDown) return beginReconnect(app, 3, Date.now());
+          if (status?.route) {{
+            route = status.route;
+            const loss = String(route.loss);
+            tunnelStats = {{ rtt: parseFloat(route.rttMs), loss: parseFloat(loss) / (loss.endsWith("%") ? 100 : 1) }};
+          }}
+        }}
+        let media;
+        if (pc?.getStats) {{
+          let report;
+          try {{ report = await pc.getStats(); }} catch (_) {{}}
+          if (!current()) return;
+          if (report) media = readMediaStats(report, sample);
+        }}
+        observeQuality(Number.isFinite(media?.rtt) ? media.rtt : tunnelStats?.rtt, media?.loss ?? tunnelStats?.loss);
+        refreshStreamStatusBadge(app);
+        const {{ requested, effective, adaptive }} = streamRate(app);
+        const target = limitedRate(requested, adaptive);
+        if (sample.rateTarget !== target) {{
+          sample.rateTarget = target;
+          sample.rateFailures = sample.retryAt = 0;
+        }}
+        if (target === effective || !canSwitch(app) || vddBusy() || openingSplit
+            || typeof app._relaunchTransport !== "function" || now < sample.retryAt || sample.rateFailures > 3) return;
+        // sample.pending serializes launches. Retry an unchanged view after 2, 4 and 8 seconds.
+        try {{
+          await app._relaunchTransport(app._transportIndex || 0);
+        }} catch (_) {{}}
+        if (current()) {{
+          sample.rateFailures++;
+          if (sample.rateFailures > 3) showToast("网络码率调整失败");
+          else sample.retryAt = Date.now() + 2000 * 2 ** (sample.rateFailures - 1);
+        }}
+      }} finally {{
+        sample.pending = false;
+      }}
     }}
     function applyDisplayScale(mode) {{
       displayScale = mode === "fill" ? "fill" : "contain";
@@ -1498,13 +1806,15 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         return;
       }}
 
-      const settings = {{ ...app._lastStreamingSettings, ...res.moonlight, others_off: wantsOthersOff() }};
+      const settings = {{ ...app._lastStreamingSettings, ...res.moonlight,
+        quality_preset: draftStreamSettings.quality_preset, others_off: wantsOthersOff() }};
       if (typeof window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ === "function") {{
         try {{
           await window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(settings, app._lastStreamHost, app);
         }} catch (_) {{}}
       }}
-      const downgradeNotice = settings._hlDowngrades?.join("；");
+      const downgrades = settings._hlDowngrades;
+      pendingDowngrades.clear();
       delete settings._hlDowngrades;
       try {{ localStorage.setItem("mw-streaming-settings", JSON.stringify(settings)); }} catch (_) {{}}
       // Recompute the native launch fields that are normally resolved by launchApp.
@@ -1529,27 +1839,33 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       app._degradeOverrides = null;
       refreshStreamStatusBadge(app);
       if (closingSent || app.state !== "streaming") {{
-        showToast(downgradeNotice || "已保存串流设置", downgradeNotice ? 4500 : undefined);
+        showStreamNotice(downgrades, null, "已保存串流设置");
         return;
       }}
       const index = app._transportIndex || 0;
       const seamless = !isSplitWindow && !splitOpen && !privacyModeActive && app._dualSupported !== false
         && !app._relaunching && !app._standbyView && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
       showToast("正在应用串流参数并重连");
+      const previousView = app.streamView;
       let reconnectFailure;
       try {{
-        const relaunch = seamless ? app._seamlessRelaunch(index) : app._relaunchTransport?.(index);
+        const relaunch = seamless ? app._seamlessRelaunch(index) : app._relaunchTransport(index);
         scheduleTick();
         await relaunch;
-        if (app.state !== "streaming") reconnectFailure = "串流设置已保存，重连未完成";
+        if (app.state !== "streaming" || (!app.streamView && !app._standbyView) || reconnect) {{
+          reconnectFailure = "串流设置已保存，重连未完成";
+        }}
       }} catch (_) {{
         reconnectFailure = "串流设置已保存，重新连接失败";
       }}
       refreshStreamStatusBadge(app);
-      const message = reconnectFailure && downgradeNotice
-        ? `${{reconnectFailure}}（${{downgradeNotice}}）`
-        : reconnectFailure || downgradeNotice || "已应用";
-      showToast(message, downgradeNotice ? 4500 : undefined);
+      const target = app._standbyView || app.streamView;
+      if (!reconnectFailure && target !== previousView) {{
+        pendingApply = {{ target, downgrades, deadline: Date.now() + firstFrameWait }};
+        scheduleTick(0);
+      }} else {{
+        showStreamNotice(downgrades, reconnectFailure, "已应用");
+      }}
     }};
 
     refreshPrivacyButton();
@@ -1635,35 +1951,89 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
     }}
 
+    function attemptCurrent(attempt) {{
+      return attempt && reconnect?.attempt === attempt && !closingSent
+        && !attempt.failed && Date.now() < attempt.deadline;
+    }}
+    function mayStartView(source) {{
+      if (closingSent || retiredViews.has(source)) return false;
+      if (!reconnect) return true;
+      const attempt = reconnect.attempt;
+      return attemptCurrent(attempt) && attempt.launched && source !== ignoredView
+        && (!viewAttempts.has(source) || viewAttempts.get(source) === attempt.id);
+    }}
+    function bindView(view, source) {{
+      if (!view || !mayStartView(view)) return false;
+      const attempt = reconnect?.attempt;
+      const id = viewAttempts.get(view) ?? viewAttempts.get(source) ?? attempt?.id ?? 0;
+      viewAttempts.set(view, id);
+      attempt?.views.add(view);
+      if (launchRates.has(source)) launchRates.set(view, launchRates.get(source));
+      return true;
+    }}
+
+    // MoonlightWeb's async methods keep their receiver across awaits.
+    function guardedReceiver(app, epoch) {{
+      const isCurrent = () => !closingSent && epoch === launchEpoch;
+      return new Proxy(app, {{
+        get(target, key, receiver) {{
+          if (key === "_homeLookMayQuitAbortedLaunch") return epoch === lastLaunchEpoch;
+          if (!isCurrent()) {{
+            if (key === "_startupAborted") return true;
+            if (key === "streamView" || key === "hostListView") return null;
+          }}
+          const value = Reflect.get(target, key, receiver);
+          if (typeof value !== "function") return value;
+          return (...args) => {{
+            if (isCurrent()) return value.apply(receiver, args);
+          }};
+        }},
+        set(target, key, value) {{
+          if (!isCurrent()) return true;
+          if (key === "streamView" && value && !bindView(value)) return true;
+          return Reflect.set(target, key, value);
+        }}
+      }});
+    }}
     function installLaunchGuards(app) {{
       if (guardedApps.has(app)) return;
       guardedApps.add(app);
 
-      // MoonlightWeb's async methods keep their receiver across awaits.
-      function guardedReceiver(isCurrent, epoch) {{
-        return new Proxy(app, {{
-          get(target, key, receiver) {{
-            if (key === "_homeLookMayQuitAbortedLaunch") return epoch === lastLaunchEpoch;
-            if (!isCurrent()) {{
-              if (key === "_startupAborted") return true;
-              if (key === "streamView" || key === "hostListView") return null;
-            }}
-            const value = Reflect.get(target, key, receiver);
-            if (typeof value !== "function") return value;
-            return (...args) => {{
-              if (isCurrent()) return value.apply(receiver, args);
-            }};
-          }},
-          set(target, key, value) {{
-            return !isCurrent() || Reflect.set(target, key, value);
-          }}
-        }});
-      }}
-
       const startView = app._startStreamView;
+      const createView = app._createStreamView;
+      if (typeof createView === "function") {{
+        app._createStreamView = function(result, ...args) {{
+          if (!mayStartView(result)) return null;
+          const view = createView.call(this, result, ...args);
+          bindView(view, result);
+          return view;
+        }};
+      }}
+      const transportFailed = app._onTransportFailed;
+      if (typeof transportFailed === "function") {{
+        app._onTransportFailed = function(reason) {{
+          // A recovery owns its own retry budget, including failures reported asynchronously.
+          if (!reconnect) return transportFailed.call(this, reason);
+          if (["certificate_changed", "key_refused", "host_key_missing", "reconnect_refused"].includes(reason)) {{
+            return void disconnect("远端拒绝重连");
+          }}
+          if (reconnect.attempt) reconnect.attempt.failed = true;
+        }};
+      }}
+      const linkLost = app._onLiveLinkLost;
+      if (typeof linkLost === "function") {{
+        app._onLiveLinkLost = function(view) {{
+          if (!everStreamed || switchingScreen) return linkLost.call(this, view);
+          if (view === app.streamView && !view._takenOver && !view._manualQuitting && !app._relaunching) {{
+            beginReconnect(app, view.webrtc?.pc ? 1 : 2, Date.now());
+          }}
+        }};
+      }}
       if (typeof startView === "function") {{
         app._startStreamView = function(...args) {{
+          if (!mayStartView(args[0])) return;
           const result = startView.apply(this, args);
+          bindView(this.streamView, args[0]);
           startedViewEpoch = launchEpoch;
           return result;
         }};
@@ -1671,12 +2041,13 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const launch = app.launchApp;
       if (typeof launch === "function") {{
         app.launchApp = function(...args) {{
+          if (closingSent || (reconnect && !reconnect.attempt?.launched)) return;
           if (app.state === "launching" || app.state === "streaming") {{
             return launch.apply(this, args);
           }}
           const epoch = ++launchEpoch;
           lastLaunchEpoch = epoch;
-          return launch.apply(guardedReceiver(() => epoch === launchEpoch, epoch), args);
+          return launch.apply(guardedReceiver(app, epoch), args);
         }};
       }}
       const relaunch = app._doRelaunchTransport;
@@ -1688,7 +2059,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
             relaunchStartedAt = Date.now();
             viewGapStartedAt = Date.now();
           }}
-          const result = await relaunch.apply(guardedReceiver(isCurrent, epoch), args);
+          const result = await relaunch.apply(guardedReceiver(app, epoch), args);
           if (isCurrent() && app.state === "streaming" && app.streamView) startedViewEpoch = epoch;
           return isCurrent() ? result : null;
         }};
@@ -1699,7 +2070,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           if (isSplitWindow || splitOpen || openingSplit || privacyModeActive) {{
             return app._relaunchTransport?.(index);
           }}
-          return seamless.call(this, index);
+          return seamless.call(guardedReceiver(app, launchEpoch), index);
         }};
       }}
       const screenChanged = app._onClientScreenChanged;
@@ -1724,14 +2095,15 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const view = app.streamView;
       const wasIgnored = view === ignoredView;
       ignoredView = view || ignoredView;
-      ++launchEpoch;
+      const epoch = ++launchEpoch;
       app._relaunching = false;
       try {{
         if (view && !wasIgnored) await view.quit?.({{ silent: true }});
       }} catch (_) {{}}
+      if (epoch !== launchEpoch || closingSent) return;
       if (!view || wasIgnored || app.state === "launching" || app.state === "streaming") {{
         try {{
-          await app._abortStreamStartup?.();
+          await guardedReceiver(app, epoch)._abortStreamStartup?.();
         }} catch (_) {{}}
       }}
     }}
@@ -1767,13 +2139,16 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
       reconnectViewCount = 0;
-      showVeil("正在开启桌面画面", display.label, false);
+      if (!reconnect) showVeil("正在开启桌面画面", display.label, false);
       if (liveEl) liveEl.click();
       else void app.launchApp(host, model);
       return true;
     }}
 
     function recoverDisplay(app, now) {{
+      if (everStreamed && !switchingScreen && !vddBusy() && !fallbackAttemptAt) {{
+        return beginReconnect(app, 2, now);
+      }}
       if (isSplitWindow) {{
         stopWatchdog();
         showVeil("无法建立分屏画面", "请检查网络后重试", true);
@@ -1853,7 +2228,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     }}
 
     function canSwitch(app) {{
-      return app?.state === "streaming" && !closingSent && !switchingScreen && !pendingSwitch
+      return app?.state === "streaming" && !closingSent && !reconnect && !pendingApply && !switchingScreen && !pendingSwitch
         && !privacyChanging && !applyButton.disabled
         && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }}
@@ -1923,7 +2298,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const width = evenClamped(window.innerWidth, 1280, 3840);
       const height = evenClamped(window.innerHeight, 720, 2400);
       const streamFps = Number(app._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
-      const fps = Math.max(30, Math.min(120, Math.round(streamFps)));
+      const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
       try {{
         transition.requested = true;
         const result = await postWindowAction(`vdd_enter:${{width}}x${{height}}@${{fps}}`);
@@ -1966,14 +2341,14 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (vddState !== "off") void releaseVirtualDisplay();
     }}
 
-    setVddState("off");
+    setVddState(vddState);
     vddButton.onclick = () => {{
       const app = window.__HOMELOOK_APP__;
       if (vddState === "active") return exitVirtualDisplay(app);
       return enterVirtualDisplay(app);
     }};
-    window.addEventListener("pagehide", disconnectVirtualDisplay);
-    window.addEventListener("beforeunload", disconnectVirtualDisplay);
+    window.addEventListener("pagehide", unloadStream);
+    window.addEventListener("beforeunload", unloadStream);
 
     async function switchDisplay() {{
       const app = window.__HOMELOOK_APP__;
@@ -1997,6 +2372,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       openingSplit = true;
       try {{
         await refreshSplitStatus();
+        if (!canSwitch(app)) return;
         const activeCard = cachedDisplays[currentDisplayIdx];
         const nextPhysicals = physicalDisplaysOf();
         const display = (splitOpen && nextPhysicals.find(card => card.id === splitDisplayId))
@@ -2126,7 +2502,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       showToast(unverified ? "物理屏隐私遮罩未确认，正在重新保护" : "物理屏隐私保护已恢复");
     }}
     function applyWindowState(state) {{
-      if (!state?.ok) return;
+      if (closingSent || !state?.ok) return;
       if (typeof state.controllerMonitors === "number") {{
         ctx.controllerMonitors = state.controllerMonitors;
         refreshScreenButton();
@@ -2150,6 +2526,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       if (request === windowStateRequest) applyWindowState(res);
     }}
     function onViewportResize() {{
+      if (closingSent) return;
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {{
         if (ctx.controllerOs === "macos" && (window.__HOMELOOK_APP__?.state === "streaming"
@@ -2176,13 +2553,42 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
     miniButton.onclick = () => toggleWindowMode("toggle_mini");
     fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
 
-    document.getElementById("hl-cap-quit").onclick = async () => {{
+    function cancelLaunchWork() {{
       switchingScreen = false;
-      everStreamed = true;
       closingSent = true;
-      disconnectVirtualDisplay();
+      ++clientPrivacySeq;
+      ++launchEpoch;
+      pendingSwitch = pendingApply = null;
+      reconnect = null;
       stopWatchdog();
-      showVeil("正在断开连接", "", false);
+      clearTimeout(resizeTimer);
+      for (const timer of viewportTimers) clearTimeout(timer);
+      disconnectVirtualDisplay();
+    }}
+    function unloadStream() {{
+      if (closingSent) return;
+      const app = window.__HOMELOOK_APP__;
+      const attempt = reconnect?.attempt;
+      const starting = app?.state === "launching" || app?._relaunching || app?._standbyLaunching
+        || (app?.state === "streaming" && !hasLiveFrame);
+      cancelLaunchWork();
+      if (attempt) discardAttempt(app, attempt);
+      if (starting) {{
+        try {{ Promise.resolve(app._abortStreamStartup?.()).catch(() => {{}}); }} catch (_) {{}}
+      }}
+    }}
+    async function closeRemoteWindow() {{
+      const result = await postWindowAction("close", {{}}, true);
+      if (result?.ok) return;
+      retryButton.hidden = true;
+      closeButton.onclick = closeRemoteWindow;
+      closeButton.textContent = "重试关闭";
+      showVeil("窗口未能自动关闭", "请重试或手动关闭窗口", true);
+    }}
+    async function disconnect(reason = "正在断开连接") {{
+      if (closingSent) return;
+      cancelLaunchWork();
+      showVeil(reason, "", false);
       const app = window.__HOMELOOK_APP__;
       const sv = app && app.streamView;
       try {{
@@ -2195,15 +2601,194 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           }}
         }}
       }} catch (_) {{}}
-      await postWindowAction("close");
-    }};
+      await closeRemoteWindow();
+    }}
+    document.getElementById("hl-cap-quit").onclick = () => disconnect();
 
     let tickTimer;
     let watchdogStopped = false;
-    let hasLiveFrame = false;
+    let frameAcknowledged = isSplitWindow;
+    let reportingFrame = false;
+    let connectedView = null;
+    let mutedSince = 0;
+    function dropLevel(view, now) {{
+      const transport = view?.webrtc;
+      const pc = transport?.pc ?? view?.pc;
+      const usesSocket = !pc || transport?._wssMode || transport?._wsFallback;
+      if (transport?.ws?.readyState >= 2 || (usesSocket && transport?.signalingWs?.readyState >= 2)) return 2;
+      if (view?.connected === false && (view._everConnected || connectedView === view)) return pc ? 1 : 2;
+      const broken = state => ["failed", "disconnected", "closed"].includes(state);
+      if (broken(pc?.connectionState) || broken(pc?.iceConnectionState)) return 1;
+      const track = view?.videoEl?.srcObject?.getVideoTracks?.()[0]
+        ?? pc?.getReceivers?.().find(receiver => receiver.track?.kind === "video")?.track;
+      if (view?.videoEl?.ended || track?.readyState === "ended") return 1;
+      if (!track?.muted || view !== activeViewRef) mutedSince = 0;
+      else if (!mutedSince) mutedSince = now;
+      return mutedSince && now - mutedSince >= 3000 ? 1 : 0;
+    }}
+    const tunnelDelays = [1000, 2000, 4000, 8000];
+    function showRecovery() {{
+      const {{ level, tries, attempt }} = reconnect;
+      const title = ["", "正在恢复视频画面...", "正在重连远程桌面...", "正在重连隧道..."][level];
+      const limit = level === 3 ? tunnelDelays.length : 2;
+      showVeil(title, hostName + " · " + (tries + (attempt ? 0 : 1)) + "/" + limit, true);
+      document.getElementById("hl-veil-spinner").style.display = "block";
+      retryButton.hidden = level !== 3;
+      retryButton.disabled = Boolean(attempt);
+      retryButton.textContent = "立即重连";
+      closeButton.textContent = "断开";
+    }}
+    function beginReconnect(app, level, now) {{
+      if (reconnect || closingSent || watchdogStopped) return;
+      if (level === 1 && typeof app._relaunchTransport !== "function") level = 2;
+      ++launchEpoch;
+      hasLiveFrame = false;
+      ignoredView = app.streamView || activeViewRef;
+      reconnect = {{
+        level, tries: 0, at: now + (level === 3 ? tunnelDelays[0] : 0),
+        displayId: cachedDisplays[currentDisplayIdx]?.id ?? targetDisplayId,
+        privacyRequired: privacyModeActive || defaultPrivacyMode || privacyChanging,
+      }};
+      closeButton.onclick = () => disconnect();
+      retryButton.onclick = () => {{
+        if (!reconnect || reconnect.attempt) return;
+        reconnect.at = Date.now();
+        scheduleTick(0);
+      }};
+      showRecovery();
+      scheduleTick(0);
+    }}
+    async function launchReconnect(app, state, attempt, cards, display) {{
+      attempt.starting = true;
+      const current = () => attemptCurrent(attempt);
+      try {{
+        // The handshake can outlive the host's curtain. Confirm it again for every launch.
+        if (state.privacyRequired || privacyModeActive) {{
+          if (privacyChanging || !await setPrivacyCurtain(app, true, current)) {{
+            attempt.failed = true;
+            return;
+          }}
+        }}
+        if (!current()) return;
+        attempt.launched = true;
+        attempt.deadline = Date.now() + 12000;
+        if (state.level === 1) {{
+          await guardedReceiver(app, launchEpoch)._relaunchTransport(app._transportIndex || 0);
+          if (current() && viewAttempts.get(app.streamView) !== attempt.id) attempt.failed = true;
+        }} else if (!launchDisplay(app, cards, display, Date.now())) {{
+          attempt.failed = true;
+        }}
+      }} catch (_) {{
+        if (current()) attempt.failed = true;
+      }}
+    }}
+    async function attemptReconnect(app, state, attempt) {{
+      if (state.level === 1) return launchReconnect(app, state, attempt);
+      try {{
+        const response = await postWindowAction("reprobe_handshake");
+        if (!attemptCurrent(attempt)) return;
+        if (response?.refused) return disconnect("远程身份验证失败，已断开");
+        if (!response?.ok) {{
+          attempt.failed = true;
+          return;
+        }}
+        if (response.safePin) {{
+          safePin = response.safePin;
+          pinSubmitted = false;
+        }}
+        if (app.state === "streaming" || app.state === "launching") await stopStream(app);
+        if (attemptCurrent(attempt)) attempt.ready = true;
+      }} catch (_) {{
+        if (attemptCurrent(attempt)) attempt.failed = true;
+      }}
+    }}
+    function discardAttempt(app, attempt) {{
+      ++launchEpoch;
+      attempt.failed = true;
+      pendingDowngrades.clear();
+      cancelFrameProbe();
+      app._relaunching = false;
+      if (attempt.launched && app.streamView && app.streamView !== ignoredView) {{
+        attempt.views.add(app.streamView);
+      }}
+      for (const view of attempt.views) {{
+        retiredViews.add(view);
+        if (app.streamView === view) app.streamView = null;
+        if (app._standbyView === view) app._standbyView = null;
+        try {{
+          const stopped = view.quit ? view.quit({{ silent: true }}) : view.destroy?.();
+          Promise.resolve(stopped).catch(() => {{}});
+        }} catch (_) {{}}
+      }}
+      if (!closingSent && attempt.launched && app.state === "launching") {{
+        try {{ Promise.resolve(guardedReceiver(app, launchEpoch)._abortStreamStartup?.()).catch(() => {{}}); }} catch (_) {{}}
+      }}
+    }}
+    function advanceReconnect(app, now, inDisplayList) {{
+      const state = reconnect;
+      const attempt = state.attempt;
+      if (attempt) {{
+        if (attemptCurrent(attempt) && attempt.ready && inDisplayList && !attempt.starting) {{
+          const cards = queryDisplayCards(app);
+          const display = cards.find(card => card.id === state.displayId);
+          if (display) void launchReconnect(app, state, attempt, cards, display);
+        }} else if (attempt.launched && inDisplayList) attempt.failed = true;
+        if (!attempt.failed && now < attempt.deadline) return;
+        state.attempt = null;
+        discardAttempt(app, attempt);
+        if (state.level === 3 && state.tries >= tunnelDelays.length) {{
+          return void disconnect("重连失败，正在断开");
+        }}
+        if (state.level < 3 && (state.tries >= 2 || (state.level === 1 && !app.streamView && inDisplayList))) {{
+          state.level++;
+          state.tries = 0;
+        }}
+        state.at = now + (state.level === 3 ? tunnelDelays[state.tries] : 350);
+        showRecovery();
+      }}
+      if (now < state.at) return;
+      state.tries++;
+      ignoredView = app.streamView || ignoredView;
+      state.attempt = {{ id: ++nextAttemptId, views: new Set(), deadline: now + 12000 }};
+      showRecovery();
+      void attemptReconnect(app, state, state.attempt);
+    }}
+    function finishReconnect() {{
+      reconnect = null;
+      retryButton.hidden = retryButton.disabled = false;
+      retryButton.textContent = "重试";
+      retryButton.onclick = () => location.reload();
+      closeButton.textContent = "关闭";
+      closeButton.onclick = closeRemoteWindow;
+    }}
+    let frameProbe = null;
+    function cancelFrameProbe() {{
+      const probe = frameProbe;
+      frameProbe = null;
+      if (probe && !probe.rendered) probe.video.cancelVideoFrameCallback?.(probe.handle);
+    }}
+    function hasRenderedFrame(view) {{
+      const video = view?.videoEl;
+      if (frameProbe && (frameProbe.view !== view || frameProbe.video !== video || view?._firstFrameRendered)) {{
+        cancelFrameProbe();
+      }}
+      if (view?._firstFrameRendered === true) return true;
+      if (typeof video?.requestVideoFrameCallback !== "function") return false;
+      if (!frameProbe) {{
+        const probe = frameProbe = {{ view, video, rendered: false }};
+        probe.handle = video.requestVideoFrameCallback(() => {{
+          if (frameProbe !== probe || closingSent || view.videoEl !== video
+              || window.__HOMELOOK_APP__?.streamView !== view) return;
+          probe.rendered = true;
+          scheduleTick(0);
+        }});
+      }}
+      return frameProbe.rendered;
+    }}
     function stopWatchdog() {{
       watchdogStopped = true;
       clearTimeout(tickTimer);
+      cancelFrameProbe();
     }}
     function scheduleTick(delay) {{
       clearTimeout(tickTimer);
@@ -2228,9 +2813,8 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt;
       const view = app?.streamView;
       refreshPermissionBanner(app);
-      refreshStreamStatusBadge(app);
       if (app) installLaunchGuards(app);
-      if (privacyModeActive && !privacyChanging && !streamEndedInDisplayList && now >= nextPrivacyPoll) {{
+      if (privacyModeActive && !privacyChanging && !reconnect && !streamEndedInDisplayList && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
         const privacySeq = clientPrivacySeq;
         const windowRequest = windowStateRequest;
@@ -2273,15 +2857,27 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         }}
         pendingSwitch = null;
       }}
-      const video = view?.videoEl;
-      const canvas = view?.canvas ?? view?.el?.querySelector?.("canvas");
-      const frameReady = view?._firstFrameRendered === true
-        || (video?.readyState >= 2 && !video.paused && !video.ended && video.videoWidth > 0)
-        || (view?._firstFrameRendered == null && !video && canvas?.width > 0 && canvas.height > 0
-          && (!switchingScreen || startedViewEpoch === launchEpoch));
-      hasLiveFrame = isStreaming && queuedDisplayId === null && view
-        && (view !== ignoredView || startedViewEpoch === launchEpoch) && !app._relaunching && frameReady;
+      const dropped = view ? dropLevel(view, now) : 0;
+      if (view?.connected === true) connectedView = view;
+      // Metadata and buffered video don't prove that this launch presented a frame.
+      const attempt = reconnect?.attempt;
+      const eligible = isStreaming && queuedDisplayId === null && view && !dropped && !retiredViews.has(view)
+        && (view !== ignoredView || (!reconnect && startedViewEpoch === launchEpoch))
+        && (!reconnect || (attemptCurrent(attempt) && attempt.launched && viewAttempts.get(view) === attempt.id))
+        && !app._relaunching;
+      hasLiveFrame = hasRenderedFrame(eligible ? view : null);
+      refreshStreamStatusBadge(app);
+      settleApply(app, view);
       if (hasLiveFrame) {{
+        if (reconnect) finishReconnect();
+        if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
+        if (!frameAcknowledged && !reportingFrame) {{
+          reportingFrame = true;
+          void postWindowAction("first_frame").then(result => {{
+            frameAcknowledged = result?.ok === true;
+            reportingFrame = false;
+          }});
+        }}
         everStreamed = true;
         switchingScreen = false;
         fallbackAttemptAt = 0;
@@ -2290,6 +2886,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         streamViewEnteredAt = now;
         viewConnectedAt = viewGapStartedAt = relaunchStartedAt = reconnectViewCount = 0;
         hideVeil();
+        void sampleNetwork(app, view, now);
         if (vddTransition?.displayId && vddTransition.displayId === cachedDisplays[currentDisplayIdx]?.id
             && view !== vddTransition.view) {{
           if (vddState === "entering") {{
@@ -2306,7 +2903,7 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
 
       const input = document.getElementById("login-pin-input");
       const btn = document.getElementById("btn-login-unlock");
-      if (safePin && !pinSubmitted && input && btn && !input.disabled) {{
+      if (safePin && !pinSubmitted && input && btn && !input.disabled && (!reconnect || reconnect.attempt?.ready)) {{
         input.value = safePin;
         input.dispatchEvent(new Event("input", {{ bubbles: true }}));
         input.dispatchEvent(new Event("change", {{ bubbles: true }}));
@@ -2314,6 +2911,18 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
           btn.click();
           pinSubmitted = true;
         }}
+      }}
+      if (reconnect) {{
+        advanceReconnect(app, now, inDisplayList);
+        return;
+      }}
+      if (everStreamed && !switchingScreen && !fallbackAttemptAt && !pendingSwitch && !app?._relaunching) {{
+        if (activeViewRef?._takenOver || (streamEndedInDisplayList && activeViewRef?._manualQuitting)) {{
+          return void disconnect("远控已结束");
+        }}
+        if (streamEndedInDisplayList || app?.state === "login") return beginReconnect(app, 2, now);
+        if (isStreaming && dropped) return beginReconnect(app, dropped, now);
+        if (isStreaming && !view && !relaunchStartedAt) return beginReconnect(app, 2, now);
       }}
       if (queuedDisplayId !== null) {{
         if (inDisplayList && !stoppingStream) {{
@@ -2351,16 +2960,6 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
       }}
 
       if (inDisplayList) {{
-        if (streamEndedInDisplayList) {{
-          if (!closingSent) {{
-            closingSent = true;
-            disconnectVirtualDisplay();
-            stopWatchdog();
-            showVeil("远控已结束", "", false);
-            void postWindowAction("close");
-          }}
-          return;
-        }}
         if (launchAttemptAt) {{
           const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
           if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
@@ -2371,6 +2970,9 @@ fn build_direct_stream_init_js(stream_settings_json: &str, hl_ctx_json: &str) ->
         const cards = queryDisplayCards(app);
         const physicals = physicalDisplaysOf(cards);
         const display = isSplitWindow ? physicals.find(card => card.id === targetDisplayId)
+          : vddState === "active" ? cards.find(card => card.virtual && card.id !== "1000"
+              && vddNamePattern.test(displayNameText(findAppModel(app, card.id), card.label)))
+            || cards.find(card => card.virtual && card.id !== "1000")
           : physicals[0] || (!defaultPrivacyMode && cards[0]);
         if (display && defaultPrivacyMode && !privacyModeActive) {{
           if (!privacyChanging) {{
@@ -2815,6 +3417,7 @@ fn encode_uri_component(value: &str) -> String {
 fn open_split_window(
     app: &AppHandle,
     meta: &SessionProxyMeta,
+    settings: &StreamSettings,
     display_id: &str,
     display_name: &str,
 ) -> Result<WebviewWindow, String> {
@@ -2827,7 +3430,7 @@ fn open_split_window(
         .title(format!("HomeLook 分屏 — {} ({display_name})", meta.hostname))
         .inner_size(1100.0, 720.0)
         .resizable(true)
-        .initialization_script(&meta.init_script(&label))
+        .initialization_script(&meta.init_script(&label, settings))
         .build()
         .map_err(|error| error.to_string())?;
     let state = Arc::downgrade(&meta.session_state);
@@ -2877,16 +3480,31 @@ async fn handle_window_control_action(
     } else {
         1
     };
+    // Snapshot both the draft and Moonlight settings together, outside the session lock.
+    let split_settings = if action == "open_split" {
+        Some(meta.host_state.lock().await.config_snapshot().stream_settings)
+    } else {
+        None
+    };
     let (win, is_split) = {
         let mut manager = meta.session_state.lock().await;
         let Some(SessionHandle {
-            phase: SessionPhase::Active { primary_window, split_windows, failed_split_window, .. },
+            phase: SessionPhase::Active {
+                primary_window, split_windows, failed_split_window, first_frame, tunnel_command, ..
+            },
+            easytier_child,
             ..
         }) = manager.session_mut(&meta.device_id, meta.generation) else {
             return json!({ "ok": false });
         };
         let window = if win_label == primary_window.label() {
             match action {
+                "first_frame" => {
+                    if let Some(ready) = first_frame.take() {
+                        let _ = ready.send(());
+                    }
+                    return json!({ "ok": true });
+                }
                 "split_status" => return json!({ "ok": true, "open": !split_windows.is_empty() }),
                 "open_split" => {
                     if controller_monitors < 2 {
@@ -2908,7 +3526,8 @@ async fn handle_window_control_action(
                     }
                     let name: String = body["display_name"].as_str()
                         .unwrap_or("屏幕").chars().take(128).collect();
-                    return match open_split_window(app, meta, display_id, &name) {
+                    let Some(settings) = split_settings else { return json!({ "ok": false }) };
+                    return match open_split_window(app, meta, &settings, display_id, &name) {
                         Ok(window) => {
                             split_windows.insert(display_id.to_owned(), window);
                             json!({ "ok": true, "reused": false })
@@ -2930,8 +3549,21 @@ async fn handle_window_control_action(
         } else {
             return json!({ "ok": false });
         };
-        if vdd_action && (window.1 || meta.stream_context["virtualDisplayReady"].as_bool() != Some(true)) {
+        if vdd_action && (window.1 || (meta.stream_context["virtualDisplayReady"] != true
+            && (vdd_enter || !meta.vdd_needs_exit.load(Ordering::Acquire)))) {
             return json!({ "ok": false });
+        }
+        if matches!(action, "tunnel_status" | "reprobe_handshake")
+            && !matches!(easytier_child.as_mut().map(Child::try_wait), Some(Ok(None)))
+        {
+            if action == "tunnel_status" {
+                return json!({ "ok": false, "tunnelDown": true });
+            }
+            // Reuse the existing loopback forwards, including the pinned HTTPS proxy.
+            let Ok(child) = tunnel_command.spawn() else {
+                return json!({ "ok": false });
+            };
+            *easytier_child = Some(child);
         }
         // Record the lease request before close_session can tear down the proxy.
         if vdd_enter {
@@ -2952,6 +3584,8 @@ async fn handle_window_control_action(
             }
             result.unwrap_or(Value::Null)
         }
+        "tunnel_status" => json!({ "ok": true, "route": meta.route.read().await }),
+        "reprobe_handshake" => reprobe_handshake(meta).await,
         "window_state" => {
             let status = if !is_split && body["includeCurtain"].as_bool() == Some(true) {
                 send_host_action_json(
@@ -2969,8 +3603,15 @@ async fn handle_window_control_action(
             })
         }
         "close" => {
-            let _ = win.close();
-            serde_json::json!({ "ok": true })
+            let closed = win.close().or_else(|_| win.destroy()).is_ok();
+            if !is_split {
+                // close_session aborts the proxy's client JoinSet, including this handler.
+                // Give session_end an independent task even if no Destroyed event arrives.
+                tokio::spawn(close_session_generation(
+                    Arc::clone(&meta.session_state), meta.device_id.clone(), meta.generation,
+                ));
+            }
+            json!({ "ok": closed })
         }
         "toggle_fullscreen" => {
             let next_fs = !win.is_fullscreen().unwrap_or(false);
@@ -3088,7 +3729,7 @@ fn valid_vdd_enter_action(action: &str) -> bool {
             (min..=max).contains(&value) && (!even || value % 2 == 0)
         })
     };
-    in_range(width, 1280, 3840, true) && in_range(height, 720, 2400, true) && in_range(fps, 30, 120, false)
+    in_range(width, 1280, 3840, true) && in_range(height, 720, 2400, true) && in_range(fps, 30, 240, false)
 }
 
 #[cfg(windows)]
@@ -3724,7 +4365,7 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
     const cap = await hdrClientCapability();
     if (!cap?.ok) {
       streamingSettings.hdr_enabled = false;
-      downgrades.push(cap?.reason || '当前屏幕或解码器不支持 HDR，已回退至 SDR');
+      downgrades.push((cap?.reason ? cap.reason + '，' : '') + '当前屏幕或解码器不支持 HDR，已回退至 SDR');
     }
   }
   if (codecAuto && (streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1')) {
@@ -3753,7 +4394,7 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
     if (compat) streamingSettings.video_codec = compat;
     else {
       streamingSettings.chroma_444_enabled = false;
-      downgrades.push(cap?.reason || '当前编码器或解码器不支持 4:4:4，已回退至 4:2:0');
+      downgrades.push((cap?.reason ? cap.reason + '，' : '') + '当前编码器或解码器不支持 4:4:4，已回退至 4:2:0');
     }
   }
   if (downgrades.length) {
@@ -3977,7 +4618,7 @@ function setup({
       actions.push(data.action);
       if (opts.keepalive) keepaliveActions.push(data.action);
       requests.push(data);
-      return Promise.resolve({ json: async () => onAction?.(data) ?? defaultAction(data) });
+      return Promise.resolve({ json: async () => onAction?.(data, now) ?? defaultAction(data) });
     }
   });
   vm.runInContext(initScript, sandbox);
@@ -4050,6 +4691,7 @@ async function run() {
   wss.connected = true;
   await sim.runTo(76000);
   assert.equal(sim.hidden(), false);
+  assert.ok(!sim.actions.includes("first_frame"));
   wss._firstFrameRendered = true;
   await sim.runTo(76200);
   assert.equal(sim.hidden(), true);
@@ -4057,7 +4699,8 @@ async function run() {
   assert.deepEqual(sim.launches, ["1"]);
   sim.app.state = "app_list";
   await sim.runTo(77400);
-  assert.deepEqual(sim.actions, ["window_state", "close"]);
+  assert.deepEqual(sim.actions, ["window_state", "first_frame", "reprobe_handshake"]);
+  assert.equal(sim.hidden(), false);
 
   const noModels = setup({ state: "host_list", apps: [], hostCards: [...ordinaryApps.slice(0, 3), virtual, physical] });
   await noModels.runTo(300);
@@ -4081,7 +4724,8 @@ async function run() {
   await fallback.runTo(33000);
   assert.equal(fallback.app.state, "streaming");
   assert.deepEqual(fallback.stopped, ["abort"]);
-  fallback.app.streamView.videoEl = { readyState: 2, videoWidth: 1920, paused: false };
+  fallback.app.streamView.videoEl = { readyState: 2, videoWidth: 1920, videoHeight: 1080, paused: false };
+  fallback.app.streamView._firstFrameRendered = true;
   await fallback.runTo(33200);
   assert.equal(fallback.hidden(), true);
 
@@ -4095,7 +4739,7 @@ async function run() {
   await afterLive.runTo(25000);
   assert.deepEqual(afterLive.launches, ["1"]);
   await afterLive.runTo(27000);
-  assert.deepEqual(afterLive.launches, ["1", "3"]);
+  assert.deepEqual(afterLive.launches, ["1", "1"]);
   assert.deepEqual(afterLive.stopped, ["abort"]);
   lateTransport.resolve(afterLive.view("wss", true));
   await stalled;
@@ -4198,13 +4842,16 @@ async function run() {
   assert.equal(fast.elements.get("hl-cap-screen").textContent, "切屏 (1/2)");
   assert.equal(fast.elements.get("hl-cap-privacy").classList.contains("is-active"), true);
 
-  const splitStorage = new Map([["mw-streaming-settings", '{"others_off":true}']]);
+  const splitStorage = new Map([["mw-streaming-settings", '{"others_off":true,"stream_bitrate":60000,"quality_preset":"original"}']]);
   const split = setup({
-    appCards: [...cards, secondPhysical], search: "?hl_display=3&hl_slot=1", storage: splitStorage
+    appCards: [...cards, secondPhysical], search: "?hl_display=3&hl_slot=1", storage: splitStorage,
+    context: { route: "relay", moonlightSettings: customCbrSettings,
+      rawStreamSettings: { quality_preset: "custom", bitrate_mbps: 100 } }
   });
   await split.runTo(300);
   assert.deepEqual(split.launches, ["3"]);
-  assert.equal(splitStorage.get("mw-streaming-settings"), '{"others_off":true}');
+  assert.deepEqual(JSON.parse(splitStorage.get("mw-streaming-settings")),
+    { ...customCbrSettings, others_off: true, quality_preset: "custom" });
   assert.equal(split.elements.get("hl-cap-privacy").hidden, true);
   const quit = [], splitLaunch = [];
   const slot1 = { session_slot: 1, quit_ticket: "second" };
@@ -4228,6 +4875,17 @@ async function run() {
   assert.equal(splitLaunch[0][1].session_slot, 1);
   assert.equal(splitLaunch[0][1].standby, true);
   assert.equal(splitLaunch[0][1].others_off, false);
+  split.elements.get("hl-cap-host").onclick();
+  assert.equal(split.elements.get("hl-sp-quality").value, "custom");
+  assert.equal(split.elements.get("hl-sp-bitrate").value, "100");
+  for (const [request, expected] of [
+    [{ stream_bitrate: 100000, stream_bitrate_auto: false }, 100000],
+    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: false }, 24000],
+    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: true }, 60000],
+  ]) {
+    await backend.launchApp("native", "3", request);
+    assert.equal(splitLaunch.at(-1)[1].stream_bitrate, expected);
+  }
   await backend.launchApp("native", "1");
   assert.deepEqual(split.actions, ["window_state", "split_failed"]);
   assert.equal(split.elements.get("hl-veil-sub").textContent, "被控端当前仅允许单路画面，无法开启分屏");
@@ -4385,6 +5043,7 @@ async function checkCurtainPrivacy() {
   assert.deepEqual(manual.requests, [
     { action: "window_state" },
     { action: "set_privacy_curtain", enabled: true, excludePhysical: false },
+    { action: "first_frame" },
     { action: "window_state", includeCurtain: true },
     { action: "set_privacy_curtain", enabled: false, privacyGen: 1 }
   ]);
@@ -4406,7 +5065,7 @@ async function checkVirtualDisplay() {
   const builtIn = { id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true };
   const gameViewer = { id: 6, name: "GameViewer Virtual Display" };
   const mtt = { id: 7, name: "VDD by MTT", device: { model: "VDD by MTT" } };
-  const enterAction = "vdd_enter:3024x1964@120";
+  const enterAction = "vdd_enter:3024x1964@240";
   const failureToast = "虚拟屏启动超时，已保留物理屏";
   const retryToast = "虚拟屏退出未确认，请点击重试";
   const vddActions = sim => sim.actions.filter(action => action.startsWith("vdd_"));
@@ -4421,7 +5080,7 @@ async function checkVirtualDisplay() {
       launch(app, id) {
         app._lastStreamHost = { uuid: nativeHost };
         app._lastStreamApp = apps.find(model => String(model.id) === id);
-        app._lastStreamingSettings = { stream_fps: 144 };
+        app._lastStreamingSettings = { stream_fps: 240 };
         app._startStreamView({ _firstFrameRendered: true });
       }
     });
@@ -4461,6 +5120,20 @@ async function checkVirtualDisplay() {
   }
 
   let physicalFrameReady = true;
+  const headless = setup({
+    context: { virtualDisplayReady: true, virtualDisplayActive: true, defaultVirtualDisplay: true },
+    appCards: [], hostCards: [], apps: [builtIn, gameViewer, mtt],
+    launch: app => app._startStreamView({ _firstFrameRendered: true })
+  });
+  headless.app._selectedHost = { uuid: nativeHost };
+  await headless.runTo(2500);
+  assert.deepEqual(headless.launches, ["7"]);
+  assert.equal(headless.elements.get("hl-cap-vdd").attributes.get("aria-pressed"), "true");
+  assert.deepEqual(vddActions(headless), []);
+  headless.emit("beforeunload");
+  headless.emit("pagehide");
+  assert.deepEqual(vddActions(headless), ["vdd_exit"]);
+
   const exitReply = deferred();
   let exitAttempts = 0;
   const mac = streaming({
@@ -4547,7 +5220,7 @@ async function checkVirtualDisplay() {
   refused.window.innerHeight = 351;
   void refused.button.onclick();
   await refused.runTo(900);
-  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@120", "vdd_exit"]);
+  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@240", "vdd_exit"]);
   assert.deepEqual(refused.switches, []);
   assert.equal(refused.button.disabled, false);
   assert.equal(refused.button.attributes.get("aria-pressed"), "false");
@@ -4557,7 +5230,7 @@ async function checkVirtualDisplay() {
   await screenButton.onclick();
   assert.deepEqual(refused.switches, [3]);
   refused.emit("pagehide");
-  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@120", "vdd_exit"]);
+  assert.deepEqual(vddActions(refused), ["vdd_enter:3840x720@240", "vdd_exit"]);
 
   const cancelled = streaming();
   await cancelled.runTo(500);
@@ -4651,14 +5324,47 @@ async function checkVirtualDisplay() {
       automatic.app.transition("app_list");
       automatic.app.streamView = null;
       await automatic.runTo(2800);
+      assert.deepEqual(vddActions(automatic), [enterAction]);
+      assert.ok(!automatic.actions.includes("close"));
     } else automatic.emit(disconnect);
     automatic.emit("beforeunload");
     automatic.emit("pagehide");
     assert.deepEqual(vddActions(automatic), [enterAction, "vdd_exit"]);
-    assert.deepEqual(automatic.keepaliveActions, ["vdd_exit"]);
+    assert.deepEqual(automatic.keepaliveActions, disconnect === "quit" ? ["vdd_exit", "close"] : ["vdd_exit"]);
     if (automatic.actions.includes("close")) {
       assert.ok(automatic.actions.indexOf("vdd_exit") < automatic.actions.indexOf("close"));
     }
+  }
+
+  for (const cancel of [false, true]) {
+    const pending = deferred();
+    let probes = 0;
+    const lost = streaming({
+      context: { defaultVirtualDisplay: true },
+      onAction({ action }) {
+        if (action === "reprobe_handshake") {
+          probes++;
+          if (cancel && probes === 3) return pending.promise;
+          return { ok: false };
+        }
+      }
+    });
+    await lost.runTo(1500);
+    lost.app.transition("app_list");
+    lost.app.streamView = null;
+    await lost.runTo(5000);
+    assert.deepEqual(vddActions(lost), [enterAction]);
+    assert.equal(lost.elements.get("hl-veil-title").textContent, "正在重连隧道...");
+    if (cancel) {
+      assert.equal(probes, 3);
+      await lost.elements.get("hl-btn-close").onclick();
+      pending.resolve({ ok: true });
+    }
+    await lost.runTo(40000);
+    assert.equal(probes, cancel ? 3 : 6);
+    assert.deepEqual(vddActions(lost), [enterAction, "vdd_exit"]);
+    assert.ok(lost.actions.indexOf("vdd_exit") < lost.actions.indexOf("close"));
+    assert.deepEqual(lost.launches, ["1"]);
   }
 }
 
@@ -4701,7 +5407,7 @@ async function checkWindowState() {
   assert.equal(split.style.display, "none");
   assert.equal(split.disabled, true);
   await split.onclick();
-  assert.deepEqual(sim.actions, ["window_state"]);
+  assert.deepEqual(sim.actions, ["window_state", "first_frame"]);
   assert.match(sim.elements.get("hl-toast").textContent, /无法开启分屏/);
 
   monitors = 2;
@@ -4709,9 +5415,9 @@ async function checkWindowState() {
   await sim.runTo(650);
   sim.resize();
   await sim.runTo(749);
-  assert.deepEqual(sim.actions, ["window_state"]);
+  assert.deepEqual(sim.actions, ["window_state", "first_frame"]);
   await sim.runTo(750);
-  assert.deepEqual(sim.actions, ["window_state", "window_state"]);
+  assert.deepEqual(sim.actions, ["window_state", "first_frame", "window_state"]);
   assert.equal(split.style.display, "inline-flex");
   assert.equal(split.disabled, false);
   await split.onclick();
@@ -4819,7 +5525,7 @@ async function checkPrivacyAcknowledgement() {
   await dropped.runTo(18000);
   assert.equal(dropped.app.streamView, view);
   assert.deepEqual(dropped.launches, ["1"]);
-  assert.deepEqual(dropped.actions, ["window_state", "set_privacy_curtain", ...Array(3).fill("window_state")]);
+  assert.deepEqual(dropped.actions, ["window_state", "set_privacy_curtain", "first_frame", ...Array(3).fill("window_state")]);
 
   const pendingStatus = deferred();
   const staleStatus = setup({
@@ -4884,7 +5590,7 @@ async function checkStreamSettings() {
       chroma444Codec: (codec, cap) => cap[codec] ? codec : null,
     },
     onAction({ action, settings, scaleMode }) {
-      if (action === "window_state") return { ok: true };
+      if (action === "window_state" || action === "first_frame") return { ok: true };
       if (action === "save_scale_mode") {
         requested.push({ action, scaleMode });
         return { ok: true, scaleMode };
@@ -4910,7 +5616,7 @@ async function checkStreamSettings() {
   sim.app._degradeOverrides = { stream_height: 720 };
   await sim.runTo(300);
   const badge = sim.elements.get("hl-cap-status");
-  assert.equal(badge.textContent, "HEVC · CBR 60M");
+  assert.equal(badge.textContent, "配置 HEVC · 路径未知 · CBR 60M");
   const view = {
     _firstFrameRendered: true, videoEl: media, videoCodec: "video/H.264",
     _computeMediaRect: () => containRect,
@@ -4921,8 +5627,8 @@ async function checkStreamSettings() {
   await sim.runTo(600);
   assert.equal(view._computeMediaRect(media), containRect);
   const host = sim.elements.get("hl-cap-host");
-  assert.equal(badge.textContent, "H.264 · CBR 60M");
-  assert.match(host.title, /H\.264 · CBR 60M/);
+  assert.equal(badge.textContent, "实况 H.264 · 路径未知 · CBR 60M");
+  assert.match(host.title, /实况 H\.264 .*配置 HEVC · CBR 60M/);
   const popover = sim.elements.get("hl-stream-popover");
   const quality = sim.elements.get("hl-sp-quality");
   const bitrate = sim.elements.get("hl-sp-bitrate");
@@ -4972,7 +5678,7 @@ async function checkStreamSettings() {
   assert.equal(requested[2].bitrate_mbps, 100);
   assert.equal(storedSettings().stream_bitrate, 100000);
   assert.equal(storedSettings().stream_bitrate_auto, false);
-  assert.equal(badge.textContent, "H.264 · CBR 100M");
+  assert.equal(badge.textContent, "实况 H.264 · 路径未知 · CBR 100M");
 
   const relaunch = deferred();
   sim.app._seamlessRelaunch = () => relaunch.promise;
@@ -5011,6 +5717,414 @@ async function checkStreamSettings() {
   await sim.window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(autoSettings, sim.app._lastStreamHost, sim.app);
   assert.equal(autoSettings.hdr_enabled, false);
   assert.deepEqual(notices[2], ["当前自动编码不支持 HDR，已回退至 SDR"]);
+
+  // A successful standby /start says nothing about presentation or the granted format.
+  sim.app._seamlessRelaunch = async () => {
+    sim.app._standbyView = { _firstFrameRendered: false, _hdrEnabled: false };
+  };
+  host.onclick();
+  fps.value = "120";
+  await apply.onclick();
+  await sim.runTo(5600);
+  assert.equal(toast.textContent, "正在应用串流参数并重连");
+  sim.app._standbyView = null;
+  await sim.runTo(5800);
+  assert.match(toast.textContent, /重新连接失败.*4:4:4/);
+  host.onclick();
+  fps.value = "144";
+  await apply.onclick();
+  sim.app.streamView = sim.app._standbyView;
+  sim.app._standbyView = null;
+  sim.app.streamView._firstFrameRendered = true;
+  await sim.runTo(6100);
+  assert.match(toast.textContent, /4:4:4.*HDR.*回退至 SDR/);
+}
+
+async function checkFirstFrameAndNotices() {
+  const raw = { ...JSON.parse(defaultContext).rawStreamSettings, hdr: true, chroma_444: true };
+  const sim = setup({ context: { rawStreamSettings: raw } });
+  await sim.runTo(300);
+  const view = sim.view("webrtc-media-udp", true);
+  view.canvas = { width: 1920, height: 1080 };
+  view._hdrEnabled = view._yuv444 = false;
+  sim.app._lastStreamingSettings = { hdr_enabled: true, chroma_444_enabled: true };
+  sim.app._startStreamView(view);
+  await sim.runTo(1000);
+  assert.equal(sim.hidden(), false);
+  let present;
+  view._firstFrameRendered = false;
+  view.videoEl = { readyState: 2, videoWidth: 1920, videoHeight: 1080, paused: false,
+    requestVideoFrameCallback(callback) { present = callback; return 1; } };
+  await sim.runTo(2000);
+  assert.ok(!sim.actions.includes("first_frame"));
+  assert.equal(sim.hidden(), false);
+  const toast = sim.elements.get("hl-toast");
+  assert.equal(toast.hidden, true);
+  await sim.runTo(2101);
+  assert.ok(!sim.actions.includes("first_frame"));
+  present();
+  await sim.runTo(2150);
+  assert.equal(sim.hidden(), true);
+  assert.match(toast.textContent, /HDR.*回退至 SDR.*4:4:4.*回退至 4:2:0/);
+  const notice = toast.textContent;
+  sim.elements.get("hl-cap-host").onclick();
+  sim.elements.get("hl-sp-scale").value = "fill";
+  await sim.elements.get("hl-sp-apply").onclick();
+  assert.equal(toast.textContent, notice);
+  await sim.runTo(6600);
+  assert.equal(toast.hidden, false);
+  await sim.runTo(6601);
+  assert.equal(toast.hidden, true);
+  assert.equal(sim.actions.filter(a => a === "first_frame").length, 1);
+
+  const split = setup({ search: "?hl_display=1&hl_slot=1" });
+  await split.runTo(300);
+  split.app._startStreamView({ _firstFrameRendered: true });
+  await split.runTo(600);
+  assert.equal(split.hidden(), true);
+  assert.ok(!split.actions.includes("first_frame"));
+}
+
+async function checkSmartNetwork() {
+  function network({ path, custom = false, tunnel = false } = {}) {
+    const link = { type: "host", rtt: 0.03, loss: 0, received: 0, lost: 0, path };
+    const rates = [];
+    const pc = {
+      async getStats() {
+        link.received += 100 - link.loss;
+        link.lost += link.loss;
+        return new Map([
+          ["transport", { type: "transport", selectedCandidatePairId: "used" }],
+          ["used", { type: "candidate-pair", currentRoundTripTime: link.rtt, localCandidateId: "l", remoteCandidateId: "r" }],
+          ["unused", { type: "candidate-pair", nominated: true, state: "succeeded", localCandidateId: "turn" }],
+          ["turn", { candidateType: "relay" }],
+          ["l", { candidateType: "host" }],
+          ["r", { candidateType: link.type, address: tunnel ? "127.0.0.1" : "192.168.0.1" }],
+          ["audio", { type: "inbound-rtp", kind: "audio", codecId: "opus" }],
+          ["video", { id: "v", type: "inbound-rtp", mediaType: "video", codecId: "codec",
+            packetsReceived: link.received, packetsLost: link.lost }],
+          ["codec", { type: "codec", mimeType: "video/AV1" }]
+        ]);
+      }
+    };
+    const raw = JSON.parse(defaultContext).rawStreamSettings;
+    if (custom) Object.assign(raw, { quality_preset: "custom", bitrate_mbps: 100 });
+    const backend = {
+      async launchApp(host, id, settings) {
+        rates.push(settings.stream_bitrate);
+        return { status: "streaming" };
+      }
+    };
+    const sim = setup({
+      context: { rawStreamSettings: raw, route: { path }, tunnel },
+      onAction: ({ action }) => action === "tunnel_status" ? { ok: true, route: { path: link.path } } : undefined,
+      launch: app => app._relaunchTransport(0)
+    });
+    sim.configure(backend);
+    sim.app._lastStreamingSettings = { stream_bitrate: custom ? 100000 : 60000, stream_bitrate_auto: false };
+    sim.app._createStreamView = () => ({ _firstFrameRendered: true, videoCodec: "h264", webrtc: { pc } });
+    sim.app._relaunchTransport = async function() {
+      const result = await backend.launchApp("native", "1", this._lastStreamingSettings);
+      this._startStreamView(this._createStreamView(result));
+    };
+    return { ...sim, rates, link, badge: sim.elements.get("hl-cap-status") };
+  }
+
+  const direct = network();
+  await direct.runTo(1000);
+  assert.equal(direct.badge.textContent, "实况 AV1 · 直连 · CBR 60M");
+  assert.deepEqual(direct.rates, [60000]);
+  direct.link.type = "relay";
+  await direct.runTo(4000);
+  assert.deepEqual(direct.rates, [60000, 24000]);
+  assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 24M");
+  assert.match(direct.elements.get("hl-cap-host").title, /配置 HEVC · CBR 60M/);
+  direct.link.type = "srflx";
+  await direct.runTo(8500);
+  assert.deepEqual(direct.rates, [60000, 24000, 60000]);
+
+  const relay = network({ path: "relay", tunnel: true });
+  await relay.runTo(5000);
+  assert.deepEqual(relay.rates, [24000]);
+  assert.equal(relay.app._lastStreamingSettings.stream_bitrate, 60000);
+  assert.match(relay.badge.textContent, /中继自适应 24M/);
+  relay.link.path = "p2p";
+  await relay.runTo(8500);
+  assert.deepEqual(relay.rates, [24000, 60000]);
+  assert.match(relay.badge.textContent, /直连 · CBR 60M/);
+
+  for (const metric of ["loss", "rtt"]) {
+    const weak = network();
+    await weak.runTo(1000);
+    weak.link[metric] = metric === "loss" ? 8 : 0.21;
+    await weak.runTo(5000);
+    assert.deepEqual(weak.rates, [60000]);
+    await weak.runTo(8000);
+    assert.deepEqual(weak.rates, [60000, 24000]);
+    assert.match(weak.badge.textContent, /直连 · 弱网自适应 24M/);
+    weak.link.loss = 0;
+    weak.link.rtt = 0.03;
+    await weak.runTo(20500);
+    assert.deepEqual(weak.rates, [60000, 24000, 60000]);
+  }
+  const custom = network({ path: "relay", custom: true, tunnel: true });
+  custom.link.rtt = 0.4;
+  await custom.runTo(10000);
+  assert.deepEqual(custom.rates, [100000]);
+  assert.match(custom.badge.textContent, /中继 · CBR 100M/);
+
+  const explicitCustom = network({ path: "relay", tunnel: true });
+  explicitCustom.app._lastStreamingSettings.quality_preset = "custom";
+  await explicitCustom.runTo(6000);
+  assert.deepEqual(explicitCustom.rates, [60000]);
+  for (const succeed of [true, false]) {
+    const flaky = network();
+    await flaky.runTo(1000);
+    const relaunch = flaky.app._relaunchTransport;
+    let attempts = 0;
+    flaky.app._relaunchTransport = function() {
+      attempts++;
+      if (attempts === 1) throw Error("temporary failure");
+      if (succeed && attempts === 3) return relaunch.call(this);
+      // A resolved promise can also leave the old view in place.
+    };
+    flaky.link.type = "relay";
+    await flaky.runTo(7000);
+    assert.equal(attempts, 2);
+    await flaky.runTo(40000);
+    assert.equal(attempts, succeed ? 3 : 4);
+    assert.deepEqual(flaky.rates, succeed ? [60000, 24000] : [60000]);
+  }
+}
+
+async function checkReconnect() {
+  const track = { kind: "video", readyState: "live" };
+  const soft = setup();
+  await soft.runTo(300);
+  soft.app._startStreamView({ _firstFrameRendered: true, webrtc: { pc: { getReceivers: () => [{ track }] } } });
+  await soft.runTo(600);
+  let attempts = 0;
+  soft.app._relaunchTransport = () => {
+    if (++attempts === 1) throw Error("dropped");
+    soft.app._startStreamView(soft.view("webrtc-media-udp", true));
+  };
+  track.readyState = "ended";
+  await soft.runTo(3000);
+  assert.equal(attempts, 2);
+  assert.equal(soft.hidden(), false);
+  assert.ok(!soft.actions.includes("reprobe_handshake"));
+  soft.app.streamView._firstFrameRendered = true;
+  await soft.runTo(3500);
+  assert.equal(soft.hidden(), true);
+  assert.deepEqual(soft.actions, ["window_state", "first_frame"]);
+
+  const times = [];
+  let allow = false;
+  const sim = setup({
+    launch: app => app._startStreamView({ _firstFrameRendered: true, webrtc: { pc: { connectionState: "connected" } } }),
+    onAction({ action }, now) {
+      if (action === "reprobe_handshake") {
+        times.push(now);
+        return { ok: allow };
+      }
+    }
+  });
+  await sim.runTo(600);
+  let failed = 0;
+  sim.app._relaunchTransport = async () => { failed++; throw Error("offline"); };
+  sim.app.streamView.webrtc.pc.connectionState = "failed";
+  await sim.runTo(3600);
+  assert.equal(failed, 2);
+  assert.equal(times.length, 2);
+  assert.equal(sim.hidden(), false);
+  assert.equal(sim.elements.get("hl-veil-title").textContent, "正在重连隧道...");
+  const retry = sim.elements.get("hl-btn-retry");
+  assert.equal(retry.textContent, "立即重连");
+  assert.equal(sim.elements.get("hl-btn-close").textContent, "断开");
+  await sim.runTo(7500);
+  assert.equal(times.length, 4);
+  assert.ok(times[2] - times[1] >= 1000 && times[3] - times[2] >= 2000);
+  assert.ok(!sim.actions.includes("close"));
+  allow = true;
+  retry.onclick();
+  await sim.runTo(8200);
+  assert.equal(times.length, 5);
+  assert.equal(sim.hidden(), true);
+  assert.deepEqual(sim.launches, ["1", "1"]);
+  assert.ok(!sim.actions.includes("close"));
+  assert.equal(sim.actions.filter(action => action === "first_frame").length, 1);
+
+  const ws = setup({ launch: app => app._startStreamView({ _firstFrameRendered: true, webrtc: { ws: { readyState: 1 } } }) });
+  await ws.runTo(600);
+  ws.app.streamView.webrtc.ws.readyState = 3;
+  await ws.runTo(2200);
+  assert.deepEqual(ws.actions, ["window_state", "first_frame", "reprobe_handshake"]);
+  assert.deepEqual(ws.launches, ["1", "1"]);
+  assert.equal(ws.hidden(), true);
+
+  const tunnel = setup({
+    context: { tunnel: true },
+    launch(app) { app._startStreamView({ _firstFrameRendered: true }); },
+    onAction({ action }) {
+      if (action === "tunnel_status") return { ok: false, tunnelDown: true };
+      if (action === "reprobe_handshake") return { ok: false };
+    }
+  });
+  await tunnel.runTo(900);
+  assert.equal(tunnel.hidden(), false);
+  assert.equal(tunnel.elements.get("hl-veil-title").textContent, "正在重连隧道...");
+  await tunnel.runTo(2000);
+  assert.deepEqual(tunnel.actions, ["window_state", "first_frame", "tunnel_status", "reprobe_handshake"]);
+  await tunnel.elements.get("hl-btn-close").onclick();
+  await tunnel.runTo(30000);
+  assert.equal(tunnel.actions.at(-1), "close");
+  assert.equal(tunnel.actions.filter(a => a === "reprobe_handshake").length, 1);
+}
+
+async function checkRecoveryGuards() {
+  for (const defaultPrivacyMode of [false, true]) {
+    const confirmation = deferred();
+    let checks = 0, launches = 0;
+    const sim = setup({
+      context: { defaultPrivacyMode, rawStreamSettings: { hdr: true, chroma_444: true } },
+      launch(app) {
+        const supported = ++launches === 1;
+        app._startStreamView({ _firstFrameRendered: true, webrtc: { ws: { readyState: 1 } },
+          _hdrEnabled: supported, _yuv444: supported });
+      },
+      onAction({ action }) {
+        if (action !== "set_privacy_curtain" || ++checks === 1) return;
+        return checks === 2 ? { ok: true, curtainActive: false } : confirmation.promise;
+      }
+    });
+    await sim.runTo(600);
+    if (!defaultPrivacyMode) await sim.elements.get("hl-cap-privacy").onclick();
+    sim.app.streamView.webrtc.ws.readyState = 3;
+    await sim.runTo(3500);
+    assert.equal(checks, 3);
+    assert.deepEqual(sim.launches, ["1"]);
+    assert.equal(sim.hidden(), false);
+    confirmation.resolve({ ok: true, curtainActive: true, privacyGen: 3 });
+    await new Promise(setImmediate);
+    await sim.runTo(4000);
+    assert.deepEqual(sim.launches, ["1", "1"]);
+    assert.equal(sim.hidden(), true);
+    const toast = sim.elements.get("hl-toast");
+    assert.match(toast.textContent, /HDR.*4:4:4/);
+    await sim.runTo(10000);
+    assert.equal(toast.hidden, true);
+    assert.equal(sim.actions.filter(action => action === "first_frame").length, 1);
+  }
+
+  for (const failure of ["timeout", "transport"]) {
+    let lateFrame, cancelled = 0;
+    const failed = { _firstFrameRendered: false, videoEl: {
+      requestVideoFrameCallback(callback) { lateFrame = callback; return 7; },
+      cancelVideoFrameCallback(handle) { cancelled = handle; }
+    }};
+    const replacement = { _firstFrameRendered: false };
+    let attempts = 0;
+    const sim = setup({
+      launch: app => app._startStreamView({ _firstFrameRendered: true, webrtc: { pc: {} } })
+    });
+    failed.quit = () => sim.stopped.push("failed view");
+    sim.app._onTransportFailed = () => assert.fail("unguarded transport failure");
+    sim.app._relaunchTransport = function() {
+      this._startStreamView(++attempts === 1 ? failed : replacement);
+    };
+    await sim.runTo(600);
+    sim.app.streamView.webrtc.pc.connectionState = "failed";
+    await sim.runTo(1800);
+    assert.equal(sim.app.streamView, failed);
+    if (failure === "transport") {
+      sim.app._onTransportFailed("offline");
+      failed._firstFrameRendered = true;
+    }
+    const afterRetry = failure === "timeout" ? 15000 : 3000;
+    await sim.runTo(afterRetry);
+    assert.equal(attempts, 2);
+    assert.deepEqual(sim.stopped, ["failed view"]);
+    assert.equal(cancelled, 7);
+    failed._firstFrameRendered = true;
+    lateFrame();
+    sim.app._startStreamView(failed);
+    await sim.runTo(afterRetry + 300);
+    assert.equal(sim.app.streamView, replacement);
+    assert.equal(sim.hidden(), false);
+    replacement._firstFrameRendered = true;
+    await sim.runTo(afterRetry + 600);
+    assert.equal(sim.hidden(), true);
+  }
+
+  // A new handshake must not adopt a timed-out display launch or its late completion.
+  const delayedStart = deferred();
+  const abandoned = { _firstFrameRendered: false };
+  const next = { _firstFrameRendered: false };
+  let starts = 0;
+  const hard = setup({
+    async launch(app) {
+      if (++starts === 1) {
+        app._startStreamView({ _firstFrameRendered: true, webrtc: { ws: { readyState: 1 } } });
+      } else if (starts === 2) {
+        app._startStreamView(abandoned);
+        await delayedStart.promise;
+        app._startStreamView({ _firstFrameRendered: true });
+      } else {
+        app._startStreamView(next);
+      }
+    }
+  });
+  abandoned.quit = () => hard.stopped.push("retired");
+  await hard.runTo(600);
+  hard.app.streamView.webrtc.ws.readyState = 3;
+  await hard.runTo(15000);
+  assert.deepEqual(hard.launches, ["1", "1", "1"]);
+  assert.equal(hard.stopped.filter(item => item === "retired").length, 1);
+  abandoned._firstFrameRendered = true;
+  delayedStart.resolve();
+  await hard.runTo(15500);
+  assert.equal(hard.app.streamView, next);
+  assert.equal(hard.hidden(), false);
+  next._firstFrameRendered = true;
+  await hard.runTo(16000);
+  assert.equal(hard.hidden(), true);
+
+  for (const event of ["pagehide", "beforeunload"]) {
+    const pending = deferred();
+    const startup = setup({ launch: async app => {
+      await pending.promise;
+      app._startStreamView({ _firstFrameRendered: true });
+    } });
+    await startup.runTo(300);
+    startup.emit(event);
+    pending.resolve();
+    await new Promise(setImmediate);
+    await startup.runTo(60000);
+    assert.deepEqual(startup.stopped, ["abort"]);
+    assert.deepEqual(startup.actions, ["window_state"]);
+    assert.equal(startup.app.streamView, null);
+
+    const handshake = deferred();
+    const lost = setup({
+      launch: app => app._startStreamView({ _firstFrameRendered: true, webrtc: { ws: { readyState: 1 } } }),
+      onAction: ({ action }) => action === "reprobe_handshake" ? handshake.promise : undefined
+    });
+    await lost.runTo(600);
+    lost.app.streamView.webrtc.ws.readyState = 3;
+    await lost.runTo(2000);
+    lost.emit(event);
+    handshake.resolve({ ok: true });
+    await new Promise(setImmediate);
+    await lost.runTo(60000);
+    assert.deepEqual(lost.launches, ["1"]);
+    assert.deepEqual(lost.actions, ["window_state", "first_frame", "reprobe_handshake"]);
+  }
+
+  const closeFailed = setup({ onAction: ({ action }) => action === "close" ? { ok: false } : undefined });
+  await closeFailed.runTo(300);
+  await closeFailed.elements.get("hl-cap-quit").onclick();
+  assert.equal(closeFailed.elements.get("hl-veil-title").textContent, "窗口未能自动关闭");
+  assert.deepEqual(closeFailed.keepaliveActions, ["close"]);
 }
 
 let simulationCompleted = false;
@@ -5019,6 +6133,7 @@ process.once("beforeExit", () => {
 });
 run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDisplay).then(checkWindowState)
   .then(checkPrivacyAcknowledgement).then(checkStreamSettings)
+  .then(checkFirstFrameAndNotices).then(checkSmartNetwork).then(checkReconnect).then(checkRecoveryGuards)
   .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });
 "###;
@@ -5042,7 +6157,23 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
             .write_all(script.as_bytes())
             .unwrap();
         let output = node.wait_with_output().unwrap();
+        if let Some(code) = output.status.code() {
+            println!("NODE_EXIT: {code}");
+        }
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn checks_target_route_and_vdd_refresh_bounds() {
+        let peers = br#"[{"ipv4":"10.1.1.10","cost":"p2p"},{"ipv4":"10.1.1.1/24","cost":"Relay(2)","lat_ms":210}]"#;
+        let route = parse_tunnel_route(peers, "10.1.1.1").unwrap();
+        assert_eq!(route["path"], "relay");
+        assert_eq!(route["rttMs"], 210);
+        assert_eq!(parse_tunnel_route(peers, "10.1.1.10").unwrap()["path"], "direct");
+        assert!(parse_tunnel_route(peers, "10.1.1.2").is_none());
+        for rate in [29, 30, 120, 144, 240, 241] {
+            assert_eq!(valid_vdd_enter_action(&format!("vdd_enter:1920x1080@{rate}")), (30..=240).contains(&rate));
+        }
     }
 
     #[test]
@@ -5051,7 +6182,7 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
             "origin": "http://localhost:49200", "hostName": "Test host", "safePin": "123456",
             "controllerMonitors": 2, "rawStreamSettings": crate::host::StreamSettings::default(),
         });
-        let init = serde_json::to_string(&build_direct_stream_init_js("{}", &context.to_string())).unwrap();
+        let init = serde_json::to_string(&build_direct_stream_init_js(&context.to_string())).unwrap();
         let app_script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
         let app_script = serde_json::to_string(std::str::from_utf8(&app_script).unwrap()).unwrap();
         let custom_cbr_settings = crate::host::StreamSettings {
@@ -5220,14 +6351,18 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
             assert!(cancel_rx.await.is_err());
             assert!(pending_end_tx.send(SessionEndNotification {
                 port, passcode: "passcode".into(), session_id: "test-session".into(),
-                privacy_gen: 0, vdd_needs_exit: false,
+                privacy_gen: 0, vdd_needs_exit: true,
             }).is_ok());
-            for (status, body) in [("503 Service Unavailable", ""), ("200 OK", r#"{"ok":true}"#)] {
+            for (action, status, body) in [
+                ("vdd_exit", "200 OK", r#"{"ok":true}"#),
+                ("session_end:0", "503 Service Unavailable", ""),
+                ("session_end:0", "200 OK", r#"{"ok":true}"#),
+            ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut request = String::new();
                 stream.read_line(&mut request).await.unwrap();
-                assert!(request.starts_with("GET /api/host-action?action=session_end:0&"));
+                assert!(request.starts_with(&format!("GET /api/host-action?action={action}&")));
                 assert!(request.contains("&session=test-session HTTP/1.1"));
                 loop {
                     request.clear();
@@ -5243,7 +6378,11 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
                 stream.get_mut().write_all(response.as_bytes()).await.unwrap();
             }
         };
-        let close = async { state.lock().await.close_session("target").await.unwrap() };
+        let close = async {
+            close_session_generation(Arc::clone(&state), "target".into(), 0).await;
+            assert!(state.lock().await.session_mut("target", 1).is_some());
+            close_session_generation(Arc::clone(&state), "target".into(), 1).await;
+        };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::pin!(close);
             tokio::select! {

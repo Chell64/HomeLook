@@ -66,6 +66,10 @@ pub struct StreamSettings {
     pub mute_host_audio: bool,
     pub audio_source: String,
     pub video_enhancement: bool,
+    // The save command accepts StreamSettings. Keep sparse input separate from
+    // serde defaults and out of persisted settings and UI snapshots.
+    #[serde(skip_serializing)]
+    pub(crate) patch: Option<Map<String, Value>>,
 }
 
 impl Default for StreamSettings {
@@ -83,11 +87,42 @@ impl Default for StreamSettings {
             mute_host_audio: true,
             audio_source: "system".to_string(),
             video_enhancement: false,
+            patch: None,
         }
     }
 }
 
 impl StreamSettings {
+    fn fields(&self) -> Result<Map<String, Value>, String> {
+        match serde_json::to_value(self).map_err(|e| e.to_string())? {
+            Value::Object(fields) => Ok(fields),
+            _ => Err("串流设置格式无效".into()),
+        }
+    }
+
+    fn merged(&self, patch: &Map<String, Value>) -> Result<Self, String> {
+        let mut fields = self.fields()?;
+        for (key, value) in patch {
+            if let Some(field) = fields.get_mut(key) {
+                *field = value.clone();
+            }
+        }
+        let mut next: Self =
+            serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())?;
+        if next.scale_mode != "fill" {
+            next.scale_mode = "contain".to_string();
+        }
+        Ok(next)
+    }
+
+    fn display_size(&self) -> (u32, u32) {
+        match self.resolution.as_str() {
+            "1440p" => (2560, 1440),
+            "2160p" => (3840, 2160),
+            _ => (1920, 1080),
+        }
+    }
+
     pub fn to_moonlight_json(&self) -> Map<String, Value> {
         let effective_mbps = match self.quality_preset.as_str() {
             "smooth" => 20,
@@ -96,12 +131,11 @@ impl StreamSettings {
             "custom" => self.bitrate_mbps.clamp(5, 120),
             _ => 60,
         };
-        let (res_mode, cw, ch) = match self.resolution.as_str() {
-            "source" => ("auto", 1920u32, 1080u32),
-            "1080p" => ("fixed", 1920u32, 1080u32),
-            "1440p" => ("fixed", 2560u32, 1440u32),
-            "2160p" => ("fixed", 3840u32, 2160u32),
-            _ => ("device", 1920u32, 1080u32),
+        let (cw, ch) = self.display_size();
+        let res_mode = match self.resolution.as_str() {
+            "source" => "auto",
+            "1080p" | "1440p" | "2160p" => "fixed",
+            _ => "device",
         };
         let codec = match self.video_codec.as_str() {
             "hevc" | "av1" | "h264" => self.video_codec.as_str(),
@@ -399,6 +433,8 @@ pub struct HandshakeResponse {
     pub input_permission_ok: bool,
     #[serde(default)]
     pub virtual_display_ready: bool,
+    #[serde(default)]
+    pub virtual_display_active: bool,
     #[serde(default)]
     pub default_privacy_mode: bool,
     #[serde(default)]
@@ -828,6 +864,24 @@ impl HostManager {
 
     fn has_vdd_lease(&self) -> bool {
         self.vdd_lease_id.is_some() || self.vdd_pending_release.is_some()
+    }
+
+    fn virtual_display_ready(&self) -> bool {
+        self.virtual_display_supported && self.virtual_display_installed
+    }
+
+    #[cfg(any(windows, test))]
+    fn headless_vdd_mode(&self, physical_displays: usize) -> Option<(u32, u32, u32)> {
+        (self.virtual_display_ready() && self.vdd_lease_id.is_none() && physical_displays == 0)
+            .then(|| {
+                let settings = &self.config.stream_settings;
+                let (width, height) = settings.display_size();
+                let refresh_hz = match settings.fps {
+                    0 => 60,
+                    fps => fps.clamp(30, 240),
+                };
+                (width, height, refresh_hz)
+            })
     }
 
     fn needs_disconnect_cleanup(&self) -> bool {
@@ -3062,35 +3116,16 @@ async fn wait_for_moonlight(
     }
 }
 
-pub async fn apply_stream_settings(
-    state: &Arc<Mutex<HostManager>>,
-    settings: StreamSettings,
-) -> Result<UiState, String> {
-    let lifecycle = {
-        let mut mgr = state.lock().await;
-        if mgr.shutting_down {
-            return Err("HomeLook 正在退出".into());
-        }
-        mgr.config.stream_settings = settings;
-        mgr.pending_settings = true;
-        mgr.save_best_effort();
-        mgr.lifecycle_lock.clone()
-    };
-    {
-        let _operation = lifecycle.lock().await;
-        apply_pending_settings(state).await;
-    }
-    Ok(state.lock().await.ui_state())
-}
-
 pub async fn apply_stream_settings_with_emit(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
     settings: StreamSettings,
 ) -> Result<UiState, String> {
-    let ui = apply_stream_settings(state, settings).await?;
-    let _ = app.emit("homelook://state", &ui);
-    Ok(ui)
+    let patch = match settings.patch {
+        Some(patch) => patch,
+        None => settings.fields()?, // Older clients send a complete settings object.
+    };
+    patch_stream_settings_with_emit(app, state, &patch).await
 }
 
 pub async fn patch_stream_settings_with_emit(
@@ -3103,19 +3138,9 @@ pub async fn patch_stream_settings_with_emit(
         if mgr.shutting_down {
             return Err("HomeLook 正在退出".into());
         }
-        let current = mgr.config.stream_settings.clone();
-        let mut current_val = serde_json::to_value(&current).map_err(|e| e.to_string())?;
-        if let Some(obj) = current_val.as_object_mut() {
-            for (key, value) in patch {
-                obj.insert(key.clone(), value.clone());
-            }
-        }
-        let mut next: StreamSettings = serde_json::from_value(current_val).map_err(|e| e.to_string())?;
-        if next.scale_mode != "fill" {
-            next.scale_mode = "contain".to_string();
-        }
+        let next = mgr.config.stream_settings.merged(patch)?;
         let core_changed = patch.keys().any(|key| key != "scale_mode");
-        mgr.config.stream_settings = next.clone();
+        mgr.config.stream_settings = next;
         if core_changed {
             mgr.pending_settings = true;
         }
@@ -3820,18 +3845,12 @@ async fn serve_request(
             }
         }
         "/api/handshake" if handshake => {
-            match timeout(
-                Duration::from_millis(3750),
-                serve_handshake(state, query, issue_handshake_pin),
-            )
-            .await
-            {
-                Ok(Ok(payload)) => {
+            match serve_handshake(state, query, issue_handshake_pin).await {
+                Ok(payload) => {
                     let body = serde_json::to_string(&payload)?;
                     respond(socket, "200 OK", "Content-Type: application/json\r\n", &body).await
                 }
-                Ok(Err(status)) => respond(socket, status, "", "").await,
-                Err(_) => respond(socket, "503 Service Unavailable", "", "").await,
+                Err(status) => respond(socket, status, "", "").await,
             }
         }
         "/api/host-action" if handshake => {
@@ -3887,6 +3906,70 @@ async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: Soc
     received.await.unwrap_or(false)
 }
 
+#[cfg(any(windows, test))]
+fn is_virtual_display(id: &str, description: &str) -> bool {
+    let id = id.to_ascii_uppercase();
+    let description = description.to_ascii_uppercase();
+    id.split(['\\', '#']).any(|part| part == "MTT1337")
+        || id.contains("RDPIDD")
+        || id.contains("VIRTUAL")
+        || ["VIRTUAL", "REMOTE DISPLAY", "SPACEDESK", "MTTVDD"]
+            .iter()
+            .any(|name| description.contains(name))
+}
+
+#[cfg(windows)]
+fn count_active_physical_displays() -> usize {
+    const DISPLAY_DEVICE_ACTIVE: u32 = 1;
+    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 8;
+    const DISPLAY_DEVICE_REMOTE: u32 = 0x0400_0000;
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+
+    #[repr(C)]
+    struct DisplayDevice {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        flags: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayDevicesW(
+            adapter: *const u16,
+            index: u32,
+            device: *mut DisplayDevice,
+            flags: u32,
+        ) -> i32;
+    }
+
+    fn devices(adapter: Option<&DisplayDevice>) -> impl Iterator<Item = DisplayDevice> + '_ {
+        (0..).map_while(move |index| {
+            let mut device: DisplayDevice = unsafe { std::mem::zeroed() };
+            device.size = std::mem::size_of::<DisplayDevice>() as u32;
+            let (name, flags) = match adapter {
+                Some(adapter) => (adapter.name.as_ptr(), EDD_GET_DEVICE_INTERFACE_NAME),
+                None => (std::ptr::null(), 0),
+            };
+            (unsafe { EnumDisplayDevicesW(name, index, &mut device, flags) } != 0)
+                .then_some(device)
+        })
+        .filter(|device| {
+            let text = |s: &[u16]| {
+                String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
+            };
+            device.flags & DISPLAY_DEVICE_ACTIVE != 0
+                && device.flags & (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE) == 0
+                && !is_virtual_display(&text(&device.id), &text(&device.description))
+        })
+    }
+
+    // An attached adapter alone does not imply that its panel is active (e.g. a closed lid).
+    devices(None).map(|adapter| devices(Some(&adapter)).count()).sum()
+}
+
 async fn enter_vdd(
     state: &Arc<Mutex<HostManager>>,
     req_session: Option<&str>,
@@ -3906,6 +3989,18 @@ async fn enter_vdd(
         mgr.cancel_active_vdd_lease();
         (mgr.lifecycle_generation, owner_session)
     };
+    acquire_vdd_lease(state, generation, owner_session, width, height, refresh_hz).await
+}
+
+// Both manual entry and cold start hold curtain_action_lock until the lease is tracked.
+async fn acquire_vdd_lease(
+    state: &Arc<Mutex<HostManager>>,
+    generation: u64,
+    owner_session: Option<String>,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+) -> Result<Value, String> {
     let owner_pid = std::process::id();
     tokio::task::spawn_blocking(ensure_vdd_connection)
         .await
@@ -4171,6 +4266,10 @@ impl HostManager {
         } else {
             self.legacy_session_seen_at.take().is_some()
         };
+        // The display owner may leave while another session still owns the curtain.
+        if was_live && self.vdd_lease_owner_session.as_deref() == req_session {
+            self.cancel_active_vdd_lease();
+        }
         let SessionEndDecision::Apply {
             disable_gen,
             allow_lock,
@@ -4314,6 +4413,12 @@ async fn serve_host_action(
                     return Ok(host_action_payload(locked, status));
                 }
                 let Some(end) = end else {
+                    if mgr.vdd_pending_release.is_some() {
+                        if let Err(error) = mgr.release_active_vdd_lease().await {
+                            eprintln!("结束远程会话时释放虚拟显示器失败: {error}");
+                            return Err("503 Service Unavailable");
+                        }
+                    }
                     return Ok(host_action_payload(false, crate::native_ui::privacy_curtain_status_detailed()));
                 };
                 let action = (end.should_lock, PrivacyAction::Disable(end.disable_gen));
@@ -4471,7 +4576,8 @@ fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
         access_pin: String::new(),
         cert_sha256: mgr.cert_sha256.clone(),
         input_permission_ok: mgr.accessibility_ok,
-        virtual_display_ready: mgr.virtual_display_supported && mgr.virtual_display_installed,
+        virtual_display_ready: mgr.virtual_display_ready(),
+        virtual_display_active: false,
         default_privacy_mode: mgr.config.default_privacy_mode,
         default_virtual_display: mgr.config.default_virtual_display,
     }
@@ -4516,27 +4622,66 @@ where
         let response = build_handshake_response(&mgr);
         (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
-    if response.cert_sha256.is_empty() {
-        response.cert_sha256 = timeout(PROBE_TIMEOUT, probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT))
-            .await.map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+    // Keep the PIN deadline separate. Cancelling a blocking VDD acquire would lose its lease ID.
+    timeout(Duration::from_millis(3750), async {
         if response.cert_sha256.is_empty() {
+            response.cert_sha256 = timeout(PROBE_TIMEOUT, probe_local_cert_sha256(MOONLIGHT_HTTPS_PORT))
+                .await.map_err(|_| UNAVAILABLE)?.map_err(|_| UNAVAILABLE)?;
+            if response.cert_sha256.is_empty() {
+                return Err(UNAVAILABLE);
+            }
+        }
+        response.access_pin = issue_pin(previous, current_pin).await.ok_or(UNAVAILABLE)?;
+        Ok(())
+    }).await.map_err(|_| UNAVAILABLE)??;
+
+    #[cfg(windows)]
+    let display = {
+        let physical_displays = || async {
+            tokio::task::spawn_blocking(count_active_physical_displays)
+                .await
+                .map_err(|_| UNAVAILABLE)
+        };
+        if response.virtual_display_ready && physical_displays().await? == 0 {
+            // Recheck after waiting for any topology changes and hold through registration.
+            let lock = state.lock().await.curtain_action_lock.clone();
+            let guard = lock.lock_owned().await;
+            Some((guard, physical_displays().await?))
+        } else {
+            None
+        }
+    };
+    let valid_session = |mgr: &HostManager| {
+        !mgr.shutting_down && mgr.config.host_enabled && mgr.lifecycle_generation == generation
+            && !mgr.session_has_ended(req_session)
+    };
+    let mut mgr = state.lock().await;
+    if !valid_session(&mgr) {
+        return Err(UNAVAILABLE);
+    }
+    #[cfg(windows)]
+    if let Some((width, height, refresh_hz)) =
+        display.as_ref().and_then(|(_, n)| mgr.headless_vdd_mode(*n))
+    {
+        drop(mgr);
+        acquire_vdd_lease(state, generation, req_session.map(str::to_owned), width, height, refresh_hz)
+            .await.map_err(|error| {
+                eprintln!("无实体显示器，预启动虚拟显示器失败: {error}");
+                UNAVAILABLE
+            })?;
+        mgr = state.lock().await;
+        if !valid_session(&mgr) {
+            mgr.cancel_active_vdd_lease();
             return Err(UNAVAILABLE);
         }
-    }
-    response.access_pin = issue_pin(previous, current_pin).await.ok_or(UNAVAILABLE)?;
-
-    let mut mgr = state.lock().await;
-    if mgr.shutting_down
-        || !mgr.config.host_enabled
-        || mgr.lifecycle_generation != generation
-        || mgr.session_has_ended(req_session)
-    {
-        return Err(UNAVAILABLE);
     }
     mgr.last_issued_pin = Some((response.access_pin.clone(), Instant::now()));
     mgr.access_pin.clone_from(&response.access_pin);
     mgr.cert_sha256.clone_from(&response.cert_sha256);
     mgr.record_session_handshake(req_session);
+    // A cold start can acquire the lease after the initial capability snapshot.
+    response.virtual_display_active = mgr.vdd_lease_id.is_some()
+        && mgr.vdd_lease_owner_session.as_deref() == req_session;
     Ok(response)
 }
 
@@ -4691,6 +4836,23 @@ mod tests {
             assert_eq!(hydrated.recent_peers[0].passcode, "peer-secret");
             assert!(load_state(path, |_| None).recent_peers[0].passcode.is_empty());
         });
+    }
+
+    #[test]
+    fn queued_stream_patches_preserve_changes_from_the_other_window() {
+        let apply = |current: &StreamSettings, patch: Value| {
+            let input: StreamSettings = serde_json::from_value(json!({ "patch": patch })).unwrap();
+            current.merged(input.patch.as_ref().unwrap()).unwrap()
+        };
+        let first = apply(&StreamSettings::default(), json!({"bitrate_mbps": 72, "hdr": true}));
+        let remote = apply(&first, json!({"scale_mode": "fill", "fps": 240, "hdr": false}));
+        let last = apply(&remote, json!({"bitrate_mbps": 95, "mute_host_audio": false}));
+        assert_eq!(last.bitrate_mbps, 95);
+        assert!(!last.mute_host_audio);
+        assert_eq!(last.scale_mode, "fill");
+        assert_eq!(last.fps, 240);
+        assert!(!last.hdr);
+        assert!(!last.fields().unwrap().contains_key("patch"));
     }
 
     #[test]
@@ -4923,6 +5085,54 @@ mod tests {
 
     fn live_session_ids(mgr: &HostManager) -> Vec<&str> {
         mgr.live_sessions.iter().map(|(sid, _)| sid.as_str()).collect()
+    }
+
+    #[test]
+    fn cold_start_only_acquires_an_available_unleased_vdd_without_physical_displays() {
+        let mut mgr = session_test_manager();
+        assert_eq!(mgr.headless_vdd_mode(0), None);
+        mgr.set_vdd_capabilities(true, Some(false));
+        assert_eq!(mgr.headless_vdd_mode(0), None);
+        mgr.set_vdd_capabilities(true, Some(true));
+        assert_eq!(mgr.headless_vdd_mode(1), None);
+        assert_eq!(mgr.headless_vdd_mode(2), None);
+        assert_eq!(mgr.headless_vdd_mode(0), Some((1920, 1080, 60)));
+        mgr.config.stream_settings.resolution = "1440p".into();
+        for (fps, hz) in [(0, 60), (15, 30), (144, 144), (240, 240), (360, 240)] {
+            mgr.config.stream_settings.fps = fps;
+            assert_eq!(mgr.headless_vdd_mode(0), Some((2560, 1440, hz)));
+        }
+        mgr.vdd_lease_id = Some("existing".into());
+        assert_eq!(mgr.headless_vdd_mode(0), None);
+    }
+
+    #[test]
+    fn physical_display_filter_excludes_virtual_panels() {
+        assert!(is_virtual_display(r"\\?\DISPLAY#MTT1337#3&1234", "Generic Monitor"));
+        assert!(is_virtual_display(r"MONITOR\mtt1337\0001", ""));
+        assert!(is_virtual_display("ROOT\\DISPLAY\\0001", "Virtual Display Adapter"));
+        assert!(!is_virtual_display(r"MONITOR\MTT13370\0001", "Generic Monitor"));
+        assert!(!is_virtual_display(r"\\?\DISPLAY#DEL4098#1", "Dell LCD"));
+    }
+
+    #[test]
+    fn ending_display_owner_stops_heartbeat_even_with_other_sessions() {
+        for owner in [Some("owner"), None] {
+            let mut mgr = session_test_manager();
+            mgr.record_session_handshake(owner);
+            mgr.record_session_handshake(Some("other"));
+            mgr.vdd_lease_id = Some("lease".into());
+            mgr.vdd_lease_owner_session = owner.map(str::to_owned);
+            let (cancel, heartbeat) = watch::channel(false);
+            mgr.vdd_heartbeat_cancel = Some(cancel);
+
+            mgr.prepare_session_end(owner, None);
+
+            assert!(mgr.has_live_sessions());
+            assert!(heartbeat.has_changed().is_err());
+            assert!(mgr.vdd_lease_id.is_none());
+            assert_eq!(mgr.vdd_pending_release.as_deref(), Some("lease"));
+        }
     }
 
     #[test]
@@ -5559,6 +5769,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_reports_only_the_requesting_sessions_active_vdd_lease() {
+        let mut mgr = session_test_manager();
+        mgr.host_status = "ready".into();
+        mgr.cert_sha256 = "test-cert".into();
+        let ts = unix_now();
+        let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
+        let state = Arc::new(Mutex::new(mgr));
+        let query = |sid: &str| format!("ts={ts}&sig={sig}&session={sid}");
+
+        // Simulate a lease acquired after the initial handshake snapshot.
+        let response = serve_handshake(&state, &query("A"), |_, _| async {
+            let mut mgr = state.lock().await;
+            mgr.vdd_lease_id = Some("lease".into());
+            mgr.vdd_lease_owner_session = Some("A".into());
+            Some("123456".into())
+        }).await.unwrap();
+        assert!(response.virtual_display_active);
+        for (sid, active) in [("B", false), ("A", true)] {
+            let response = serve_handshake(&state, &query(sid), |_, _| async { Some("123456".into()) })
+                .await.unwrap();
+            assert_eq!(response.virtual_display_active, active);
+        }
+        state.lock().await.cancel_active_vdd_lease();
+        let response = serve_handshake(&state, &query("A"), |_, _| async { Some("123456".into()) })
+            .await.unwrap();
+        assert!(!response.virtual_display_active);
+    }
+
+    #[tokio::test]
     async fn ended_session_cannot_handshake_but_a_fresh_session_can() {
         let mut mgr = session_test_manager();
         mgr.host_status = "ready".into();
@@ -5915,6 +6154,7 @@ mod tests {
         })).unwrap();
         assert!(response.input_permission_ok);
         assert!(!response.virtual_display_ready);
+        assert!(!response.virtual_display_active);
         assert!(!response.default_privacy_mode);
         assert!(!response.default_virtual_display);
     }

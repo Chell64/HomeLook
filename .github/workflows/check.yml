@@ -73,7 +73,7 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml --bin homelook-vdd-service
 
   check-macos:
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4

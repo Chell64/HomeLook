@@ -5,6 +5,7 @@ mod native_ui;
 mod protocol;
 mod proxy;
 mod tray;
+mod updater;
 mod vdd_client;
 mod vdd_protocol;
 
@@ -76,6 +77,16 @@ impl Drop for ConnectionGuard<'_> {
 #[tauri::command]
 async fn get_state(shared: State<'_, AppShared>) -> Result<UiState, String> {
     Ok(shared.host.lock().await.ui_state())
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    updater::check_latest_release().await
+}
+
+#[tauri::command]
+async fn open_release_page(release_url: String) -> Result<(), String> {
+    updater::open_release_page(&release_url).await
 }
 
 #[tauri::command]
@@ -296,6 +307,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            check_for_updates,
+            open_release_page,
             set_host_enabled,
             rotate_passcode,
             set_custom_passcode,

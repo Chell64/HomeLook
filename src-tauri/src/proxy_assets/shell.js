@@ -1,0 +1,2332 @@
+(function() {
+  const { maxPng, maxUpload, ...streamSettings } = __STREAM_SETTINGS_JSON__;
+  const ctx = { ...__HL_CTX_JSON__, ...streamSettings };
+  if (location.origin !== ctx.origin || window.top !== window) return;
+  window.__HOMELOOK_PROXY__ = true;
+  globalThis.__HOMELOOK_FULLSCREEN__ = Boolean(ctx.initialFullscreen);
+  const params = new URLSearchParams(location.search);
+  const targetDisplayId = params.get("hl_display");
+  const targetSlot = Number(params.get("hl_slot"));
+  const isSplitWindow = targetSlot === 1 && Boolean(targetDisplayId);
+  const nativeHostUuid = "moonlightweb-native-host";
+  const defaultPrivacyMode = !isSplitWindow && Boolean(ctx.defaultPrivacyMode);
+  let privacyModeActive = false;
+  let cachedDisplays = [];
+  let splitOpen = false;
+  let openingSplit = false;
+  const wantsOthersOff = () => false;
+  let splitFailed = false;
+  let onSplitFailure;
+  // These preferences belong to the controller. The host's stream settings
+  // are shared by other controllers and are refreshed on each new session.
+  const inputKey = "mw-hl-input";
+  const streamKey = "mw-streaming-settings";
+  function readStored(key) {
+    let raw;
+    try { raw = localStorage.getItem(key); } catch (_) { return null; }
+    try {
+      const saved = JSON.parse(raw);
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) return saved;
+    } catch (_) {}
+    return {};
+  }
+  function mergeStored(key, patch) {
+    const saved = readStored(key);
+    if (!saved) return null;
+    if (Object.keys(patch).some(k => saved[k] !== patch[k])) {
+      try { localStorage.setItem(key, JSON.stringify({ ...saved, ...patch })); }
+      catch (_) { return null; }
+    }
+    return { ...saved, ...patch };
+  }
+  function controllerInputs(saved) {
+    return { swap: saved?.swap === true, mic: saved?.mic === true, gamepad: saved?.gamepad !== false };
+  }
+  let inputPrefs = controllerInputs(readStored(inputKey));
+  function streamInputs({ mic, gamepad } = inputPrefs) {
+    return {
+      ...(mic === undefined ? {} : { mic_chosen: mic, mic_enabled: mic, mic }),
+      ...(gamepad === undefined ? {} : { gamepad_enabled: gamepad })
+    };
+  }
+  try {
+    localStorage.setItem("mw_self_stream_warn", "off");
+    const desired = { ...ctx.moonlightSettings, ...streamInputs(), quality_preset: ctx.rawStreamSettings?.quality_preset };
+    if (!isSplitWindow) desired.others_off = wantsOthersOff();
+    mergeStored(streamKey, desired);
+    if (!isSplitWindow) {
+      if (ctx.certSha256) {
+        const previous = localStorage.getItem("mw-hl-cert");
+        if (previous && previous !== ctx.certSha256) localStorage.removeItem("mw-hl-bind:mw-bind-v1");
+        localStorage.setItem("mw-hl-cert", ctx.certSha256);
+      }
+    }
+  } catch (_) {}
+
+  const mediaPort = ctx.mediaPort;
+  if (mediaPort > 0 && typeof RTCPeerConnection === "function") {
+    const proto = RTCPeerConnection.prototype;
+    const origAdd = proto.addIceCandidate;
+    const injected = new WeakSet();
+    proto.addIceCandidate = function(cand) {
+      const res = origAdd.apply(this, arguments);
+      if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {
+        injected.add(this);
+        const extra = {
+          candidate: "candidate:999 1 UDP 2130706430 127.0.0.1 " + mediaPort + " typ host",
+          sdpMid: cand.sdpMid || "0",
+          sdpMLineIndex: cand.sdpMLineIndex != null ? cand.sdpMLineIndex : 0
+        };
+        try {
+          Promise.resolve(origAdd.call(this, extra)).catch(function() {});
+        } catch (_) {}
+      }
+      return res;
+    };
+  }
+
+  const { hostName } = ctx;
+  let safePin = ctx.safePin;
+  const launchRates = new WeakMap();
+  const viewAttempts = new WeakMap();
+  let reconnect = null;
+  let closingSent = false;
+  let launchEpoch = 0;
+  let prepareLaunch = settings => ({ settings, adaptive: false });
+
+  function postWindowAction(action, fields = {}, keepalive = false) {
+    return fetch("/__homelook__/window", {
+      method: "POST",
+      keepalive,
+      headers: { "Content-Type": "application/json", "X-HomeLook-Window": ctx.windowToken },
+      body: JSON.stringify({ ...fields, action, windowLabel: ctx.windowLabel })
+    }).then(r => r.json()).catch(() => null);
+  }
+
+  async function refreshSplitStatus() {
+    const result = await postWindowAction("split_status");
+    if (typeof result?.open === "boolean") splitOpen = result.open;
+    return splitOpen;
+  }
+
+  const vddNamePattern = /mtt1337|vdd\s+by\s+mtt|moonlightweb\s+virtual|mttvdd/i;
+
+  function displayNameText(model, name) {
+    return [name, model?.displayName, model?.name, model?.device?.model, model?.device?.key]
+      .filter(Boolean).join(" ");
+  }
+
+  function isVirtualDisplay(model, id, name) {
+    if (typeof model?.device?.screen === "string" || model?.isHostApp || model?.is_host_app || model?.hostApp) return false;
+    const text = displayNameText(model, name);
+    return String(id) === "1000"
+      || model?.isVirtualDisplay === true
+      || model?.isMadeForStream === true
+      || model?.device?.display === "virtual"
+      || model?.device?.virtual === true
+      || model?.device?.key === "moonlightweb-virtual-display"
+      || vddNamePattern.test(text)
+      || /idddesk|iddesk|iddsample|iddcx|parsecvda|amyuni|gameviewer|virtual[\s_-]*(desktop|display|monitor|screen|adapter|driver)|虚拟(?:桌面|显示器|屏幕|屏)|串流专属/i.test(text);
+  }
+
+  function isAppModelVirtual(model) {
+    return isVirtualDisplay(model, model?.id, model?.displayName || model?.name);
+  }
+
+  function isModelHostApp(model, virtual = isAppModelVirtual(model)) {
+    return Boolean(model?.isHostApp || model?.is_host_app || model?.hostApp
+      || typeof model?.device?.screen === "string"
+      || (model && !model.device && !virtual));
+  }
+
+  function isModelOff(model) {
+    const device = model?.device;
+    const deviceOff = device?.isOff ?? device?.off ?? device?.disabled
+      ?? (device?.active === false || device?.enabled === false || device?.state === "off");
+    return Boolean(model?.isOff ?? model?.off ?? model?.is_off ?? model?.disabled
+      ?? (model?.active === false || model?.state === "off" || deviceOff));
+  }
+
+  function findAppModel(app, id) {
+    const key = String(id);
+    const matches = model => String(model.id) === key;
+    const selectedHost = app?._selectedHost;
+    const streamHost = app?._lastStreamHost;
+    const hostEntry = app?.hostListView?.appsByHost?.[nativeHostUuid];
+    const hostModel = hostEntry?.apps?.find(matches);
+    return (hostEntry?.fromCache !== true && hostModel)
+      || (selectedHost?.uuid === nativeHostUuid && selectedHost.apps?.find(matches))
+      || (streamHost?.uuid === nativeHostUuid && streamHost.apps?.find(matches))
+      || hostModel;
+  }
+
+  window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {
+    const launch = backend?.launchApp;
+    if (typeof launch !== "function") return;
+    backend.launchApp = async function(host, id, settings = {}) {
+      const epoch = launchEpoch;
+      const attemptId = reconnect?.attempt?.id ?? 0;
+      const requested = settings.stream_bitrate;
+      const prepared = prepareLaunch(settings);
+      settings = prepared.settings;
+      const start = async options => {
+        if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
+        const result = await launch.call(this, host, id, options);
+        if (result && typeof result === "object") {
+          viewAttempts.set(result, attemptId);
+          if (options.stream_bitrate > 0) {
+            launchRates.set(result, { requested, effective: options.stream_bitrate, adaptive: prepared.adaptive });
+          }
+        }
+        return result;
+      };
+      if (isSplitWindow) {
+        if (splitFailed) return { status: "dual_unavailable" };
+        const result = await start({
+          ...settings, standby: true, session_slot: 1,
+          client_uniqueid: backend.clientUniqueIdForSlot(1), others_off: false
+        });
+        if (result?.status === "dual_unavailable") {
+          splitFailed = true;
+          void postWindowAction("split_failed");
+          onSplitFailure?.();
+        }
+        return result;
+      }
+      if (splitOpen && await refreshSplitStatus()) {
+        settings = {
+          ...settings, standby: true, session_slot: 0,
+          client_uniqueid: backend.clientUniqueIdForSlot(0), others_off: false
+        };
+      } else {
+        settings = { ...settings, others_off: wantsOthersOff() };
+      }
+      return start(settings);
+    };
+    if (!isSplitWindow) return;
+
+    const quit = backend.quitApp;
+    if (typeof quit === "function") {
+      backend.quitApp = function(host, settings = {}) {
+        if (splitFailed) return Promise.resolve();
+        return quit.call(this, host, {
+          ...settings, session_slot: 1, client_uniqueid: backend.clientUniqueIdForSlot(1)
+        });
+      };
+    }
+    const beaconBodies = backend.quitBeaconBodies;
+    if (typeof beaconBodies === "function") {
+      backend.quitBeaconBodies = function(...args) {
+        if (splitFailed) return [];
+        return beaconBodies.apply(this, args).filter(body => body && body.session_slot === 1);
+      };
+    }
+  };
+
+  function initShell() {
+    if (document.getElementById("homelook-veil")) return;
+
+    const veil = document.createElement("div");
+    veil.id = "homelook-veil";
+    veil.innerHTML = `
+      <div class="hl-veil-card">
+        <div class="hl-spinner" id="hl-veil-spinner"></div>
+        <div class="hl-veil-title" id="hl-veil-title">正在连接远程桌面</div>
+        <div class="hl-veil-sub" id="hl-veil-sub"></div>
+        <div class="hl-veil-actions" id="hl-veil-actions" style="display:none">
+          <button type="button" class="hl-vbtn hl-vbtn-primary" id="hl-btn-retry">重试</button>
+          <button type="button" class="hl-vbtn" id="hl-btn-close">关闭</button>
+        </div>
+      </div>`;
+    document.body.appendChild(veil);
+    document.getElementById("hl-veil-sub").textContent = hostName + " · 正在建立媒体通道";
+    const retryButton = document.getElementById("hl-btn-retry");
+    const closeButton = document.getElementById("hl-btn-close");
+    retryButton.onclick = () => location.reload();
+    closeButton.onclick = closeRemoteWindow;
+
+    const zone = document.createElement("div");
+    zone.id = "homelook-capsule-zone";
+    zone.innerHTML = `
+      <div class="hl-capsule-handle"></div>
+      <div id="homelook-capsule">
+        <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
+        <span class="hl-cap-status" id="hl-cap-status"></span>
+        <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-keys" aria-controls="hl-keys" aria-expanded="false">快捷按键</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-clip" title="发送本地剪贴板文本">剪贴板</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-sound">声音</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-stats">统计</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-mini">小窗</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
+        <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
+      </div>
+      <div id="hl-keys" hidden>
+        <div class="hl-sp-toggles">
+          <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
+          <button type="button" class="hl-cap-btn" id="hl-cap-lock">Win+L · 锁屏</button>
+          <button type="button" class="hl-cap-btn" id="hl-cap-tab">Alt+Tab</button>
+          <label><input id="hl-swap" type="checkbox">Cmd ↔ Ctrl 映射</label>
+          <button type="button" class="hl-cap-btn" id="hl-cap-ime" aria-controls="hl-ime-bar" aria-pressed="false">本地输入法栏</button>
+          <button type="button" class="hl-cap-btn" id="hl-image-send" title="本机 → 被控端">同步图片剪贴板</button>
+          <button type="button" class="hl-cap-btn" id="hl-image-read">取回被控端图片</button>
+        </div>
+      </div>
+      <div id="hl-stream-popover" hidden>
+        <div class="hl-sp-grid">
+          <label>画质<select id="hl-sp-quality">
+            <option value="smooth">流畅 20M</option><option value="hd">高清 40M</option>
+            <option value="original">原画 60M</option><option value="custom">自定义 (CBR)</option>
+          </select></label>
+          <label id="hl-sp-bitrate-field" hidden>码率 (Mbps)<input id="hl-sp-bitrate" type="number" min="5" max="120" step="1" required></label>
+          <label>分辨率<select id="hl-sp-resolution">
+            <option value="device">匹配窗口</option><option value="source">匹配源画面</option>
+            <option value="1080p">1080P</option><option value="1440p">1440P</option><option value="2160p">2160P</option>
+          </select></label>
+          <label>帧率<select id="hl-sp-fps">
+            <option value="0">自动</option><option value="30">30</option><option value="60">60</option>
+            <option value="120">120</option><option value="144">144</option>
+            <option value="240">240</option>
+          </select></label>
+          <label>画面缩放<select id="hl-sp-scale">
+            <option value="contain">等比适应</option><option value="fill">铺满全屏</option>
+          </select></label>
+          <label>编码<select id="hl-sp-codec">
+            <option value="auto">自动</option><option value="hevc">HEVC</option>
+            <option value="av1">AV1</option><option value="h264">H.264</option>
+          </select></label>
+          <div class="hl-sp-toggles">
+            <label><input id="hl-sp-chroma" type="checkbox">4:4:4</label>
+            <label><input id="hl-sp-hdr" type="checkbox">HDR</label>
+            <label><input id="hl-sp-mute" type="checkbox">被控端静音</label>
+            <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
+            <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
+          </div>
+        </div>
+        <div class="hl-sp-actions">
+          <button type="button" class="hl-cap-btn" id="hl-sp-cancel">取消</button>
+          <button type="button" class="hl-cap-btn is-active" id="hl-sp-apply">应用</button>
+        </div>
+      </div>
+      <div id="hl-perm-banner" role="status" hidden>
+        对方 Mac 未开启「辅助功能」权限，鼠标键盘暂不可控 — 请在 Mac 端 HomeLook 点击「开启辅助功能」
+        <button type="button" id="hl-perm-close" aria-label="关闭权限提示">×</button>
+      </div>
+      <div id="hl-toast" role="status" hidden></div>`;
+    document.body.appendChild(zone);
+    const inputLayer = document.createElement("div");
+    inputLayer.id = "hl-input-layer";
+    inputLayer.innerHTML = `
+      <div id="hl-drop" hidden>松开发送到被控端下载目录</div>
+      <div id="hl-ime-bar" hidden>
+        <input id="hl-ime" type="text" aria-label="本地输入法" placeholder="本地输入，回车发送" autocomplete="off" spellcheck="false">
+        <button type="button" class="hl-cap-btn" id="hl-ime-close" aria-label="关闭输入法栏">×</button>
+      </div>`;
+    document.body.appendChild(inputLayer);
+    const hostButton = document.getElementById("hl-cap-host");
+    const streamStatus = document.getElementById("hl-cap-status");
+    hostButton.textContent = hostName;
+    if (ctx.controllerOs === "macos" || ctx.controllerOs === "windows") {
+      document.body.classList.add("hl-os-" + ctx.controllerOs);
+    }
+    const crt = document.createElement("div");
+    crt.id = "hl-crt-fx";
+    crt.innerHTML = '<div class="hl-crt-beam"></div>';
+    crt.setAttribute("aria-hidden", "true");
+    document.body.appendChild(crt);
+    crt.onanimationend = event => {
+      if (event.target === crt) crt.classList.remove("is-playing");
+    };
+    function playCrtTransition() {
+      crt.classList.remove("is-playing");
+      void crt.offsetWidth;
+      crt.classList.add("is-playing");
+    }
+
+    const privacyButton = document.getElementById("hl-cap-privacy");
+    const vddButton = document.getElementById("hl-cap-vdd");
+    const preAcquiredVdd = !isSplitWindow && ctx.virtualDisplayActive === true;
+    const vddAvailable = preAcquiredVdd || (!isSplitWindow && Boolean(ctx.virtualDisplayReady));
+    vddButton.style.display = vddAvailable ? "inline-flex" : "none";
+    const splitButton = document.getElementById("hl-cap-split");
+    const permBanner = document.getElementById("hl-perm-banner");
+    const toast = document.getElementById("hl-toast");
+    privacyButton.hidden = isSplitWindow;
+    document.getElementById("hl-cap-cad").hidden = ctx.remoteOs === "macos";
+    if (ctx.remoteOs === "macos") document.getElementById("hl-cap-lock").textContent = "锁屏";
+    let permDismissed = false;
+    document.getElementById("hl-perm-close").onclick = () => {
+      permDismissed = true;
+      permBanner.hidden = true;
+    };
+    let toastTimer;
+    let noticeUntil = 0;
+    function showToast(text, duration = 2200) {
+      if (text === "已应用" && Date.now() < noticeUntil) return;
+      toast.textContent = text;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.hidden = true; }, duration);
+    }
+    const checkedFormats = new WeakSet();
+    const pendingDowngrades = new Set();
+    let pendingApply = null;
+    window.__HOMELOOK_ON_DOWNGRADE__ = reasons => {
+      reasons.forEach(reason => pendingDowngrades.add(reason));
+    };
+    function showStreamNotice(reasons, failure, success) {
+      const notice = reasons?.join("；");
+      if (notice || failure) {
+        noticeUntil = Date.now() + 4500;
+        showToast(failure && notice ? failure + "（" + notice + "）" : failure || notice, 4500);
+      } else if (success) showToast(success);
+    }
+    function launchDowngrades(app, view, reasons) {
+      if (checkedFormats.has(view)) return [];
+      checkedFormats.add(view);
+      const notices = [...new Set([...(reasons || []), ...pendingDowngrades])];
+      pendingDowngrades.clear();
+      const settings = app._lastStreamingSettings;
+      const hdr = view._hdrEnabled ?? app._nativeFormat?.hdr ?? settings?.hdr_enabled;
+      const chroma = view._yuv444 ?? settings?.chroma_444_enabled;
+      if (draftStreamSettings.hdr && hdr === false && !notices.some(s => /HDR|SDR/.test(s))) {
+        notices.push("当前屏幕或编解码器不支持 HDR，已回退至 SDR");
+      }
+      if (draftStreamSettings.chroma_444 && chroma === false && !notices.some(s => s.includes("4:4:4"))) {
+        notices.push("当前编解码器不支持 4:4:4，已回退至 4:2:0");
+      }
+      return notices;
+    }
+    function settleApply(app, view) {
+      if (!pendingApply) return;
+      const { target, downgrades, deadline } = pendingApply;
+      if (hasLiveFrame && view === target) {
+        showStreamNotice(launchDowngrades(app, view, downgrades), null, "已应用");
+      } else if (Date.now() >= deadline || (view !== target && app._standbyView !== target) || reconnect) {
+        showStreamNotice(downgrades, "串流设置已保存，重新连接失败");
+      } else return;
+      pendingApply = null;
+    }
+    function refreshPermissionBanner(app) {
+      const currentHost = app?.hostListView?.hosts?.find?.(host => host.uuid === nativeHostUuid);
+      const permission = app?._selectedHost?.nativeDisplay?.input_permission
+        ?? currentHost?.nativeDisplay?.input_permission
+        ?? app?._lastStreamHost?.nativeDisplay?.input_permission;
+      if (permission === true) permDismissed = false;
+      permBanner.hidden = permDismissed || !(permission === false
+        || (permission !== true && ctx.remoteOs === "macos" && ctx.inputPermissionOk === false));
+    }
+    let privacyChanging = false;
+    let privacyCoverageUnverified = false;
+    let nullCurtainPolls = 0;
+    let activePrivacyGen = 0;
+    let clientPrivacySeq = 0;
+    let nextPrivacyPoll = 0;
+
+    function refreshPrivacyButton() {
+      privacyButton.classList.toggle("is-active", privacyModeActive && !privacyCoverageUnverified);
+      privacyButton.title = privacyCoverageUnverified ? "物理屏隐私遮罩未确认" : "";
+      privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
+    }
+    function syncOthersOff(app) {
+      mergeStored(streamKey, { others_off: false });
+      if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = false;
+    }
+    function updatePrivacyMode(enabled, privacyGen = 0) {
+      privacyModeActive = enabled;
+      privacyCoverageUnverified = false;
+      nullCurtainPolls = 0;
+      activePrivacyGen = enabled ? privacyGen : 0;
+      nextPrivacyPoll = Date.now() + 4000;
+      refreshPrivacyButton();
+    }
+    async function setPrivacyCurtain(app, enabled, current = () => !closingSent) {
+      const seq = ++clientPrivacySeq;
+      privacyChanging = true;
+      if (enabled) playCrtTransition();
+      const res = await postWindowAction("set_privacy_curtain", enabled ? {
+        enabled: true, excludePhysical: false
+      } : {
+        enabled: false, ...(activePrivacyGen > 0 ? { privacyGen: activePrivacyGen } : {})
+      });
+      privacyChanging = false;
+      if (seq !== clientPrivacySeq || !current()) return false;
+      if (!res?.ok || res.curtainActive !== enabled) {
+        showToast(enabled ? "无法开启隐私屏" : "无法关闭隐私屏");
+        return false;
+      }
+      updatePrivacyMode(enabled, res.privacyGen);
+      syncOthersOff(app);
+      return true;
+    }
+
+    let splitDisplayId = null;
+    let nextSplitPoll = 0;
+    const launchTimeout = 30000;
+    const connectTimeout = 25000;
+    const firstFrameWait = 30000;
+    const bootstrapDeadline = Date.now() + launchTimeout;
+    const triedDisplayIds = new Set();
+    let pinSubmitted = false;
+    let launchAttemptAt = 0;
+    let fallbackAttemptAt = 0;
+    let displayListEnteredAt = 0;
+    let everStreamed = false;
+    let switchingScreen = false;
+    let stoppingStream = false;
+    let currentDisplayIdx = 0;
+    let queuedDisplayId = null;
+    let ignoredView = null;
+    let activeViewRef = null;
+    let streamViewEnteredAt = 0;
+    let viewConnectedAt = 0;
+    let viewGapStartedAt = 0;
+    let relaunchStartedAt = 0;
+    let startedViewEpoch = -1;
+    let reconnectViewCount = 0;
+    let lastLaunchEpoch = 0;
+    let pendingSwitch = null;
+    const vddDiscoveryTimeout = 26000;
+    let vddState = preAcquiredVdd ? "active" : "off";
+    const vddBusy = () => vddState === "entering" || vddState === "exiting";
+    let defaultVddPending = vddAvailable && !preAcquiredVdd && ctx.defaultVirtualDisplay === true;
+    let previousPhysicalDisplayId = null;
+    let vddTransition = null;
+    let vddCleanup = null;
+    const guardedApps = new WeakSet();
+    const scaledViews = new WeakSet();
+    const presetBitrates = { smooth: 20, hd: 40, original: 60 };
+    let draftStreamSettings = normalizeStreamDraft(ctx.rawStreamSettings || {});
+    let displayScale;
+    const popover = document.getElementById("hl-stream-popover");
+    const keys = document.getElementById("hl-keys");
+    const keysButton = document.getElementById("hl-cap-keys");
+    const micField = document.getElementById("hl-sp-mic");
+    const padField = document.getElementById("hl-sp-gamepad");
+    const applyButton = document.getElementById("hl-sp-apply");
+    popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = event => {
+      event.stopPropagation();
+      if (event.key === "Escape" && !applyButton.disabled) closePopover();
+    };
+    const fields = Object.fromEntries(Object.entries({
+      quality_preset: "quality", bitrate_mbps: "bitrate", resolution: "resolution",
+      fps: "fps", scale_mode: "scale", video_codec: "codec", chroma_444: "chroma",
+      hdr: "hdr", mute_host_audio: "mute",
+    }).map(([key, id]) => [key, document.getElementById("hl-sp-" + id)]));
+    const toggleFields = ["chroma_444", "hdr", "mute_host_audio"];
+    function clampBitrate(value) {
+      const bitrate = Number(value ?? presetBitrates.original);
+      return Number.isFinite(bitrate) ? Math.min(120, Math.max(5, Math.round(bitrate))) : presetBitrates.original;
+    }
+    function normalizeStreamDraft(settings) {
+      const preset = settings.quality_preset;
+      return {
+        ...settings,
+        quality_preset: preset === "custom" || Object.hasOwn(presetBitrates, preset) ? preset : "original",
+        bitrate_mbps: clampBitrate(settings.bitrate_mbps),
+      };
+    }
+    let hasLiveFrame = false;
+    let nextAttemptId = 0;
+    const retiredViews = new WeakSet();
+    let route = ctx.route ?? ctx.connectionPath;
+    let icePath = null;
+    let sampleView, mediaStats, nextSample = 0, nextRouteCheck = 0;
+    let badSamples = 0, goodSamples = 0, congested = false;
+    function connectionPath() {
+      const path = String(route?.path ?? route ?? "").toLowerCase();
+      if (icePath) return icePath;
+      if (/relay|turn/.test(path)) return "relay";
+      if (/^(direct|lan|p2p)$/.test(path)) return "direct";
+      return null;
+    }
+    function adaptiveBitrate(settings) {
+      // Leave custom CBR and Moonlight's own dynamic bitrate controller alone.
+      return settings?.stream_bitrate_auto !== true
+        && (settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom";
+    }
+    function limitedRate(kbps, adaptive) {
+      return adaptive && (connectionPath() === "relay" || congested)
+        ? Math.min(kbps, 24000) : kbps;
+    }
+    // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
+    prepareLaunch = settings => {
+      // MoonlightWeb checks browser support before launch. Preserve its veto.
+      const mic = inputPrefs.mic && settings.mic_enabled !== false;
+      settings = { ...settings, ...streamInputs(), mic, mic_enabled: mic };
+      const adaptive = adaptiveBitrate(settings);
+      const rate = limitedRate(settings.stream_bitrate, adaptive);
+      if (rate > 0 && rate < settings.stream_bitrate) {
+        settings = { ...settings, stream_bitrate: rate, stream_bitrate_auto: false };
+      }
+      return { settings, adaptive };
+    };
+    function configuredRate() {
+      return presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
+    }
+    function streamRate(app) {
+      const launched = launchRates.get(app?.streamView);
+      if (launched) return launched;
+      const requested = app?._degradeOverrides?.stream_bitrate || app?._lastStreamingSettings?.stream_bitrate || configuredRate() * 1000;
+      return { requested, effective: requested, adaptive: adaptiveBitrate(app?._lastStreamingSettings) };
+    }
+    function codecName(codec) {
+      const name = String(codec ?? "").toLowerCase().replace(/^video\//, "").replace(".", "");
+      if (/^(hevc|h265|hev1|hvc1)/.test(name)) return "HEVC";
+      if (/^(av1|av01)/.test(name)) return "AV1";
+      if (/^(h264|avc)/.test(name)) return "H.264";
+      if (/^vp[89]$/.test(name)) return name.toUpperCase();
+      return null;
+    }
+    function refreshStreamStatusBadge(app = window.__HOMELOOK_APP__) {
+      const view = app?.streamView;
+      const live = hasLiveFrame && view && (codecName(sampleView === view && mediaStats?.codec) || codecName(view.videoCodec));
+      const configured = codecName(draftStreamSettings.video_codec) || "自动";
+      const codec = live ? "实况 " + live : "配置 " + configured;
+      const path = connectionPath();
+      const pathLabel = path === "relay" ? "中继" : path === "direct" ? "直连" : "路径未知";
+      const { requested, effective } = streamRate(app);
+      const rate = effective / 1000 + "M";
+      const bitrate = effective < requested
+        ? (path === "relay" ? "中继自适应 " : pathLabel + " · 弱网自适应 ") + rate
+        : pathLabel + " · " + (app?._lastStreamingSettings?.stream_bitrate_auto ? "动态" : "CBR " + rate);
+      const status = codec + " · " + bitrate;
+      if (streamStatus.textContent !== status) streamStatus.textContent = status;
+      hostButton.title = hostName + " · 串流设置 · " + status + "（配置 " + configured + " · CBR " + configuredRate() + "M）";
+    }
+    function readMediaStats(report, sample) {
+      let pair, selected, inbound;
+      report.forEach(stat => {
+        if (stat.type === "transport" && stat.selectedCandidatePairId) selected = report.get(stat.selectedCandidatePairId);
+        if (stat.type === "candidate-pair" && (stat.selected || (stat.nominated && stat.state === "succeeded"))) pair = stat;
+        if (stat.type === "inbound-rtp" && (stat.kind ?? stat.mediaType) === "video" && !stat.isRemote
+            && (!inbound || stat.bytesReceived > inbound.bytesReceived)) inbound = stat;
+      });
+      pair = selected || pair;
+      if (pair) {
+        const local = report.get(pair.localCandidateId);
+        const remote = report.get(pair.remoteCandidateId);
+        const types = [local?.candidateType, remote?.candidateType];
+        const address = remote?.address ?? remote?.ip;
+        // The injected loopback ICE candidate can itself be carried over an EasyTier relay.
+        if (types.includes("relay")) icePath = "relay";
+        else if (types.every(t => ["host", "srflx", "prflx"].includes(t))) {
+          icePath = ctx.tunnel && (!address || address === "127.0.0.1" || address === "::1") ? null : "direct";
+        }
+      }
+      let loss;
+      if (inbound) {
+        sample.codec = report.get(inbound.codecId)?.mimeType;
+        const prev = sample.previous;
+        if (prev && prev.id === inbound.id) {
+          const received = inbound.packetsReceived - prev.packetsReceived;
+          const lost = Math.max(0, inbound.packetsLost - prev.packetsLost);
+          if (received >= 0 && received + lost > 0) loss = lost / (received + lost);
+        }
+        sample.previous = inbound;
+      }
+      return { rtt: pair?.currentRoundTripTime * 1000, loss };
+    }
+    function observeQuality(rtt, loss) {
+      if (!Number.isFinite(rtt) && !Number.isFinite(loss)) return;
+      const poor = rtt >= 180 || loss >= 0.05;
+      badSamples = poor ? badSamples + 1 : 0;
+      goodSamples = !poor && !(rtt > 120 || loss > 0.02) ? goodSamples + 1 : 0;
+      if (badSamples >= 3) congested = true;
+      if (goodSamples >= 5) congested = false;
+    }
+    async function sampleNetwork(app, view, now) {
+      const pc = view.webrtc?.pc ?? view.pc;
+      if (view !== sampleView || mediaStats?.pc !== pc) {
+        sampleView = view;
+        mediaStats = { pc };
+        nextSample = 0;
+        if (!pc) icePath = null;
+      }
+      if (now < nextSample || mediaStats.pending) return;
+      nextSample = now + 2000;
+      const sample = mediaStats;
+      sample.pending = true;
+      const current = () => sample === mediaStats && view === app.streamView && hasLiveFrame && !closingSent && !reconnect;
+      try {
+        let tunnelStats;
+        if (ctx.tunnel && now >= nextRouteCheck) {
+          nextRouteCheck = now + 6000;
+          const status = await postWindowAction("tunnel_status");
+          if (!current()) return;
+          if (status?.tunnelDown) return beginReconnect(app, 3, Date.now());
+          if (status?.route) {
+            route = status.route;
+            const loss = String(route.loss);
+            tunnelStats = { rtt: parseFloat(route.rttMs), loss: parseFloat(loss) / (loss.endsWith("%") ? 100 : 1) };
+          }
+        }
+        let media;
+        if (pc?.getStats) {
+          let report;
+          try { report = await pc.getStats(); } catch (_) {}
+          if (!current()) return;
+          if (report) media = readMediaStats(report, sample);
+        }
+        observeQuality(Number.isFinite(media?.rtt) ? media.rtt : tunnelStats?.rtt, media?.loss ?? tunnelStats?.loss);
+        refreshStreamStatusBadge(app);
+        const { requested, effective, adaptive } = streamRate(app);
+        const target = limitedRate(requested, adaptive);
+        if (sample.rateTarget !== target) {
+          sample.rateTarget = target;
+          sample.rateFailures = sample.retryAt = 0;
+        }
+        if (target === effective || !canSwitch(app) || vddBusy() || openingSplit
+            || typeof app._relaunchTransport !== "function" || now < sample.retryAt || sample.rateFailures > 3) return;
+        // sample.pending serializes launches. Retry an unchanged view after 2, 4 and 8 seconds.
+        try {
+          await app._relaunchTransport(app._transportIndex || 0);
+        } catch (_) {}
+        if (current()) {
+          sample.rateFailures++;
+          if (sample.rateFailures > 3) showToast("网络码率调整失败");
+          else sample.retryAt = Date.now() + 2000 * 2 ** (sample.rateFailures - 1);
+        }
+      } finally {
+        sample.pending = false;
+      }
+    }
+    function applyDisplayScale(mode) {
+      displayScale = mode === "fill" ? "fill" : "contain";
+      try { localStorage.setItem("mw-hl-display-scale", displayScale); } catch (_) {}
+      document.body.classList.toggle("hl-scale-fill", displayScale === "fill");
+      window.__HOMELOOK_APP__?.streamView?._invalidateMediaRect?.();
+    }
+    applyDisplayScale(draftStreamSettings.scale_mode);
+    refreshStreamStatusBadge();
+
+    function refreshBitrateField() {
+      document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
+    }
+    fields.quality_preset.onchange = refreshBitrateField;
+    function closePopover() {
+      popover.hidden = true;
+      keys.hidden = true;
+      zone.classList.remove("is-pinned");
+      hostButton.setAttribute("aria-expanded", "false");
+      keysButton.setAttribute("aria-expanded", "false");
+      window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
+    }
+    keysButton.onclick = () => {
+      if (applyButton.disabled) return;
+      const open = keys.hidden;
+      closePopover();
+      if (!open) return;
+      keys.hidden = false;
+      zone.classList.add("is-pinned");
+      keysButton.setAttribute("aria-expanded", "true");
+    };
+    window.addEventListener("pointerdown", event => {
+      if (!keys.hidden && !zone.contains(event.target)) closePopover();
+    }, true);
+    hostButton.onclick = () => {
+      if (applyButton.disabled) return;
+      if (!popover.hidden) return closePopover();
+      if (!keys.hidden) closePopover();
+      refreshMicField();
+      padField.checked = inputPrefs.gamepad;
+      for (const [key, field] of Object.entries(fields)) {
+        if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
+        else field.value = String(draftStreamSettings[key] ?? "");
+      }
+      fields.scale_mode.value = displayScale;
+      refreshBitrateField();
+      popover.hidden = false;
+      zone.classList.add("is-pinned");
+      hostButton.setAttribute("aria-expanded", "true");
+      fields.quality_preset.focus();
+    };
+    document.getElementById("hl-sp-cancel").onclick = () => {
+      if (!applyButton.disabled) closePopover();
+    };
+    applyButton.onclick = async () => {
+      if (applyButton.disabled) return;
+      const nextSettings = { ...draftStreamSettings };
+      for (const [key, field] of Object.entries(fields)) {
+        nextSettings[key] = toggleFields.includes(key) ? field.checked : field.value;
+      }
+      nextSettings.fps = Number(nextSettings.fps);
+      nextSettings.bitrate_mbps = Number(nextSettings.bitrate_mbps);
+      if (nextSettings.quality_preset === "custom" && !fields.bitrate_mbps.reportValidity()) return;
+      const coreChanged = Object.keys(fields).some(key =>
+        key !== "scale_mode" && nextSettings[key] !== draftStreamSettings[key]);
+      const mic = micField.checked, gamepad = padField.checked;
+      const micChanged = mic !== micChecked;
+      const padChanged = gamepad !== inputPrefs.gamepad;
+      const scaleChanged = nextSettings.scale_mode !== displayScale;
+      if (!coreChanged && !scaleChanged && !micChanged && !padChanged) return closePopover();
+      const app = window.__HOMELOOK_APP__;
+      if ((coreChanged || micChanged) && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
+      if (micChanged && mic && (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)) {
+        refreshMicField();
+        return showToast("当前窗口不支持麦克风");
+      }
+
+      const previousScale = displayScale;
+      applyButton.disabled = true;
+      applyDisplayScale(nextSettings.scale_mode);
+      const patch = !coreChanged
+        ? { scale_mode: nextSettings.scale_mode }
+        : Object.fromEntries(Object.keys(fields).map(key => [key, nextSettings[key]]));
+      const res = coreChanged || scaleChanged
+        ? await postWindowAction("save_stream_settings", { settings: patch })
+        : { ok: true };
+      applyButton.disabled = false;
+      if (!res?.ok) {
+        applyDisplayScale(previousScale);
+        return showToast(coreChanged ? "保存串流设置失败" : "保存缩放模式失败");
+      }
+      draftStreamSettings = normalizeStreamDraft(res.streamSettings || { ...draftStreamSettings, ...patch });
+      if (micChanged || padChanged) {
+        saveInputPrefs({ ...(micChanged ? { mic } : {}), ...(padChanged ? { gamepad } : {}) });
+      }
+      closePopover();
+      if (!coreChanged && !micChanged) {
+        showToast("已应用");
+        return;
+      }
+
+      const settings = { ...app._lastStreamingSettings, ...res.moonlight, ...streamInputs(),
+        quality_preset: draftStreamSettings.quality_preset, others_off: wantsOthersOff() };
+      if (typeof window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ === "function") {
+        try {
+          await window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(settings, app._lastStreamHost, app);
+        } catch (_) {}
+      }
+      const downgrades = settings._hlDowngrades;
+      pendingDowngrades.clear();
+      delete settings._hlDowngrades;
+      // The clamp may have awaited hardware checks while the other window changed inputs.
+      Object.assign(settings, streamInputs());
+      if (coreChanged) {
+        const coreKeys = [...Object.keys(res.moonlight || {}), "quality_preset", "codec_auto"];
+        mergeStored(streamKey, Object.fromEntries(coreKeys.map(key => [key, settings[key]])));
+      }
+      // Recompute the native launch fields that are normally resolved by launchApp.
+      app._fpsAuto = draftStreamSettings.fps === 0;
+      delete settings.stream_fps_max;
+      app._applyResolvedFps?.(settings);
+      const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({
+        mode: settings.stream_resolution,
+        height: settings.stream_height,
+      }, {
+        nativeHost: true,
+        virtualDisplay: app._lastStreamApp?.isMadeForStream === true,
+      });
+      if (size) {
+        const bounded = app._applyPixelBudget?.(settings, size, settings.stream_resolution, app._fpsAuto) || size;
+        app._applyResolvedSize?.(settings, bounded);
+        app._sizeFollowsScreen = size.followsScreen && app._lastStreamApp?.isGamescope !== true;
+      }
+      if (app._lastStreamingSettings) Object.assign(app._lastStreamingSettings, settings);
+      else app._lastStreamingSettings = settings;
+      if (!settings.stream_fps_max) delete app._lastStreamingSettings.stream_fps_max;
+      app._degradeOverrides = null;
+      refreshStreamStatusBadge(app);
+      if (closingSent || app.state !== "streaming") {
+        showStreamNotice(downgrades, null, "已保存串流设置");
+        return;
+      }
+      const index = app._transportIndex || 0;
+      const seamless = !isSplitWindow && !splitOpen && !privacyModeActive && app._dualSupported !== false
+        && !app._relaunching && !app._standbyView && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
+      showToast("正在应用串流参数并重连");
+      const previousView = app.streamView;
+      let reconnectFailure;
+      try {
+        const relaunch = seamless ? app._seamlessRelaunch(index) : app._relaunchTransport(index);
+        scheduleTick();
+        await relaunch;
+        if (app.state !== "streaming" || (!app.streamView && !app._standbyView) || reconnect) {
+          reconnectFailure = "串流设置已保存，重连未完成";
+        }
+      } catch (_) {
+        reconnectFailure = "串流设置已保存，重新连接失败";
+      }
+      refreshStreamStatusBadge(app);
+      const target = app._standbyView || app.streamView;
+      if (!reconnectFailure && target !== previousView) {
+        pendingApply = { target, downgrades, deadline: Date.now() + firstFrameWait };
+        scheduleTick(0);
+      } else {
+        showStreamNotice(downgrades, reconnectFailure, "已应用");
+      }
+    };
+
+    refreshPrivacyButton();
+    refreshPermissionBanner(window.__HOMELOOK_APP__);
+
+    function showVeil(title, sub, showErrorActions) {
+      const t = document.getElementById("hl-veil-title");
+      const s = document.getElementById("hl-veil-sub");
+      const sp = document.getElementById("hl-veil-spinner");
+      const act = document.getElementById("hl-veil-actions");
+      if (t) t.textContent = title;
+      if (s) s.textContent = sub || "";
+      if (sp) sp.style.display = showErrorActions ? "none" : "block";
+      if (act) act.style.display = showErrorActions ? "flex" : "none";
+      veil.classList.remove("is-hidden");
+    }
+
+    function hideVeil() {
+      veil.classList.add("is-hidden");
+    }
+
+    function queryDisplayCards(app) {
+      const nativeSelector = '#view-hosts .host-card[data-uuid="moonlightweb-native-host"]';
+      const appHostUuid = app._nav?.mainState?.hostUuid;
+      if (app.state === "app_list" && appHostUuid && appHostUuid !== nativeHostUuid) return [];
+      const cardSelector = " .app-card:not(.app-card--off)";
+      const roots = app.state === "app_list"
+        ? ["#view-apps", "#main-content .apps-grid", nativeSelector]
+        : [nativeSelector];
+      const hostEntry = app.hostListView?.appsByHost?.[nativeHostUuid];
+      const models = hostEntry?.apps;
+      const useHostModels = hostEntry?.fromCache !== true && models?.length && findNativeLaunchHost(app);
+      const displays = [];
+      for (const root of roots) {
+        for (const el of document.querySelectorAll(root + cardSelector)) {
+          const hostCard = el.closest(".host-card");
+          if (hostCard && hostCard.getAttribute("data-uuid") !== nativeHostUuid) continue;
+          const id = el.getAttribute("data-app-id");
+          if (!id) continue;
+          const hostModel = models?.find(model => String(model.id) === id);
+          if (useHostModels && !hostModel) continue;
+          const model = hostModel || findAppModel(app, id);
+          const name = el.querySelector(".app-card-name")?.textContent?.trim() || "";
+          const virtual = isVirtualDisplay(model, id, name);
+          if (isModelHostApp(model, virtual) || isModelOff(model)) continue;
+          if (el.querySelector(".app-card-image img")) continue;
+          if (!el.querySelector(".app-card-image--host") && !virtual) continue;
+          displays.push({ id, label: name || "屏幕", virtual, el });
+        }
+        if (displays.length) break;
+      }
+      if (useHostModels) {
+        for (const model of models) {
+          const id = String(model.id);
+          const virtual = isAppModelVirtual(model);
+          if (!isModelHostApp(model, virtual) && !isModelOff(model) && !displays.some(card => card.id === id)) {
+            displays.push({ id, label: model.displayName || model.name || "屏幕", virtual, el: null });
+          }
+        }
+      }
+      return displays;
+    }
+
+    function physicalDisplaysOf(list = cachedDisplays) {
+      return list.filter(card => !card.virtual && !card.off);
+    }
+
+    function refreshScreenButton() {
+      const btn = document.getElementById("hl-cap-screen");
+      if (!btn) return;
+      btn.disabled = vddState !== "off";
+      const physicals = physicalDisplaysOf();
+      const activeCard = cachedDisplays[currentDisplayIdx];
+      const rawIdx = physicals.findIndex(card => card.id === activeCard?.id);
+      const physIdx = rawIdx >= 0 ? rawIdx : 0;
+      splitButton.disabled = isSplitWindow || !(ctx.controllerMonitors >= 2) || physicals.length < 2;
+      splitButton.style.display = splitButton.disabled ? "none" : "inline-flex";
+      if (physicals.length > 1) {
+        btn.style.display = "inline-flex";
+        btn.textContent = "切屏 (" + (physIdx + 1) + "/" + physicals.length + ")";
+      } else {
+        btn.style.display = "none";
+      }
+    }
+
+    function attemptCurrent(attempt) {
+      return attempt && reconnect?.attempt === attempt && !closingSent
+        && !attempt.failed && Date.now() < attempt.deadline;
+    }
+    function mayStartView(source) {
+      if (closingSent || retiredViews.has(source)) return false;
+      if (!reconnect) return true;
+      const attempt = reconnect.attempt;
+      return attemptCurrent(attempt) && attempt.launched && source !== ignoredView
+        && (!viewAttempts.has(source) || viewAttempts.get(source) === attempt.id);
+    }
+    function bindView(view, source) {
+      if (!view || !mayStartView(view)) return false;
+      bindStreamInput(view);
+      const attempt = reconnect?.attempt;
+      const id = viewAttempts.get(view) ?? viewAttempts.get(source) ?? attempt?.id ?? 0;
+      viewAttempts.set(view, id);
+      attempt?.views.add(view);
+      if (launchRates.has(source)) launchRates.set(view, launchRates.get(source));
+      return true;
+    }
+
+    // MoonlightWeb's async methods keep their receiver across awaits.
+    function guardedReceiver(app, epoch) {
+      const isCurrent = () => !closingSent && epoch === launchEpoch;
+      return new Proxy(app, {
+        get(target, key, receiver) {
+          if (key === "_homeLookMayQuitAbortedLaunch") return epoch === lastLaunchEpoch;
+          if (!isCurrent()) {
+            if (key === "_startupAborted") return true;
+            if (key === "streamView" || key === "hostListView") return null;
+          }
+          const value = Reflect.get(target, key, receiver);
+          if (typeof value !== "function") return value;
+          return (...args) => {
+            if (isCurrent()) return value.apply(receiver, args);
+          };
+        },
+        set(target, key, value) {
+          if (!isCurrent()) return true;
+          if (key === "streamView" && value && !bindView(value)) return true;
+          return Reflect.set(target, key, value);
+        }
+      });
+    }
+    function installLaunchGuards(app) {
+      if (guardedApps.has(app)) return;
+      guardedApps.add(app);
+
+      const startView = app._startStreamView;
+      const createView = app._createStreamView;
+      if (typeof createView === "function") {
+        app._createStreamView = function(result, ...args) {
+          if (!mayStartView(result)) return null;
+          const view = createView.call(this, result, ...args);
+          bindView(view, result);
+          return view;
+        };
+      }
+      const transportFailed = app._onTransportFailed;
+      if (typeof transportFailed === "function") {
+        app._onTransportFailed = function(reason) {
+          // A recovery owns its own retry budget, including failures reported asynchronously.
+          if (!reconnect) return transportFailed.call(this, reason);
+          if (["certificate_changed", "key_refused", "host_key_missing", "reconnect_refused"].includes(reason)) {
+            return void disconnect("远端拒绝重连");
+          }
+          if (reconnect.attempt) reconnect.attempt.failed = true;
+        };
+      }
+      const linkLost = app._onLiveLinkLost;
+      if (typeof linkLost === "function") {
+        app._onLiveLinkLost = function(view) {
+          if (!everStreamed || switchingScreen) return linkLost.call(this, view);
+          if (view === app.streamView && !view._takenOver && !view._manualQuitting && !app._relaunching) {
+            beginReconnect(app, view.webrtc?.pc ? 1 : 2, Date.now());
+          }
+        };
+      }
+      if (typeof startView === "function") {
+        app._startStreamView = function(...args) {
+          if (!mayStartView(args[0])) return;
+          const result = startView.apply(this, args);
+          bindView(this.streamView, args[0]);
+          startedViewEpoch = launchEpoch;
+          return result;
+        };
+      }
+      const launch = app.launchApp;
+      if (typeof launch === "function") {
+        app.launchApp = function(...args) {
+          if (closingSent || (reconnect && !reconnect.attempt?.launched)) return;
+          if (app.state === "launching" || app.state === "streaming") {
+            return launch.apply(this, args);
+          }
+          const epoch = ++launchEpoch;
+          lastLaunchEpoch = epoch;
+          return launch.apply(guardedReceiver(app, epoch), args);
+        };
+      }
+      const relaunch = app._doRelaunchTransport;
+      if (typeof relaunch === "function") {
+        app._doRelaunchTransport = async function(...args) {
+          const epoch = launchEpoch;
+          const isCurrent = () => epoch === launchEpoch;
+          if (isCurrent()) {
+            relaunchStartedAt = Date.now();
+            viewGapStartedAt = Date.now();
+          }
+          const result = await relaunch.apply(guardedReceiver(app, epoch), args);
+          if (isCurrent() && app.state === "streaming" && app.streamView) startedViewEpoch = epoch;
+          return isCurrent() ? result : null;
+        };
+      }
+      const seamless = app._seamlessRelaunch;
+      if (typeof seamless === "function") {
+        app._seamlessRelaunch = function(index) {
+          if (isSplitWindow || splitOpen || openingSplit || privacyModeActive) {
+            return app._relaunchTransport?.(index);
+          }
+          return seamless.call(guardedReceiver(app, launchEpoch), index);
+        };
+      }
+      const screenChanged = app._onClientScreenChanged;
+      if (typeof screenChanged === "function") {
+        app._onClientScreenChanged = function(...args) {
+          if (vddState === "off") return screenChanged.apply(this, args);
+        };
+      }
+      const restore = app._restoreLiveQuality;
+      if (typeof restore === "function") {
+        app._restoreLiveQuality = function(...args) {
+          const result = restore.apply(this, args);
+          if (!isSplitWindow && this._lastStreamingSettings) {
+            this._lastStreamingSettings.others_off = wantsOthersOff();
+          }
+          return result;
+        };
+      }
+    }
+
+    async function stopStream(app) {
+      const view = app.streamView;
+      const wasIgnored = view === ignoredView;
+      ignoredView = view || ignoredView;
+      const epoch = ++launchEpoch;
+      app._relaunching = false;
+      try {
+        if (view && !wasIgnored) await view.quit?.({ silent: true });
+      } catch (_) {}
+      if (epoch !== launchEpoch || closingSent) return;
+      if (!view || wasIgnored || app.state === "launching" || app.state === "streaming") {
+        try {
+          await guardedReceiver(app, epoch)._abortStreamStartup?.();
+        } catch (_) {}
+      }
+    }
+
+    function stopForRecovery(app) {
+      if (stoppingStream) return;
+      stoppingStream = true;
+      void stopStream(app).finally(() => { stoppingStream = false; });
+    }
+
+    function findNativeLaunchHost(app) {
+      return [app._selectedHost, app._lastStreamHost].find(host => host?.uuid === nativeHostUuid)
+        || app.hostListView?.hosts?.find(host => host.uuid === nativeHostUuid);
+    }
+
+    function launchDisplay(app, cards, display, now, isFallback = false) {
+      let liveEl = display.el && display.el.isConnected !== false ? display.el : null;
+      if (!liveEl && display.el) {
+        liveEl = queryDisplayCards(app).find(card => card.id === display.id)?.el || null;
+        if (liveEl?.isConnected === false) liveEl = null;
+      }
+      const host = liveEl ? null : findNativeLaunchHost(app);
+      const model = liveEl ? null : findAppModel(app, display.id);
+      if (!liveEl && (!host || !model || isModelHostApp(model) || isModelOff(model)
+        || typeof app.launchApp !== "function")) return false;
+      cachedDisplays = cards;
+      currentDisplayIdx = cards.indexOf(display);
+      refreshScreenButton();
+      triedDisplayIds.add(display.id);
+      queuedDisplayId = null;
+      launchAttemptAt = now;
+      fallbackAttemptAt = isFallback ? now : 0;
+      activeViewRef = null;
+      streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
+      reconnectViewCount = 0;
+      if (!reconnect) showVeil("正在开启桌面画面", display.label, false);
+      if (liveEl) liveEl.click();
+      else void app.launchApp(host, model);
+      return true;
+    }
+
+    function recoverDisplay(app, now) {
+      if (everStreamed && !switchingScreen && !vddBusy() && !fallbackAttemptAt) {
+        return beginReconnect(app, 2, now);
+      }
+      if (isSplitWindow) {
+        stopWatchdog();
+        showVeil("无法建立分屏画面", "请检查网络后重试", true);
+        stopForRecovery(app);
+        return;
+      }
+      if (vddState === "entering") return failVirtualDisplay(app, vddTransition);
+      if (vddState === "active" && cachedDisplays[currentDisplayIdx]?.virtual) return exitVirtualDisplay(app);
+      const latest = queryDisplayCards(app);
+      const physicalStillPresent = latest.length === 0 || latest.some(card => !card.virtual);
+      const cards = physicalStillPresent
+        ? [...latest, ...cachedDisplays.filter(card => !latest.some(other => other.id === card.id))]
+        : latest;
+      const untried = cards.filter(card => !card.off && !triedDisplayIds.has(card.id) && card.id !== queuedDisplayId);
+      const allowVirtual = !privacyModeActive && !physicalDisplaysOf(cards).length;
+      const next = physicalDisplaysOf(untried)[0] || (allowVirtual && untried.find(card => card.virtual));
+      if (next) {
+        fallbackAttemptAt = now;
+        queuedDisplayId = next.id;
+        showVeil("正在开启桌面画面", next.label, false);
+      } else {
+        disconnectVirtualDisplay();
+        stopWatchdog();
+        showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+      }
+      stopForRecovery(app);
+    }
+
+    function fastSwitchDisplay(app, nextCard, forceInPlace = false) {
+      const nextModel = findAppModel(app, nextCard.id);
+      function applyLaunchOverrides() {
+        lastLaunchEpoch = ++launchEpoch;
+        app._lastStreamApp = nextModel;
+        app._sizeOnVirtualDisplay = Boolean(nextModel?.isMadeForStream || nextCard?.virtual);
+        if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = wantsOthersOff();
+        currentDisplayIdx = cachedDisplays.findIndex(card => card.id === nextCard.id);
+        refreshScreenButton();
+      }
+
+      const index = app._transportIndex || 0;
+      if (!forceInPlace && !isSplitWindow && !splitOpen && !openingSplit && !privacyModeActive
+          && app.state === "streaming" && app._dualSupported !== false
+          && typeof app._seamlessRelaunch === "function"
+          && !app._standbyView && !app._standbyLaunching && nextModel) {
+        pendingSwitch = {
+          view: app.streamView, app: app._lastStreamApp, index: currentDisplayIdx,
+          sizeOnVirtualDisplay: app._sizeOnVirtualDisplay
+        };
+        applyLaunchOverrides();
+        scheduleTick();
+        showToast("正在切换至 " + nextCard.label);
+        void Promise.resolve(app._seamlessRelaunch(index)).catch(() => {
+          if (pendingSwitch && app.state === "streaming") fastSwitchDisplay(app, nextCard, true);
+        });
+        return;
+      }
+      if (app.state === "streaming" && !app._relaunching && typeof app._relaunchTransport === "function" && nextModel) {
+        pendingSwitch = null;
+        switchingScreen = true;
+        launchAttemptAt = relaunchStartedAt = Date.now();
+        triedDisplayIds.clear();
+        triedDisplayIds.add(nextCard.id);
+        applyLaunchOverrides();
+        scheduleTick();
+        showToast("正在切换至 " + nextCard.label);
+        void Promise.resolve(app._relaunchTransport(index)).catch(() => {});
+        return;
+      }
+      switchingScreen = true;
+      launchAttemptAt = Date.now();
+      fallbackAttemptAt = 0;
+      triedDisplayIds.clear();
+      queuedDisplayId = nextCard.id;
+      scheduleTick();
+      showVeil("正在切换屏幕", nextCard.label, false);
+      stopForRecovery(app);
+    }
+
+    function canSwitch(app) {
+      return app?.state === "streaming" && !closingSent && !reconnect && !pendingApply && !switchingScreen && !pendingSwitch
+        && !privacyChanging && !applyButton.disabled
+        && !app._relaunching && !app._standbyView && !app._standbyLaunching;
+    }
+
+    function setVddState(state) {
+      vddState = state;
+      vddButton.disabled = vddBusy();
+      const pressed = state === "active" || state === "exiting";
+      vddButton.classList.toggle("is-active", pressed);
+      vddButton.setAttribute("aria-pressed", String(pressed));
+      refreshScreenButton();
+    }
+
+    function releaseVirtualDisplay() {
+      if (vddCleanup) return vddCleanup;
+      const needsExit = vddState === "active" || vddState === "exiting" || vddTransition?.requested;
+      clearTimeout(vddTransition?.timeout);
+      vddTransition = null;
+      setVddState(needsExit ? "exiting" : "off");
+      if (!needsExit) return;
+      vddCleanup = postWindowAction("vdd_exit", {}, true).then(result => {
+        if (result?.ok === true) {
+          setVddState("off");
+        } else {
+          setVddState("active");
+          showToast("虚拟屏退出未确认，请点击重试");
+        }
+      }).finally(() => { vddCleanup = null; });
+      return vddCleanup;
+    }
+
+    function switchVddStream(app, cards, display) {
+      if (vddTransition) {
+        vddTransition.displayId = display.id;
+        vddTransition.view = app.streamView;
+      }
+      cachedDisplays = cards;
+      fastSwitchDisplay(app, display, true);
+    }
+
+    function restorePhysicalDisplay(app) {
+      const latest = queryDisplayCards(app);
+      const cards = physicalDisplaysOf(latest).length ? latest : cachedDisplays;
+      const physicals = physicalDisplaysOf(cards);
+      const display = physicals.find(card => card.id === previousPhysicalDisplayId) || physicals[0];
+      if (display) switchVddStream(app, cards, display);
+      return Boolean(display);
+    }
+
+    function failVirtualDisplay(app, transition, rejected = false) {
+      if (transition !== vddTransition) return;
+      void releaseVirtualDisplay();
+      if (transition.displayId) restorePhysicalDisplay(app);
+      showToast(rejected ? "无法开启虚拟屏，已保留物理屏" : "虚拟屏启动超时，已保留物理屏");
+    }
+
+    async function enterVirtualDisplay(app) {
+      if (!vddAvailable || vddState !== "off" || vddCleanup || openingSplit || !canSwitch(app)) return;
+      defaultVddPending = false;
+      const transition = vddTransition = {};
+      setVddState("entering");
+      await new Promise(resolve => setTimeout(resolve, 350));
+      if (vddTransition !== transition) return;
+      transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), vddDiscoveryTimeout);
+      const ratio = window.devicePixelRatio || 1;
+      const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
+      const width = evenClamped(window.innerWidth, 1280, 3840);
+      const height = evenClamped(window.innerHeight, 720, 2400);
+      const streamFps = Number(app._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
+      const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
+      try {
+        transition.requested = true;
+        const result = await postWindowAction(`vdd_enter:${width}x${height}@${fps}`);
+        if (result?.ok !== true) return failVirtualDisplay(app, transition, result?.ok === false);
+        while (vddTransition === transition) {
+          const entry = await app.hostListView?._refreshApps?.(nativeHostUuid);
+          if (vddTransition !== transition) return;
+          const cards = queryDisplayCards(app);
+          const models = new Map((entry?.fromCache === true ? [] : entry?.apps ?? [])
+            .map(model => [String(model.id), model]));
+          // The built-in virtual display card can be present before the VDD lease starts.
+          const display = cards.find(card => card.virtual && card.id !== "1000" && models.has(card.id)
+            && vddNamePattern.test(displayNameText(models.get(card.id), card.label)));
+          if (display && canSwitch(app)) {
+            const current = cachedDisplays[currentDisplayIdx];
+            previousPhysicalDisplayId = current && !current.virtual ? current.id : physicalDisplaysOf(cards)[0]?.id;
+            clearTimeout(transition.timeout);
+            transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), connectTimeout);
+            switchVddStream(app, cards, display);
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      } catch (_) {
+        failVirtualDisplay(app, transition);
+      }
+    }
+
+    function exitVirtualDisplay(app) {
+      if (vddState !== "active" || closingSent) return;
+      if (!cachedDisplays[currentDisplayIdx]?.virtual) return releaseVirtualDisplay();
+      setVddState("exiting");
+      vddTransition = {};
+      if (!restorePhysicalDisplay(app)) return releaseVirtualDisplay();
+      vddTransition.timeout = setTimeout(releaseVirtualDisplay, connectTimeout);
+    }
+
+    function disconnectVirtualDisplay() {
+      defaultVddPending = false;
+      if (vddState !== "off") void releaseVirtualDisplay();
+    }
+
+    setVddState(vddState);
+    vddButton.onclick = () => {
+      const app = window.__HOMELOOK_APP__;
+      if (vddState === "active") return exitVirtualDisplay(app);
+      return enterVirtualDisplay(app);
+    };
+    window.addEventListener("pagehide", unloadStream);
+    window.addEventListener("beforeunload", unloadStream);
+
+    async function switchDisplay() {
+      const app = window.__HOMELOOK_APP__;
+      const physicals = physicalDisplaysOf();
+      if (!canSwitch(app) || physicals.length < 2 || openingSplit || vddState !== "off") return;
+      if (splitOpen) await refreshSplitStatus();
+      const nextPhysicals = physicalDisplaysOf();
+      if (!canSwitch(app) || openingSplit || nextPhysicals.length < 2 || vddState !== "off") return;
+      const activeCard = cachedDisplays[currentDisplayIdx];
+      const rawIdx = nextPhysicals.findIndex(card => card.id === activeCard?.id);
+      const physIdx = rawIdx >= 0 ? rawIdx : 0;
+      fastSwitchDisplay(app, nextPhysicals[(physIdx + 1) % nextPhysicals.length]);
+    }
+    document.getElementById("hl-cap-screen").onclick = switchDisplay;
+
+    splitButton.onclick = async () => {
+      const app = window.__HOMELOOK_APP__;
+      if (!(ctx.controllerMonitors >= 2)) return showToast("控制端仅有一台显示器，无法开启分屏");
+      const physicals = physicalDisplaysOf();
+      if (isSplitWindow || openingSplit || !canSwitch(app) || physicals.length < 2 || vddBusy()) return;
+      openingSplit = true;
+      try {
+        await refreshSplitStatus();
+        if (!canSwitch(app)) return;
+        const activeCard = cachedDisplays[currentDisplayIdx];
+        const nextPhysicals = physicalDisplaysOf();
+        const display = (splitOpen && nextPhysicals.find(card => card.id === splitDisplayId))
+          || nextPhysicals.find(card => card.id !== activeCard?.id);
+        if (!display) {
+          showToast("被控端仅有一台物理显示器，无法开启分屏");
+          return;
+        }
+        if (!splitOpen && app._activeSlot === 1) {
+          // The upstream seamless switch can leave the primary on slot 1.
+          // Move it back before reserving slot 1 for the second window.
+          await app._relaunchTransport?.(app._transportIndex || 0);
+          if (app.state !== "streaming" || app._activeSlot !== 0) {
+            showToast("当前画面无法开启分屏");
+            return;
+          }
+        }
+        const result = await postWindowAction("open_split", { display_id: display.id, display_name: display.label });
+        if (result?.ok) {
+          splitOpen = true;
+          splitDisplayId = display.id;
+        } else {
+          if (result?.single_monitor) {
+            void syncWindowState();
+            showToast("控制端仅有一台显示器，无法开启分屏");
+          } else {
+            showToast(result?.split_busy ? "请先关闭当前分屏窗口" : "无法打开分屏窗口");
+          }
+        }
+      } catch (_) {
+        showToast("无法打开分屏窗口");
+      } finally {
+        openingSplit = false;
+      }
+    };
+
+    privacyButton.onclick = async () => {
+      const app = window.__HOMELOOK_APP__;
+      if (isSplitWindow || !canSwitch(app)) return;
+      const enabled = !privacyModeActive;
+      if (await setPrivacyCurtain(app, enabled) && !closingSent) {
+        showToast(enabled ? "已开启隐私屏保护" : "已关闭隐私屏");
+      }
+    };
+
+    const swap = document.getElementById("hl-swap");
+    const micLabel = document.getElementById("hl-mic-state");
+    let micCapture = null;
+    let micChecked = false;
+    function refreshMicField(keepDraft = false) {
+      // A saved opt-in is not evidence that this window is sending audio.
+      const state = inputPrefs.mic ? micCapture?.state ?? "waiting" : "off";
+      const edited = keepDraft && !popover.hidden && micField.checked !== micChecked;
+      const waiting = state === "waiting" || state === "pending";
+      micChecked = waiting || state === "live";
+      if (!edited) {
+        micField.indeterminate = waiting;
+        micField.checked = micChecked;
+      }
+      micLabel.textContent = ({
+        waiting: "麦克风待连接", pending: "麦克风开启中", live: "麦克风透传中",
+        denied: "麦克风未授权", error: "麦克风不可用", muted: "麦克风已静音"
+      })[state] || "麦克风透传";
+    }
+    function micUplink(app, view) {
+      return view?._mic ?? view?._micUplink ?? app?._micUplink;
+    }
+    function muteMic(mic) {
+      if (!mic) return;
+      try {
+        if (mic.setMuted) Promise.resolve(mic.setMuted(true)).catch(() => mic.close?.());
+        else mic.close?.();
+      } catch (_) { mic.close?.(); }
+    }
+    function setMicState(capture, state) {
+      capture.observed = capture.mic?.state;
+      capture.state = state;
+      refreshMicField(true);
+      if (state === "denied") showToast("麦克风权限被拒绝，请允许访问后重试");
+      if (state === "error") showToast("麦克风透传失败，请检查设备和被控端支持");
+    }
+    async function syncMicCapture(app, view) {
+      if (!inputPrefs.mic || closingSent || view._standby) return;
+      const mic = micUplink(app, view);
+      // Enabling the preference cannot add an uplink to an already negotiated view.
+      if (!mic && !micCapture && view === activeViewRef) return;
+      if (micCapture?.view === view && micCapture.mic === mic) {
+        // Respect later mutes from Moonlight's own shortcut. Never re-open on every tick.
+        if (micCapture.state !== "pending" && mic?.state && mic.state !== micCapture.observed) {
+          setMicState(micCapture, mic.state);
+        }
+        return;
+      }
+      const capture = micCapture = { view, mic, state: "pending" };
+      // A promoted standby may already be opening its inherited live microphone.
+      if (mic?.state === "idle" && mic.muted === false) return setMicState(capture, "waiting");
+      if (["live", "denied", "error"].includes(mic?.state)) return setMicState(capture, mic.state);
+      if (!mic?.setMuted) return setMicState(capture, "error");
+      refreshMicField(true);
+      let state;
+      try {
+        const sending = await mic.setMuted(false);
+        const live = mic.state ? mic.state === "live" : sending === true;
+        state = live ? "live" : mic.state === "denied" ? "denied" : "error";
+      } catch (error) {
+        state = ["NotAllowedError", "SecurityError"].includes(error?.name) ? "denied" : "error";
+      }
+      if (capture !== micCapture || closingSent || app.streamView !== view || micUplink(app, view) !== mic) return;
+      if (state !== "live" && mic.muted === false) muteMic(mic);
+      setMicState(capture, state);
+    }
+    function syncInputPrefs(saved) {
+      const app = window.__HOMELOOK_APP__;
+      const previous = inputPrefs;
+      inputPrefs = controllerInputs(saved);
+      const changed = {};
+      if (previous.swap !== inputPrefs.swap) {
+        app?.streamView?._releaseAllPhysKeys?.();
+        swap.checked = inputPrefs.swap;
+      }
+      if (previous.gamepad !== inputPrefs.gamepad) {
+        padField.checked = changed.gamepad = inputPrefs.gamepad;
+        syncGamepad(app?.streamView);
+        syncGamepad(app?._standbyView);
+      }
+      if (previous.mic !== inputPrefs.mic) {
+        changed.mic = inputPrefs.mic;
+        micCapture = null;
+        if (!inputPrefs.mic) {
+          muteMic(micUplink(app, app?.streamView));
+          muteMic(micUplink(null, app?._standbyView));
+        }
+        refreshMicField();
+      }
+      if (app?._lastStreamingSettings) Object.assign(app._lastStreamingSettings, streamInputs(changed));
+    }
+    function saveInputPrefs(patch) {
+      const saved = mergeStored(inputKey, patch);
+      if ("mic" in patch || "gamepad" in patch) mergeStored(streamKey, streamInputs(patch));
+      syncInputPrefs(saved || { ...inputPrefs, ...patch });
+    }
+    swap.checked = inputPrefs.swap;
+    swap.onchange = () => saveInputPrefs({ swap: swap.checked });
+    window.addEventListener("storage", event => {
+      if (event.key !== inputKey && event.key !== null) return;
+      // Another write may have overtaken the queued event.
+      const saved = readStored(inputKey);
+      if (saved) syncInputPrefs(saved);
+    });
+    const swapName = name => name === "Meta" ? "Control" : name === "Control" ? "Meta" : name;
+    // Map at Moonlight's keyboard handler, before it records held keys. This
+    // leaves browser shortcuts, native paste events and local edits untouched.
+    function mappedKey(event) {
+      const key = swapName(event.key);
+      const code = event.code?.replace(/^(Meta|Control)(?=Left|Right)/, swapName);
+      const keyCode = key === "Control" ? 17 : key === "Meta" ? (code === "MetaRight" ? 92 : 91) : event.keyCode;
+      const overrides = { key, code, keyCode, which: keyCode, ctrlKey: event.metaKey, metaKey: event.ctrlKey, hlSwapped: true };
+      if (event.getModifierState) overrides.getModifierState = name => event.getModifierState(swapName(name));
+      return new Proxy(event, {
+        get(target, prop) {
+          if (Object.hasOwn(overrides, prop)) return overrides[prop];
+          const value = target[prop];
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+      });
+    }
+    function syncGamepad(view) {
+      // Moonlight also applies pending holds when its lazy manager starts.
+      if (inputPrefs.gamepad) view?._releasePads?.("homelook");
+      else view?._holdPads?.("homelook");
+    }
+    const inputViews = new WeakSet();
+    function bindStreamInput(view) {
+      if (inputViews.has(view)) return;
+      inputViews.add(view);
+      if (!inputPrefs.gamepad) syncGamepad(view);
+      for (const method of ["handleKeyDown", "handleKeyUp"]) {
+        const handle = view[method];
+        if (typeof handle !== "function") continue;
+        view[method] = function(event) {
+          if (!inputPrefs.swap || event.isComposing || event.target === ime) return handle.call(this, event);
+          if (this._appleKeyboard && method === "handleKeyUp" && event.key === "Meta") {
+            this._releaseKeysHeldUnderMeta?.();
+          }
+          return handle.call(this, mappedKey(event));
+        };
+      }
+    }
+
+    const imeBar = document.getElementById("hl-ime-bar");
+    const ime = document.getElementById("hl-ime");
+    const imeButton = document.getElementById("hl-cap-ime");
+    function toggleIme(open) {
+      closePopover();
+      imeBar.hidden = !open;
+      imeButton.setAttribute("aria-pressed", String(open));
+      imeButton.classList.toggle("is-active", open);
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (open) {
+        view?._releaseAllPhysKeys?.();
+        ime.focus();
+      } else {
+        ime.blur();
+        view?._focusKeyField?.();
+      }
+    }
+    imeButton.onclick = () => toggleIme(imeBar.hidden);
+    document.getElementById("hl-ime-close").onclick = () => toggleIme(false);
+    let composing = false;
+    function sendImeText() {
+      const text = ime.value;
+      if (!text || composing || imeBar.hidden) return;
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!hasLiveFrame || !view?.webrtc?.send) return showToast("请在画面稳定后重试");
+      if (view._sendTextInput) view._sendTextInput(text);
+      else view.webrtc.send({ type: "textinput", text });
+      ime.value = "";
+    }
+    ime.oncompositionstart = () => { composing = true; };
+    ime.oncompositionend = () => { composing = false; };
+    imeBar.onkeyup = imeBar.onkeypress = event => event.stopPropagation();
+    imeBar.onkeydown = event => {
+      event.stopPropagation();
+      if (composing || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        if (event.key === "Enter") sendImeText();
+        else toggleIme(false);
+      }
+    };
+
+    document.getElementById("hl-cap-lock").onclick = async () => {
+      closePopover();
+      const privacySeq = ++clientPrivacySeq;
+      const result = await postWindowAction("lock_remote");
+      showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
+      if (result?.ok && !isSplitWindow && privacySeq === clientPrivacySeq && !privacyChanging
+          && result.curtainActive === false && result.curtainDesired !== true) {
+        updatePrivacyMode(false);
+      }
+    };
+
+    const imagePath = "/homelook/clipboard-image";
+    async function transfer(path, body) {
+      const response = await fetch(path, {
+        method: body ? "POST" : "GET", body, cache: "no-store",
+        headers: { "X-HomeLook-Window": ctx.windowToken, ...(body && {
+          "Content-Type": path === imagePath ? "image/png" : "application/octet-stream"
+        }) }
+      });
+      if (!response.ok || response.status === 204) throw new Error("传输失败");
+      return response;
+    }
+    const drop = document.getElementById("hl-drop");
+    const draggingFiles = event => Array.from(event.dataTransfer?.types || []).includes("Files");
+    function dragOver(event) {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      drop.hidden = false;
+    }
+    window.addEventListener("dragenter", dragOver, true);
+    window.addEventListener("dragover", dragOver, true);
+    window.addEventListener("dragleave", event => {
+      if (!event.relatedTarget) drop.hidden = true;
+    }, true);
+    window.addEventListener("dragend", () => { drop.hidden = true; }, true);
+    let uploadQueue = Promise.resolve();
+    async function uploadFiles(files) {
+      let failures = 0;
+      for (const [i, file] of files.entries()) {
+        if (closingSent) return;
+        try {
+          if (file.size > maxUpload) throw new Error("文件过大");
+          showToast("正在发送 " + (i + 1) + "/" + files.length + " · " + file.name, 600000);
+          // Fetch reads the File directly. Keep only one upload in flight.
+          const result = await transfer("/homelook/file-upload?name=" + encodeURIComponent(file.name), file);
+          const saved = await result.json();
+          if (!saved.ok) throw new Error("发送失败");
+          showToast("已发送 " + (saved.saved_name || file.name) + " 到被控端下载目录");
+        } catch (_) {
+          failures++;
+          showToast((file.size > maxUpload ? "超过 " + maxUpload / 1048576 + " MB · " : "发送失败 · ") + file.name);
+        }
+      }
+      if (files.length > 1 && failures) showToast("已发送 " + (files.length - failures) + " 个文件，" + failures + " 个失败");
+    }
+    window.addEventListener("drop", event => {
+      drop.hidden = true;
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (!files.length && !draggingFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      uploadQueue = uploadQueue.then(() => uploadFiles(files));
+      return uploadQueue;
+    }, true);
+
+    async function sendPng(png, pasteView) {
+      if (!png || png.type !== "image/png" || !png.size) return showToast("剪贴板没有 PNG 图片");
+      if (png.size > maxPng) return showToast("图片不能超过 16 MB");
+      try {
+        await transfer(imagePath, png);
+        // Empty text replays the chord against the host clipboard. Never
+        // replay into a different view if the transport changed mid-upload.
+        if (pasteView?._clipboardEnabled && pasteView === window.__HOMELOOK_APP__?.streamView && !closingSent) {
+          pasteView.webrtc.send({ type: "clipboardpaste", text: "", injectCtrl: true });
+        }
+        showToast("已同步图片剪贴板");
+      } catch (_) { showToast("同步图片失败"); }
+    }
+    window.addEventListener("paste", event => {
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view || event.target === ime || (event.target !== view._keyField && event.target?.closest?.(
+        "input, textarea, select, [contenteditable=true], #homelook-capsule-zone, #hl-ime-bar"
+      ))) return;
+      const data = event.clipboardData;
+      const png = Array.from(data?.files || []).find(file => file.type === "image/png")
+        || Array.from(data?.items || []).find(item => item.type === "image/png")?.getAsFile();
+      if (!png) return; // Moonlight handles text pastes.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const pending = view._pendingPasteKey;
+      if (pending) {
+        clearTimeout(pending.timer);
+        view._pendingPasteKey = null;
+        view._suppressPasteKeyUpCode = pending.code;
+        if (pending.injectCtrl) view._releaseHeldMeta?.();
+        else view._releaseHeldModifiers?.();
+      }
+      return sendPng(png, view);
+    }, true);
+    document.getElementById("hl-image-send").onclick = async () => {
+      closePopover();
+      try {
+        const items = await navigator.clipboard.read();
+        const item = items.find(entry => entry.types.includes("image/png"));
+        await sendPng(await item?.getType("image/png"));
+      } catch (_) { showToast("无法读取图片，请在画面中粘贴"); }
+    };
+    document.getElementById("hl-image-read").onclick = async () => {
+      closePopover();
+      try {
+        // Start the write within the click gesture, including on WebKit.
+        const image = new ClipboardItem({ "image/png": transfer(imagePath).then(r => r.blob()) });
+        await navigator.clipboard.write([image]);
+        showToast("已取回被控端图片");
+      } catch (_) { showToast("无法取回被控端图片"); }
+    };
+
+    document.getElementById("hl-cap-clip").onclick = async () => {
+      const sv = window.__HOMELOOK_APP__?.streamView;
+      if (!sv?._clipboardEnabled || typeof sv.webrtc?.send !== "function") {
+        return showToast("当前连接未启用剪贴板");
+      }
+      const result = await postWindowAction("read_clipboard");
+      if (!result?.ok) return showToast("读取本地剪贴板失败");
+      if (!result.text) return showToast("本地剪贴板没有文本");
+      if (sv !== window.__HOMELOOK_APP__?.streamView) return;
+      sv.webrtc.send({ type: "clipboardpaste", text: result.text, injectCtrl: true });
+      sv._refocusCapture?.();
+    };
+
+    document.getElementById("hl-cap-sound").onclick = () => {
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (!sv || typeof sv.toggleMute !== "function") return;
+      const muted = sv.toggleMute();
+      const btn = document.getElementById("hl-cap-sound");
+      if (btn) {
+        btn.textContent = muted ? "已静音" : "声音";
+        btn.classList.toggle("is-muted", Boolean(muted));
+      }
+      if (typeof sv._refocusCapture === "function") sv._refocusCapture();
+    };
+
+    document.getElementById("hl-cap-cad").onclick = () => {
+      closePopover();
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (ctx.remoteOs !== "macos" && typeof sv?.webrtc?.send === "function") {
+        sv.webrtc.send({ type: "secureattention" });
+      }
+    };
+    document.getElementById("hl-cap-tab").onclick = () => {
+      closePopover();
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view?.webrtc?.send) return;
+      view._releaseHeldModifiers?.();
+      const key = (type, keyCode, altKey) => {
+        const event = { type, keyCode, altKey, code: "", key: "", ctrlKey: false, shiftKey: false, metaKey: false };
+        if (view._sendKeyEvent) view._sendKeyEvent(event);
+        else view.webrtc.send(event);
+      };
+      key("keydown", 18, true);
+      key("keydown", 9, true);
+      key("keyup", 9, true);
+      key("keyup", 18, false);
+    };
+
+    document.getElementById("hl-cap-stats").onclick = () => {
+      const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
+      if (sv && typeof sv._toggleStatsFromMenu === "function") {
+        sv._toggleStatsFromMenu();
+      }
+      if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
+    };
+
+    const fullscreenButton = document.getElementById("hl-cap-fs");
+    const miniButton = document.getElementById("hl-cap-mini");
+    let windowStateRequest = 0;
+    let resizeTimer;
+    let viewportTimers = [];
+    function refreshViewport() {
+      const app = window.__HOMELOOK_APP__;
+      app?.streamView?._invalidateMediaRect?.();
+      if (vddState === "off") app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
+    }
+    function applyPrivacyStatus(state, privacySeq) {
+      if (closingSent || privacySeq !== clientPrivacySeq || !privacyModeActive || privacyChanging) return;
+      if (typeof state?.curtainActive !== "boolean") {
+        if (++nullCurtainPolls === 3 && !privacyCoverageUnverified) {
+          privacyCoverageUnverified = true;
+          refreshPrivacyButton();
+          showToast("与被控端隐私状态失联");
+        }
+        return;
+      }
+      nullCurtainPolls = 0;
+      if (!state.curtainActive && state.curtainDesired !== true) {
+        updatePrivacyMode(false);
+        showToast("宿主已关闭隐私屏保护");
+        return;
+      }
+      const unverified = !state.curtainActive;
+      if (privacyCoverageUnverified === unverified) return;
+      privacyCoverageUnverified = unverified;
+      refreshPrivacyButton();
+      showToast(unverified ? "物理屏隐私遮罩未确认，正在重新保护" : "物理屏隐私保护已恢复");
+    }
+    function applyWindowState(state) {
+      if (closingSent || !state?.ok) return;
+      if (typeof state.controllerMonitors === "number") {
+        ctx.controllerMonitors = state.controllerMonitors;
+        refreshScreenButton();
+      }
+      if (typeof state.mini === "boolean") miniButton.classList.toggle("is-active", state.mini);
+      if (state.streamSettings) {
+        draftStreamSettings = normalizeStreamDraft(state.streamSettings);
+        applyDisplayScale(draftStreamSettings.scale_mode);
+        refreshStreamStatusBadge();
+      }
+      if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {
+        globalThis.__HOMELOOK_FULLSCREEN__ = state.fullscreen;
+        fullscreenButton.classList.toggle("is-active", state.fullscreen);
+        for (const timer of viewportTimers) clearTimeout(timer);
+        viewportTimers = [setTimeout(refreshViewport, 250), setTimeout(refreshViewport, 800)];
+      }
+    }
+    async function syncWindowState() {
+      const request = ++windowStateRequest;
+      const res = await postWindowAction("window_state");
+      if (request === windowStateRequest) applyWindowState(res);
+    }
+    function onViewportResize() {
+      if (closingSent) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (ctx.controllerOs === "macos" && (window.__HOMELOOK_APP__?.state === "streaming"
+            || globalThis.__HOMELOOK_FULLSCREEN__)) refreshViewport();
+        void syncWindowState();
+      }, 100);
+    }
+    window.addEventListener("resize", onViewportResize);
+    function watchPixelRatio() {
+      const query = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
+      query?.addEventListener?.("change", () => {
+        watchPixelRatio();
+        onViewportResize();
+      }, { once: true });
+    }
+    if (ctx.controllerOs === "macos") watchPixelRatio();
+    async function toggleWindowMode(action) {
+      const res = await postWindowAction(action);
+      if (res?.ok) {
+        ++windowStateRequest;
+        applyWindowState(res);
+      }
+    }
+    miniButton.onclick = () => toggleWindowMode("toggle_mini");
+    fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
+
+    function cancelLaunchWork() {
+      switchingScreen = false;
+      closingSent = true;
+      ++clientPrivacySeq;
+      ++launchEpoch;
+      pendingSwitch = pendingApply = null;
+      reconnect = null;
+      stopWatchdog();
+      clearTimeout(resizeTimer);
+      for (const timer of viewportTimers) clearTimeout(timer);
+      disconnectVirtualDisplay();
+    }
+    function unloadStream() {
+      if (closingSent) return;
+      const app = window.__HOMELOOK_APP__;
+      const attempt = reconnect?.attempt;
+      const starting = app?.state === "launching" || app?._relaunching || app?._standbyLaunching
+        || (app?.state === "streaming" && !hasLiveFrame);
+      cancelLaunchWork();
+      if (attempt) discardAttempt(app, attempt);
+      if (starting) {
+        try { Promise.resolve(app._abortStreamStartup?.()).catch(() => {}); } catch (_) {}
+      }
+    }
+    async function closeRemoteWindow() {
+      const result = await postWindowAction("close", {}, true);
+      if (result?.ok) return;
+      retryButton.hidden = true;
+      closeButton.onclick = closeRemoteWindow;
+      closeButton.textContent = "重试关闭";
+      showVeil("窗口未能自动关闭", "请重试或手动关闭窗口", true);
+    }
+    async function disconnect(reason = "正在断开连接") {
+      if (closingSent) return;
+      cancelLaunchWork();
+      showVeil(reason, "", false);
+      const app = window.__HOMELOOK_APP__;
+      const sv = app && app.streamView;
+      try {
+        if (sv && typeof sv.quit === "function") {
+          await Promise.race([sv.quit({ silent: true }), new Promise(r => setTimeout(r, 900))]);
+        } else {
+          app?._abortStreamStartup?.();
+          if (typeof window.__HOMELOOK_QUIT_HOST__ === "function") {
+            await Promise.race([window.__HOMELOOK_QUIT_HOST__(nativeHostUuid), new Promise(r => setTimeout(r, 900))]);
+          }
+        }
+      } catch (_) {}
+      await closeRemoteWindow();
+    }
+    document.getElementById("hl-cap-quit").onclick = () => disconnect();
+
+    let tickTimer;
+    let watchdogStopped = false;
+    let frameAcknowledged = isSplitWindow;
+    let reportingFrame = false;
+    let connectedView = null;
+    let mutedSince = 0;
+    function dropLevel(view, now) {
+      const transport = view?.webrtc;
+      const pc = transport?.pc ?? view?.pc;
+      const usesSocket = !pc || transport?._wssMode || transport?._wsFallback;
+      if (transport?.ws?.readyState >= 2 || (usesSocket && transport?.signalingWs?.readyState >= 2)) return 2;
+      if (view?.connected === false && (view._everConnected || connectedView === view)) return pc ? 1 : 2;
+      const broken = state => ["failed", "disconnected", "closed"].includes(state);
+      if (broken(pc?.connectionState) || broken(pc?.iceConnectionState)) return 1;
+      const track = view?.videoEl?.srcObject?.getVideoTracks?.()[0]
+        ?? pc?.getReceivers?.().find(receiver => receiver.track?.kind === "video")?.track;
+      if (view?.videoEl?.ended || track?.readyState === "ended") return 1;
+      if (!track?.muted || view !== activeViewRef) mutedSince = 0;
+      else if (!mutedSince) mutedSince = now;
+      return mutedSince && now - mutedSince >= 3000 ? 1 : 0;
+    }
+    const tunnelDelays = [1000, 2000, 4000, 8000];
+    function showRecovery() {
+      const { level, tries, attempt } = reconnect;
+      const title = ["", "正在恢复视频画面...", "正在重连远程桌面...", "正在重连隧道..."][level];
+      const limit = level === 3 ? tunnelDelays.length : 2;
+      showVeil(title, hostName + " · " + (tries + (attempt ? 0 : 1)) + "/" + limit, true);
+      document.getElementById("hl-veil-spinner").style.display = "block";
+      retryButton.hidden = level !== 3;
+      retryButton.disabled = Boolean(attempt);
+      retryButton.textContent = "立即重连";
+      closeButton.textContent = "断开";
+    }
+    function beginReconnect(app, level, now) {
+      if (reconnect || closingSent || watchdogStopped) return;
+      if (level === 1 && typeof app._relaunchTransport !== "function") level = 2;
+      ++launchEpoch;
+      hasLiveFrame = false;
+      ignoredView = app.streamView || activeViewRef;
+      reconnect = {
+        level, tries: 0, at: now + (level === 3 ? tunnelDelays[0] : 0),
+        displayId: cachedDisplays[currentDisplayIdx]?.id ?? targetDisplayId,
+        privacyRequired: privacyModeActive || defaultPrivacyMode || privacyChanging,
+      };
+      closeButton.onclick = () => disconnect();
+      retryButton.onclick = () => {
+        if (!reconnect || reconnect.attempt) return;
+        reconnect.at = Date.now();
+        scheduleTick(0);
+      };
+      showRecovery();
+      scheduleTick(0);
+    }
+    async function launchReconnect(app, state, attempt, cards, display) {
+      attempt.starting = true;
+      const current = () => attemptCurrent(attempt);
+      try {
+        // The handshake can outlive the host's curtain. Confirm it again for every launch.
+        if (state.privacyRequired || privacyModeActive) {
+          if (privacyChanging || !await setPrivacyCurtain(app, true, current)) {
+            attempt.failed = true;
+            return;
+          }
+        }
+        if (!current()) return;
+        attempt.launched = true;
+        attempt.deadline = Date.now() + 12000;
+        if (state.level === 1) {
+          await guardedReceiver(app, launchEpoch)._relaunchTransport(app._transportIndex || 0);
+          if (current() && viewAttempts.get(app.streamView) !== attempt.id) attempt.failed = true;
+        } else if (!launchDisplay(app, cards, display, Date.now())) {
+          attempt.failed = true;
+        }
+      } catch (_) {
+        if (current()) attempt.failed = true;
+      }
+    }
+    async function attemptReconnect(app, state, attempt) {
+      if (state.level === 1) return launchReconnect(app, state, attempt);
+      try {
+        const response = await postWindowAction("reprobe_handshake");
+        if (!attemptCurrent(attempt)) return;
+        if (response?.refused) return disconnect("远程身份验证失败，已断开");
+        if (!response?.ok) {
+          attempt.failed = true;
+          return;
+        }
+        if (response.safePin) {
+          safePin = response.safePin;
+          pinSubmitted = false;
+        }
+        if (app.state === "streaming" || app.state === "launching") await stopStream(app);
+        if (attemptCurrent(attempt)) attempt.ready = true;
+      } catch (_) {
+        if (attemptCurrent(attempt)) attempt.failed = true;
+      }
+    }
+    function discardAttempt(app, attempt) {
+      ++launchEpoch;
+      attempt.failed = true;
+      pendingDowngrades.clear();
+      cancelFrameProbe();
+      app._relaunching = false;
+      if (attempt.launched && app.streamView && app.streamView !== ignoredView) {
+        attempt.views.add(app.streamView);
+      }
+      for (const view of attempt.views) {
+        retiredViews.add(view);
+        if (app.streamView === view) app.streamView = null;
+        if (app._standbyView === view) app._standbyView = null;
+        try {
+          const stopped = view.quit ? view.quit({ silent: true }) : view.destroy?.();
+          Promise.resolve(stopped).catch(() => {});
+        } catch (_) {}
+      }
+      if (!closingSent && attempt.launched && app.state === "launching") {
+        try { Promise.resolve(guardedReceiver(app, launchEpoch)._abortStreamStartup?.()).catch(() => {}); } catch (_) {}
+      }
+    }
+    function advanceReconnect(app, now, inDisplayList) {
+      const state = reconnect;
+      const attempt = state.attempt;
+      if (attempt) {
+        if (attemptCurrent(attempt) && attempt.ready && inDisplayList && !attempt.starting) {
+          const cards = queryDisplayCards(app);
+          const display = cards.find(card => card.id === state.displayId);
+          if (display) void launchReconnect(app, state, attempt, cards, display);
+        } else if (attempt.launched && inDisplayList) attempt.failed = true;
+        if (!attempt.failed && now < attempt.deadline) return;
+        state.attempt = null;
+        discardAttempt(app, attempt);
+        if (state.level === 3 && state.tries >= tunnelDelays.length) {
+          return void disconnect("重连失败，正在断开");
+        }
+        if (state.level < 3 && (state.tries >= 2 || (state.level === 1 && !app.streamView && inDisplayList))) {
+          state.level++;
+          state.tries = 0;
+        }
+        state.at = now + (state.level === 3 ? tunnelDelays[state.tries] : 350);
+        showRecovery();
+      }
+      if (now < state.at) return;
+      state.tries++;
+      ignoredView = app.streamView || ignoredView;
+      state.attempt = { id: ++nextAttemptId, views: new Set(), deadline: now + 12000 };
+      showRecovery();
+      void attemptReconnect(app, state, state.attempt);
+    }
+    function finishReconnect() {
+      reconnect = null;
+      retryButton.hidden = retryButton.disabled = false;
+      retryButton.textContent = "重试";
+      retryButton.onclick = () => location.reload();
+      closeButton.textContent = "关闭";
+      closeButton.onclick = closeRemoteWindow;
+    }
+    let frameProbe = null;
+    function cancelFrameProbe() {
+      const probe = frameProbe;
+      frameProbe = null;
+      if (probe && !probe.rendered) probe.video.cancelVideoFrameCallback?.(probe.handle);
+    }
+    function hasRenderedFrame(view) {
+      const video = view?.videoEl;
+      if (frameProbe && (frameProbe.view !== view || frameProbe.video !== video || view?._firstFrameRendered)) {
+        cancelFrameProbe();
+      }
+      if (view?._firstFrameRendered === true) return true;
+      if (typeof video?.requestVideoFrameCallback !== "function") return false;
+      if (!frameProbe) {
+        const probe = frameProbe = { view, video, rendered: false };
+        probe.handle = video.requestVideoFrameCallback(() => {
+          if (frameProbe !== probe || closingSent || view.videoEl !== video
+              || window.__HOMELOOK_APP__?.streamView !== view) return;
+          probe.rendered = true;
+          scheduleTick(0);
+        });
+      }
+      return frameProbe.rendered;
+    }
+    function stopWatchdog() {
+      watchdogStopped = true;
+      clearTimeout(tickTimer);
+      cancelFrameProbe();
+    }
+    function scheduleTick(delay) {
+      clearTimeout(tickTimer);
+      if (watchdogStopped) return;
+      const app = window.__HOMELOOK_APP__;
+      const steady = hasLiveFrame && !switchingScreen && !pendingSwitch
+        && !app?._relaunching && !app?._standbyView && !app?._standbyLaunching;
+      tickTimer = setTimeout(() => {
+        try {
+          tick();
+        } catch (_) {
+        } finally {
+          scheduleTick();
+        }
+      }, delay ?? (steady ? 1000 : 150));
+    }
+    function tick() {
+      const now = Date.now();
+      const app = window.__HOMELOOK_APP__;
+      const isStreaming = app?.state === "streaming";
+      const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
+      const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt;
+      const view = app?.streamView;
+      refreshPermissionBanner(app);
+      if (app) installLaunchGuards(app);
+      if (view) bindStreamInput(view);
+      if (privacyModeActive && !privacyChanging && !reconnect && !streamEndedInDisplayList && now >= nextPrivacyPoll) {
+        nextPrivacyPoll = now + 4000;
+        const privacySeq = clientPrivacySeq;
+        const windowRequest = windowStateRequest;
+        void postWindowAction("window_state", { includeCurtain: true }).then(state => {
+          applyPrivacyStatus(state, privacySeq);
+          if (windowRequest === windowStateRequest) applyWindowState(state);
+        });
+      }
+      if (splitOpen && !openingSplit && now >= nextSplitPoll) {
+        nextSplitPoll = now + 1000;
+        void refreshSplitStatus();
+      }
+      if (view && !view._hlClipHooked && typeof view._applyHostClipboard === "function") {
+        view._hlClipHooked = true;
+        const apply = view._applyHostClipboard.bind(view);
+        view._applyHostClipboard = text => {
+          void postWindowAction("write_clipboard", { text });
+          return apply(text);
+        };
+      }
+      if (view && !scaledViews.has(view) && typeof view._computeMediaRect === "function") {
+        scaledViews.add(view);
+        const computeRect = view._computeMediaRect;
+        view._computeMediaRect = function(el, ...args) {
+          if (displayScale === "fill") {
+            const rect = (el || this.videoEl || this.canvas)?.getBoundingClientRect?.();
+            if (rect) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+          }
+          return computeRect.call(this, el, ...args);
+        };
+        view._invalidateMediaRect?.();
+      }
+      if (pendingSwitch && !app?._standbyLaunching && !app?._standbyView && !app?._relaunching) {
+        if (view === pendingSwitch.view) {
+          app._lastStreamApp = pendingSwitch.app;
+          app._sizeOnVirtualDisplay = pendingSwitch.sizeOnVirtualDisplay;
+          currentDisplayIdx = pendingSwitch.index;
+          refreshScreenButton();
+          showToast("切屏失败");
+        }
+        pendingSwitch = null;
+      }
+      const dropped = view ? dropLevel(view, now) : 0;
+      if (view?.connected === true) connectedView = view;
+      // Metadata and buffered video don't prove that this launch presented a frame.
+      const attempt = reconnect?.attempt;
+      const eligible = isStreaming && queuedDisplayId === null && view && !dropped && !retiredViews.has(view)
+        && (view !== ignoredView || (!reconnect && startedViewEpoch === launchEpoch))
+        && (!reconnect || (attemptCurrent(attempt) && attempt.launched && viewAttempts.get(view) === attempt.id))
+        && !app._relaunching;
+      hasLiveFrame = hasRenderedFrame(eligible ? view : null);
+      refreshStreamStatusBadge(app);
+      settleApply(app, view);
+      if (hasLiveFrame) {
+        if (reconnect) finishReconnect();
+        if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
+        void syncMicCapture(app, view);
+        if (!frameAcknowledged && !reportingFrame) {
+          reportingFrame = true;
+          void postWindowAction("first_frame").then(result => {
+            frameAcknowledged = result?.ok === true;
+            reportingFrame = false;
+          });
+        }
+        everStreamed = true;
+        switchingScreen = false;
+        fallbackAttemptAt = 0;
+        ignoredView = null;
+        activeViewRef = view;
+        streamViewEnteredAt = now;
+        viewConnectedAt = viewGapStartedAt = relaunchStartedAt = reconnectViewCount = 0;
+        hideVeil();
+        void sampleNetwork(app, view, now);
+        if (vddTransition?.displayId && vddTransition.displayId === cachedDisplays[currentDisplayIdx]?.id
+            && view !== vddTransition.view) {
+          if (vddState === "entering") {
+            clearTimeout(vddTransition.timeout);
+            vddTransition = null;
+            setVddState("active");
+          } else if (vddState === "exiting") {
+            void releaseVirtualDisplay();
+          }
+        }
+        if (defaultVddPending) void enterVirtualDisplay(app);
+        return;
+      }
+
+      const input = document.getElementById("login-pin-input");
+      const btn = document.getElementById("btn-login-unlock");
+      if (safePin && !pinSubmitted && input && btn && !input.disabled && (!reconnect || reconnect.attempt?.ready)) {
+        input.value = safePin;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        if (!btn.disabled) {
+          btn.click();
+          pinSubmitted = true;
+        }
+      }
+      if (reconnect) {
+        advanceReconnect(app, now, inDisplayList);
+        return;
+      }
+      if (everStreamed && !switchingScreen && !fallbackAttemptAt && !pendingSwitch && !app?._relaunching) {
+        if (activeViewRef?._takenOver || (streamEndedInDisplayList && activeViewRef?._manualQuitting)) {
+          return void disconnect("远控已结束");
+        }
+        if (streamEndedInDisplayList || app?.state === "login") return beginReconnect(app, 2, now);
+        if (isStreaming && dropped) return beginReconnect(app, dropped, now);
+        if (isStreaming && !view && !relaunchStartedAt) return beginReconnect(app, 2, now);
+      }
+      if (queuedDisplayId !== null) {
+        if (inDisplayList && !stoppingStream) {
+          const cards = queryDisplayCards(app);
+          const display = cards.find(card => card.id === queuedDisplayId);
+          if (display && launchDisplay(app, cards, display, now, fallbackAttemptAt !== 0)) return;
+        }
+        if (now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout) recoverDisplay(app, now);
+        return;
+      }
+
+      if (isStreaming) {
+        if (view !== activeViewRef) {
+          activeViewRef = view;
+          streamViewEnteredAt = view ? now : 0;
+          viewConnectedAt = 0;
+          if (view && view !== ignoredView) {
+            reconnectViewCount += 1;
+            viewGapStartedAt = 0;
+          } else if (!view) {
+            viewGapStartedAt = now;
+          }
+        }
+        if (view?.connected === true) {
+          if (!viewConnectedAt) viewConnectedAt = now;
+          if (reconnectViewCount > 7 || now - viewConnectedAt >= firstFrameWait) recoverDisplay(app, now);
+        } else if (view) {
+          if (reconnectViewCount > 7 || now - streamViewEnteredAt >= connectTimeout) recoverDisplay(app, now);
+        } else {
+          if (!viewGapStartedAt) viewGapStartedAt = now;
+          const gapStart = Math.max(viewGapStartedAt || now, relaunchStartedAt || 0);
+          if (reconnectViewCount > 6 || now - gapStart >= connectTimeout) recoverDisplay(app, now);
+        }
+        return;
+      }
+
+      if (inDisplayList) {
+        if (launchAttemptAt) {
+          const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
+          if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
+          return;
+        }
+        if (!displayListEnteredAt) displayListEnteredAt = now;
+        const elapsed = now - displayListEnteredAt;
+        const cards = queryDisplayCards(app);
+        const physicals = physicalDisplaysOf(cards);
+        const display = isSplitWindow ? physicals.find(card => card.id === targetDisplayId)
+          : vddState === "active" ? cards.find(card => card.virtual && card.id !== "1000"
+              && vddNamePattern.test(displayNameText(findAppModel(app, card.id), card.label)))
+            || cards.find(card => card.virtual && card.id !== "1000")
+          : physicals[0] || (!defaultPrivacyMode && cards[0]);
+        if (display && defaultPrivacyMode && !privacyModeActive) {
+          if (!privacyChanging) {
+            void setPrivacyCurtain(app, true).then(ok => {
+              if (closingSent) return;
+              if (ok) {
+                scheduleTick(0);
+              } else {
+                stopWatchdog();
+                document.getElementById("hl-btn-retry").hidden = true;
+                showVeil("无法开启隐私屏", "物理屏幕隐私保护未确认，已停止自动发起串流", true);
+              }
+            });
+          }
+          return;
+        }
+        if (display && launchDisplay(app, cards, display, now)) return;
+        if (elapsed >= 15000) {
+          stopWatchdog();
+          const hint = defaultPrivacyMode ? "请确认被控端已连接物理显示器" : "请确认被控端已连接显示器或已启用虚拟屏";
+          showVeil("未检测到可用桌面显示器", hint, true);
+        }
+        return;
+      }
+
+      const attemptExpired = launchAttemptAt > 0 && now - (fallbackAttemptAt || launchAttemptAt) >= launchTimeout;
+      if (app?.state === "launching" && attemptExpired) {
+        recoverDisplay(app, now);
+      } else if (!launchAttemptAt && now >= bootstrapDeadline && !input?.disabled) {
+        stopWatchdog();
+        showVeil("连接远程桌面超时", "请检查被控端的连接状态后重试", true);
+      }
+    }
+
+    onSplitFailure = () => {
+      stopWatchdog();
+      document.getElementById("hl-btn-retry").hidden = true;
+      showVeil("无法开启分屏", "被控端当前仅允许单路画面，无法开启分屏", true);
+    };
+    if (splitFailed) onSplitFailure();
+    else {
+      void syncWindowState();
+      scheduleTick();
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initShell, { once: true });
+  } else {
+    initShell();
+  }
+})();

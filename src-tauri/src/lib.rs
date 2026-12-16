@@ -4,16 +4,18 @@ mod host;
 mod native_ui;
 mod protocol;
 mod proxy;
+mod transfer;
 mod tray;
 mod updater;
 mod vdd_client;
 mod vdd_protocol;
+mod wol;
 
 use crate::host::{
     apply_security_settings, apply_stream_settings_with_emit, open_host_permission,
     prepare_focus_server, spawn_monitor_loop, start_focus_server, start_handshake_server,
     start_or_restart_host, try_acquire_primary_or_focus_existing, update_host, HostManager,
-    SingleInstanceResult, StreamSettings, UiState,
+    MobileWebAccess, PeerProbeResult, SingleInstanceResult, StreamSettings, UiState,
 };
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -200,6 +202,31 @@ async fn remove_recent_peer(
 }
 
 #[tauri::command]
+async fn wake_recent_peer(shared: State<'_, AppShared>, device_id: String) -> Result<(), String> {
+    let mac = shared.host.lock().await.recent_peer_mac(&device_id)?;
+    tokio::task::spawn_blocking(move || wol::send_wol(&mac))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn probe_bootstrap_peers(shared: State<'_, AppShared>) -> Result<Vec<PeerProbeResult>, String> {
+    let peers = shared.host.lock().await.bootstrap_peers();
+    Ok(host::probe_bootstrap_peers_list(peers).await)
+}
+
+#[tauri::command]
+async fn get_mobile_web_access(shared: State<'_, AppShared>) -> Result<MobileWebAccess, String> {
+    host::mobile_web_access(&shared.host).await
+}
+
+#[tauri::command]
+async fn release_mobile_web_pin(shared: State<'_, AppShared>, release_id: u32) -> Result<(), String> {
+    shared.host.lock().await.release_mobile_web_pin(release_id);
+    Ok(())
+}
+
+#[tauri::command]
 async fn connect_remote(
     app: AppHandle,
     shared: State<'_, AppShared>,
@@ -207,7 +234,12 @@ async fn connect_remote(
     passcode: String,
 ) -> Result<ConnectResult, String> {
     let _connection = shared.exit.begin_connection()?;
-    connect_to_remote(&app, &shared.host, &shared.sessions, &device_id, &passcode).await
+    host::CONNECTING_MAC
+        .scope(
+            Default::default(),
+            connect_to_remote(&app, &shared.host, &shared.sessions, &device_id, &passcode),
+        )
+        .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -319,6 +351,10 @@ pub fn run() {
             open_permission_settings,
             save_bootstrap_peers,
             remove_recent_peer,
+            wake_recent_peer,
+            probe_bootstrap_peers,
+            get_mobile_web_access,
+            release_mobile_web_pin,
             connect_remote
         ])
         .build(context)

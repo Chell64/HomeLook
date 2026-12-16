@@ -30,7 +30,21 @@ export interface RecentPeer {
   passcode: string;
   hostname: string;
   os?: string;
+  mac_address?: string | null;
   last_used: number;
+}
+
+export interface PeerProbeResult {
+  peer: string;
+  reachable: boolean;
+  rtt_ms: number | null;
+  error: string | null;
+}
+
+export interface MobileWebAccess {
+  url: string;
+  pin: string;
+  qr_svg: string;
 }
 
 export interface UiState {

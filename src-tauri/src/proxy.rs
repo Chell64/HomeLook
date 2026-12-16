@@ -39,6 +39,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_END_TIMEOUT: Duration = Duration::from_millis(750);
 const CONNECTION_CANCELLED: &str = "远程连接已取消";
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const WINDOW_CONTROL_PATH: &str = "/__homelook__/window";
 
 enum SessionPhase {
@@ -876,6 +877,7 @@ pub async fn connect_to_remote(
                 .title(format!("HomeLook 远控 — {}", hs.hostname))
                 .inner_size(1280.0, 800.0)
                 .resizable(true)
+                .disable_drag_drop_handler()
                 .initialization_script(&meta.init_script(&label, &cfg.stream_settings))
                 .build()
                 .map_err(|e| format!("打开控屏窗口失败: {e}"))
@@ -1094,6 +1096,7 @@ fn windows_virtual_display(name: &str) -> bool {
 }
 
 fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
+    let max_upload_bytes = crate::transfer::MAX_UPLOAD_BYTES;
     format!(
         r###"(function() {{
   const ctx = {hl_ctx_json};
@@ -1113,18 +1116,44 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
   const wantsOthersOff = () => false;
   let splitFailed = false;
   let onSplitFailure;
+  // These preferences belong to the controller. The host's stream settings
+  // are shared by other controllers and are refreshed on each new session.
+  const inputKey = "mw-hl-input";
+  const streamKey = "mw-streaming-settings";
+  function readStored(key) {{
+    let raw;
+    try {{ raw = localStorage.getItem(key); }} catch (_) {{ return null; }}
+    try {{
+      const saved = JSON.parse(raw);
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) return saved;
+    }} catch (_) {{}}
+    return {{}};
+  }}
+  function mergeStored(key, patch) {{
+    const saved = readStored(key);
+    if (!saved) return null;
+    if (Object.keys(patch).some(k => saved[k] !== patch[k])) {{
+      try {{ localStorage.setItem(key, JSON.stringify({{ ...saved, ...patch }})); }}
+      catch (_) {{ return null; }}
+    }}
+    return {{ ...saved, ...patch }};
+  }}
+  function controllerInputs(saved) {{
+    return {{ swap: saved?.swap === true, mic: saved?.mic === true, gamepad: saved?.gamepad !== false }};
+  }}
+  let inputPrefs = controllerInputs(readStored(inputKey));
+  function streamInputs({{ mic, gamepad }} = inputPrefs) {{
+    return {{
+      ...(mic === undefined ? {{}} : {{ mic_chosen: mic, mic_enabled: mic, mic }}),
+      ...(gamepad === undefined ? {{}} : {{ gamepad_enabled: gamepad }})
+    }};
+  }}
   try {{
     localStorage.setItem("mw_self_stream_warn", "off");
-    const desired = {{ ...ctx.moonlightSettings, quality_preset: ctx.rawStreamSettings?.quality_preset }};
-    if (isSplitWindow) {{
-      // Both windows share storage. Refresh saved preferences without replacing primary-only fields.
-      const saved = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
-      if (Object.keys(desired).some(key => saved[key] !== desired[key])) {{
-        localStorage.setItem("mw-streaming-settings", JSON.stringify({{ ...saved, ...desired }}));
-      }}
-    }} else {{
-      desired.others_off = wantsOthersOff();
-      localStorage.setItem("mw-streaming-settings", JSON.stringify(desired));
+    const desired = {{ ...ctx.moonlightSettings, ...streamInputs(), quality_preset: ctx.rawStreamSettings?.quality_preset }};
+    if (!isSplitWindow) desired.others_off = wantsOthersOff();
+    mergeStored(streamKey, desired);
+    if (!isSplitWindow) {{
       if (ctx.certSha256) {{
         const previous = localStorage.getItem("mw-hl-cert");
         if (previous && previous !== ctx.certSha256) localStorage.removeItem("mw-hl-bind:mw-bind-v1");
@@ -1326,14 +1355,24 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
         <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
-        <button type="button" class="hl-cap-btn" id="hl-cap-lock">锁屏</button>
-        <button type="button" class="hl-cap-btn" id="hl-cap-clip">剪贴板</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-keys" aria-controls="hl-keys" aria-expanded="false">快捷按键</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-clip" title="发送本地剪贴板文本">剪贴板</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-sound">声音</button>
-        <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-stats">统计</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-mini">小窗</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
         <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
+      </div>
+      <div id="hl-keys" hidden>
+        <div class="hl-sp-toggles">
+          <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
+          <button type="button" class="hl-cap-btn" id="hl-cap-lock">Win+L · 锁屏</button>
+          <button type="button" class="hl-cap-btn" id="hl-cap-tab">Alt+Tab</button>
+          <label><input id="hl-swap" type="checkbox">Cmd ↔ Ctrl 映射</label>
+          <button type="button" class="hl-cap-btn" id="hl-cap-ime" aria-controls="hl-ime-bar" aria-pressed="false">本地输入法栏</button>
+          <button type="button" class="hl-cap-btn" id="hl-image-send" title="本机 → 被控端">同步图片剪贴板</button>
+          <button type="button" class="hl-cap-btn" id="hl-image-read">取回被控端图片</button>
+        </div>
       </div>
       <div id="hl-stream-popover" hidden>
         <div class="hl-sp-grid">
@@ -1362,6 +1401,8 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
             <label><input id="hl-sp-chroma" type="checkbox">4:4:4</label>
             <label><input id="hl-sp-hdr" type="checkbox">HDR</label>
             <label><input id="hl-sp-mute" type="checkbox">被控端静音</label>
+            <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
+            <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
           </div>
         </div>
         <div class="hl-sp-actions">
@@ -1375,6 +1416,15 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       </div>
       <div id="hl-toast" role="status" hidden></div>`;
     document.body.appendChild(zone);
+    const inputLayer = document.createElement("div");
+    inputLayer.id = "hl-input-layer";
+    inputLayer.innerHTML = `
+      <div id="hl-drop" hidden>松开发送到被控端下载目录</div>
+      <div id="hl-ime-bar" hidden>
+        <input id="hl-ime" type="text" aria-label="本地输入法" placeholder="本地输入，回车发送" autocomplete="off" spellcheck="false">
+        <button type="button" class="hl-cap-btn" id="hl-ime-close" aria-label="关闭输入法栏">×</button>
+      </div>`;
+    document.body.appendChild(inputLayer);
     const hostButton = document.getElementById("hl-cap-host");
     const streamStatus = document.getElementById("hl-cap-status");
     hostButton.textContent = hostName;
@@ -1405,6 +1455,7 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     const toast = document.getElementById("hl-toast");
     privacyButton.hidden = isSplitWindow;
     document.getElementById("hl-cap-cad").hidden = ctx.remoteOs === "macos";
+    if (ctx.remoteOs === "macos") document.getElementById("hl-cap-lock").textContent = "锁屏";
     let permDismissed = false;
     document.getElementById("hl-perm-close").onclick = () => {{
       permDismissed = true;
@@ -1480,11 +1531,7 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       privacyButton.setAttribute("aria-pressed", String(privacyModeActive));
     }}
     function syncOthersOff(app) {{
-      try {{
-        const settings = JSON.parse(localStorage.getItem("mw-streaming-settings") || "{{}}");
-        settings.others_off = false;
-        localStorage.setItem("mw-streaming-settings", JSON.stringify(settings));
-      }} catch (_) {{}}
+      mergeStored(streamKey, {{ others_off: false }});
       if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = false;
     }}
     function updatePrivacyMode(enabled, privacyGen = 0) {{
@@ -1554,8 +1601,15 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     let draftStreamSettings = normalizeStreamDraft(ctx.rawStreamSettings || {{}});
     let displayScale;
     const popover = document.getElementById("hl-stream-popover");
+    const keys = document.getElementById("hl-keys");
+    const keysButton = document.getElementById("hl-cap-keys");
+    const micField = document.getElementById("hl-sp-mic");
+    const padField = document.getElementById("hl-sp-gamepad");
     const applyButton = document.getElementById("hl-sp-apply");
-    popover.onkeydown = popover.onkeyup = event => event.stopPropagation();
+    popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = event => {{
+      event.stopPropagation();
+      if (event.key === "Escape" && !applyButton.disabled) closePopover();
+    }};
     const fields = Object.fromEntries(Object.entries({{
       quality_preset: "quality", bitrate_mbps: "bitrate", resolution: "resolution",
       fps: "fps", scale_mode: "scale", video_codec: "codec", chroma_444: "chroma",
@@ -1599,6 +1653,9 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     }}
     // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
     prepareLaunch = settings => {{
+      // MoonlightWeb checks browser support before launch. Preserve its veto.
+      const mic = inputPrefs.mic && settings.mic_enabled !== false;
+      settings = {{ ...settings, ...streamInputs(), mic, mic_enabled: mic }};
       const adaptive = adaptiveBitrate(settings);
       const rate = limitedRate(settings.stream_bitrate, adaptive);
       if (rate > 0 && rate < settings.stream_bitrate) {{
@@ -1751,13 +1808,30 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     fields.quality_preset.onchange = refreshBitrateField;
     function closePopover() {{
       popover.hidden = true;
+      keys.hidden = true;
       zone.classList.remove("is-pinned");
       hostButton.setAttribute("aria-expanded", "false");
+      keysButton.setAttribute("aria-expanded", "false");
       window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
     }}
+    keysButton.onclick = () => {{
+      if (applyButton.disabled) return;
+      const open = keys.hidden;
+      closePopover();
+      if (!open) return;
+      keys.hidden = false;
+      zone.classList.add("is-pinned");
+      keysButton.setAttribute("aria-expanded", "true");
+    }};
+    window.addEventListener("pointerdown", event => {{
+      if (!keys.hidden && !zone.contains(event.target)) closePopover();
+    }}, true);
     hostButton.onclick = () => {{
       if (applyButton.disabled) return;
       if (!popover.hidden) return closePopover();
+      if (!keys.hidden) closePopover();
+      refreshMicField();
+      padField.checked = inputPrefs.gamepad;
       for (const [key, field] of Object.entries(fields)) {{
         if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
         else field.value = String(draftStreamSettings[key] ?? "");
@@ -1783,9 +1857,17 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       if (nextSettings.quality_preset === "custom" && !fields.bitrate_mbps.reportValidity()) return;
       const coreChanged = Object.keys(fields).some(key =>
         key !== "scale_mode" && nextSettings[key] !== draftStreamSettings[key]);
-      if (!coreChanged && nextSettings.scale_mode === displayScale) return closePopover();
+      const mic = micField.checked, gamepad = padField.checked;
+      const micChanged = mic !== micChecked;
+      const padChanged = gamepad !== inputPrefs.gamepad;
+      const scaleChanged = nextSettings.scale_mode !== displayScale;
+      if (!coreChanged && !scaleChanged && !micChanged && !padChanged) return closePopover();
       const app = window.__HOMELOOK_APP__;
-      if (coreChanged && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
+      if ((coreChanged || micChanged) && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
+      if (micChanged && mic && (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)) {{
+        refreshMicField();
+        return showToast("当前窗口不支持麦克风");
+      }}
 
       const previousScale = displayScale;
       applyButton.disabled = true;
@@ -1793,20 +1875,25 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       const patch = !coreChanged
         ? {{ scale_mode: nextSettings.scale_mode }}
         : Object.fromEntries(Object.keys(fields).map(key => [key, nextSettings[key]]));
-      const res = await postWindowAction("save_stream_settings", {{ settings: patch }});
+      const res = coreChanged || scaleChanged
+        ? await postWindowAction("save_stream_settings", {{ settings: patch }})
+        : {{ ok: true }};
       applyButton.disabled = false;
       if (!res?.ok) {{
         applyDisplayScale(previousScale);
         return showToast(coreChanged ? "保存串流设置失败" : "保存缩放模式失败");
       }}
       draftStreamSettings = normalizeStreamDraft(res.streamSettings || {{ ...draftStreamSettings, ...patch }});
+      if (micChanged || padChanged) {{
+        saveInputPrefs({{ ...(micChanged ? {{ mic }} : {{}}), ...(padChanged ? {{ gamepad }} : {{}}) }});
+      }}
       closePopover();
-      if (!coreChanged) {{
+      if (!coreChanged && !micChanged) {{
         showToast("已应用");
         return;
       }}
 
-      const settings = {{ ...app._lastStreamingSettings, ...res.moonlight,
+      const settings = {{ ...app._lastStreamingSettings, ...res.moonlight, ...streamInputs(),
         quality_preset: draftStreamSettings.quality_preset, others_off: wantsOthersOff() }};
       if (typeof window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ === "function") {{
         try {{
@@ -1816,7 +1903,12 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       const downgrades = settings._hlDowngrades;
       pendingDowngrades.clear();
       delete settings._hlDowngrades;
-      try {{ localStorage.setItem("mw-streaming-settings", JSON.stringify(settings)); }} catch (_) {{}}
+      // The clamp may have awaited hardware checks while the other window changed inputs.
+      Object.assign(settings, streamInputs());
+      if (coreChanged) {{
+        const coreKeys = [...Object.keys(res.moonlight || {{}}), "quality_preset", "codec_auto"];
+        mergeStored(streamKey, Object.fromEntries(coreKeys.map(key => [key, settings[key]])));
+      }}
       // Recompute the native launch fields that are normally resolved by launchApp.
       app._fpsAuto = draftStreamSettings.fps === 0;
       delete settings.stream_fps_max;
@@ -1964,6 +2056,7 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     }}
     function bindView(view, source) {{
       if (!view || !mayStartView(view)) return false;
+      bindStreamInput(view);
       const attempt = reconnect?.attempt;
       const id = viewAttempts.get(view) ?? viewAttempts.get(source) ?? attempt?.id ?? 0;
       viewAttempts.set(view, id);
@@ -2418,7 +2511,194 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       }}
     }};
 
+    const swap = document.getElementById("hl-swap");
+    const micLabel = document.getElementById("hl-mic-state");
+    let micCapture = null;
+    let micChecked = false;
+    function refreshMicField(keepDraft = false) {{
+      // A saved opt-in is not evidence that this window is sending audio.
+      const state = inputPrefs.mic ? micCapture?.state ?? "waiting" : "off";
+      const edited = keepDraft && !popover.hidden && micField.checked !== micChecked;
+      const waiting = state === "waiting" || state === "pending";
+      micChecked = waiting || state === "live";
+      if (!edited) {{
+        micField.indeterminate = waiting;
+        micField.checked = micChecked;
+      }}
+      micLabel.textContent = ({{
+        waiting: "麦克风待连接", pending: "麦克风开启中", live: "麦克风透传中",
+        denied: "麦克风未授权", error: "麦克风不可用", muted: "麦克风已静音"
+      }})[state] || "麦克风透传";
+    }}
+    function micUplink(app, view) {{
+      return view?._mic ?? view?._micUplink ?? app?._micUplink;
+    }}
+    function muteMic(mic) {{
+      if (!mic) return;
+      try {{
+        if (mic.setMuted) Promise.resolve(mic.setMuted(true)).catch(() => mic.close?.());
+        else mic.close?.();
+      }} catch (_) {{ mic.close?.(); }}
+    }}
+    function setMicState(capture, state) {{
+      capture.observed = capture.mic?.state;
+      capture.state = state;
+      refreshMicField(true);
+      if (state === "denied") showToast("麦克风权限被拒绝，请允许访问后重试");
+      if (state === "error") showToast("麦克风透传失败，请检查设备和被控端支持");
+    }}
+    async function syncMicCapture(app, view) {{
+      if (!inputPrefs.mic || closingSent || view._standby) return;
+      const mic = micUplink(app, view);
+      // Enabling the preference cannot add an uplink to an already negotiated view.
+      if (!mic && !micCapture && view === activeViewRef) return;
+      if (micCapture?.view === view && micCapture.mic === mic) {{
+        // Respect later mutes from Moonlight's own shortcut. Never re-open on every tick.
+        if (micCapture.state !== "pending" && mic?.state && mic.state !== micCapture.observed) {{
+          setMicState(micCapture, mic.state);
+        }}
+        return;
+      }}
+      const capture = micCapture = {{ view, mic, state: "pending" }};
+      // A promoted standby may already be opening its inherited live microphone.
+      if (mic?.state === "idle" && mic.muted === false) return setMicState(capture, "waiting");
+      if (["live", "denied", "error"].includes(mic?.state)) return setMicState(capture, mic.state);
+      if (!mic?.setMuted) return setMicState(capture, "error");
+      refreshMicField(true);
+      let state;
+      try {{
+        const sending = await mic.setMuted(false);
+        const live = mic.state ? mic.state === "live" : sending === true;
+        state = live ? "live" : mic.state === "denied" ? "denied" : "error";
+      }} catch (error) {{
+        state = ["NotAllowedError", "SecurityError"].includes(error?.name) ? "denied" : "error";
+      }}
+      if (capture !== micCapture || closingSent || app.streamView !== view || micUplink(app, view) !== mic) return;
+      if (state !== "live" && mic.muted === false) muteMic(mic);
+      setMicState(capture, state);
+    }}
+    function syncInputPrefs(saved) {{
+      const app = window.__HOMELOOK_APP__;
+      const previous = inputPrefs;
+      inputPrefs = controllerInputs(saved);
+      const changed = {{}};
+      if (previous.swap !== inputPrefs.swap) {{
+        app?.streamView?._releaseAllPhysKeys?.();
+        swap.checked = inputPrefs.swap;
+      }}
+      if (previous.gamepad !== inputPrefs.gamepad) {{
+        padField.checked = changed.gamepad = inputPrefs.gamepad;
+        syncGamepad(app?.streamView);
+        syncGamepad(app?._standbyView);
+      }}
+      if (previous.mic !== inputPrefs.mic) {{
+        changed.mic = inputPrefs.mic;
+        micCapture = null;
+        if (!inputPrefs.mic) {{
+          muteMic(micUplink(app, app?.streamView));
+          muteMic(micUplink(null, app?._standbyView));
+        }}
+        refreshMicField();
+      }}
+      if (app?._lastStreamingSettings) Object.assign(app._lastStreamingSettings, streamInputs(changed));
+    }}
+    function saveInputPrefs(patch) {{
+      const saved = mergeStored(inputKey, patch);
+      if ("mic" in patch || "gamepad" in patch) mergeStored(streamKey, streamInputs(patch));
+      syncInputPrefs(saved || {{ ...inputPrefs, ...patch }});
+    }}
+    swap.checked = inputPrefs.swap;
+    swap.onchange = () => saveInputPrefs({{ swap: swap.checked }});
+    window.addEventListener("storage", event => {{
+      if (event.key !== inputKey && event.key !== null) return;
+      // Another write may have overtaken the queued event.
+      const saved = readStored(inputKey);
+      if (saved) syncInputPrefs(saved);
+    }});
+    const swapName = name => name === "Meta" ? "Control" : name === "Control" ? "Meta" : name;
+    // Map at Moonlight's keyboard handler, before it records held keys. This
+    // leaves browser shortcuts, native paste events and local edits untouched.
+    function mappedKey(event) {{
+      const key = swapName(event.key);
+      const code = event.code?.replace(/^(Meta|Control)(?=Left|Right)/, swapName);
+      const keyCode = key === "Control" ? 17 : key === "Meta" ? (code === "MetaRight" ? 92 : 91) : event.keyCode;
+      const overrides = {{ key, code, keyCode, which: keyCode, ctrlKey: event.metaKey, metaKey: event.ctrlKey, hlSwapped: true }};
+      if (event.getModifierState) overrides.getModifierState = name => event.getModifierState(swapName(name));
+      return new Proxy(event, {{
+        get(target, prop) {{
+          if (Object.hasOwn(overrides, prop)) return overrides[prop];
+          const value = target[prop];
+          return typeof value === "function" ? value.bind(target) : value;
+        }}
+      }});
+    }}
+    function syncGamepad(view) {{
+      // Moonlight also applies pending holds when its lazy manager starts.
+      if (inputPrefs.gamepad) view?._releasePads?.("homelook");
+      else view?._holdPads?.("homelook");
+    }}
+    const inputViews = new WeakSet();
+    function bindStreamInput(view) {{
+      if (inputViews.has(view)) return;
+      inputViews.add(view);
+      if (!inputPrefs.gamepad) syncGamepad(view);
+      for (const method of ["handleKeyDown", "handleKeyUp"]) {{
+        const handle = view[method];
+        if (typeof handle !== "function") continue;
+        view[method] = function(event) {{
+          if (!inputPrefs.swap || event.isComposing || event.target === ime) return handle.call(this, event);
+          if (this._appleKeyboard && method === "handleKeyUp" && event.key === "Meta") {{
+            this._releaseKeysHeldUnderMeta?.();
+          }}
+          return handle.call(this, mappedKey(event));
+        }};
+      }}
+    }}
+
+    const imeBar = document.getElementById("hl-ime-bar");
+    const ime = document.getElementById("hl-ime");
+    const imeButton = document.getElementById("hl-cap-ime");
+    function toggleIme(open) {{
+      closePopover();
+      imeBar.hidden = !open;
+      imeButton.setAttribute("aria-pressed", String(open));
+      imeButton.classList.toggle("is-active", open);
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (open) {{
+        view?._releaseAllPhysKeys?.();
+        ime.focus();
+      }} else {{
+        ime.blur();
+        view?._focusKeyField?.();
+      }}
+    }}
+    imeButton.onclick = () => toggleIme(imeBar.hidden);
+    document.getElementById("hl-ime-close").onclick = () => toggleIme(false);
+    let composing = false;
+    function sendImeText() {{
+      const text = ime.value;
+      if (!text || composing || imeBar.hidden) return;
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!hasLiveFrame || !view?.webrtc?.send) return showToast("请在画面稳定后重试");
+      if (view._sendTextInput) view._sendTextInput(text);
+      else view.webrtc.send({{ type: "textinput", text }});
+      ime.value = "";
+    }}
+    ime.oncompositionstart = () => {{ composing = true; }};
+    ime.oncompositionend = () => {{ composing = false; }};
+    imeBar.onkeyup = imeBar.onkeypress = event => event.stopPropagation();
+    imeBar.onkeydown = event => {{
+      event.stopPropagation();
+      if (composing || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter" || event.key === "Escape") {{
+        event.preventDefault();
+        if (event.key === "Enter") sendImeText();
+        else toggleIme(false);
+      }}
+    }};
+
     document.getElementById("hl-cap-lock").onclick = async () => {{
+      closePopover();
       const privacySeq = ++clientPrivacySeq;
       const result = await postWindowAction("lock_remote");
       showToast(result?.ok ? "已锁定远程主机" : "远程锁屏失败");
@@ -2426,6 +2706,115 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
           && result.curtainActive === false && result.curtainDesired !== true) {{
         updatePrivacyMode(false);
       }}
+    }};
+
+    const imagePath = "/homelook/clipboard-image";
+    const maxPng = {MAX_CLIPBOARD_IMAGE_BYTES};
+    const maxUpload = {max_upload_bytes};
+    async function transfer(path, body) {{
+      const response = await fetch(path, {{
+        method: body ? "POST" : "GET", body, cache: "no-store",
+        headers: {{ "X-HomeLook-Window": ctx.windowToken, ...(body && {{
+          "Content-Type": path === imagePath ? "image/png" : "application/octet-stream"
+        }}) }}
+      }});
+      if (!response.ok || response.status === 204) throw new Error("传输失败");
+      return response;
+    }}
+    const drop = document.getElementById("hl-drop");
+    const draggingFiles = event => Array.from(event.dataTransfer?.types || []).includes("Files");
+    function dragOver(event) {{
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      drop.hidden = false;
+    }}
+    window.addEventListener("dragenter", dragOver, true);
+    window.addEventListener("dragover", dragOver, true);
+    window.addEventListener("dragleave", event => {{
+      if (!event.relatedTarget) drop.hidden = true;
+    }}, true);
+    window.addEventListener("dragend", () => {{ drop.hidden = true; }}, true);
+    let uploadQueue = Promise.resolve();
+    async function uploadFiles(files) {{
+      let failures = 0;
+      for (const [i, file] of files.entries()) {{
+        if (closingSent) return;
+        try {{
+          if (file.size > maxUpload) throw new Error("文件过大");
+          showToast("正在发送 " + (i + 1) + "/" + files.length + " · " + file.name, 600000);
+          // Fetch reads the File directly. Keep only one upload in flight.
+          const result = await transfer("/homelook/file-upload?name=" + encodeURIComponent(file.name), file);
+          const saved = await result.json();
+          if (!saved.ok) throw new Error("发送失败");
+          showToast("已发送 " + (saved.saved_name || file.name) + " 到被控端下载目录");
+        }} catch (_) {{
+          failures++;
+          showToast((file.size > maxUpload ? "超过 " + maxUpload / 1048576 + " MB · " : "发送失败 · ") + file.name);
+        }}
+      }}
+      if (files.length > 1 && failures) showToast("已发送 " + (files.length - failures) + " 个文件，" + failures + " 个失败");
+    }}
+    window.addEventListener("drop", event => {{
+      drop.hidden = true;
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (!files.length && !draggingFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      uploadQueue = uploadQueue.then(() => uploadFiles(files));
+      return uploadQueue;
+    }}, true);
+
+    async function sendPng(png, pasteView) {{
+      if (!png || png.type !== "image/png" || !png.size) return showToast("剪贴板没有 PNG 图片");
+      if (png.size > maxPng) return showToast("图片不能超过 16 MB");
+      try {{
+        await transfer(imagePath, png);
+        // Empty text replays the chord against the host clipboard. Never
+        // replay into a different view if the transport changed mid-upload.
+        if (pasteView?._clipboardEnabled && pasteView === window.__HOMELOOK_APP__?.streamView && !closingSent) {{
+          pasteView.webrtc.send({{ type: "clipboardpaste", text: "", injectCtrl: true }});
+        }}
+        showToast("已同步图片剪贴板");
+      }} catch (_) {{ showToast("同步图片失败"); }}
+    }}
+    window.addEventListener("paste", event => {{
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view || event.target === ime || (event.target !== view._keyField && event.target?.closest?.(
+        "input, textarea, select, [contenteditable=true], #homelook-capsule-zone, #hl-ime-bar"
+      ))) return;
+      const data = event.clipboardData;
+      const png = Array.from(data?.files || []).find(file => file.type === "image/png")
+        || Array.from(data?.items || []).find(item => item.type === "image/png")?.getAsFile();
+      if (!png) return; // Moonlight handles text pastes.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const pending = view._pendingPasteKey;
+      if (pending) {{
+        clearTimeout(pending.timer);
+        view._pendingPasteKey = null;
+        view._suppressPasteKeyUpCode = pending.code;
+        if (pending.injectCtrl) view._releaseHeldMeta?.();
+        else view._releaseHeldModifiers?.();
+      }}
+      return sendPng(png, view);
+    }}, true);
+    document.getElementById("hl-image-send").onclick = async () => {{
+      closePopover();
+      try {{
+        const items = await navigator.clipboard.read();
+        const item = items.find(entry => entry.types.includes("image/png"));
+        await sendPng(await item?.getType("image/png"));
+      }} catch (_) {{ showToast("无法读取图片，请在画面中粘贴"); }}
+    }};
+    document.getElementById("hl-image-read").onclick = async () => {{
+      closePopover();
+      try {{
+        // Start the write within the click gesture, including on WebKit.
+        const image = new ClipboardItem({{ "image/png": transfer(imagePath).then(r => r.blob()) }});
+        await navigator.clipboard.write([image]);
+        showToast("已取回被控端图片");
+      }} catch (_) {{ showToast("无法取回被控端图片"); }}
     }};
 
     document.getElementById("hl-cap-clip").onclick = async () => {{
@@ -2454,11 +2843,26 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
     }};
 
     document.getElementById("hl-cap-cad").onclick = () => {{
+      closePopover();
       const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
-      if (sv && sv.webrtc && typeof sv.webrtc.send === "function") {{
+      if (ctx.remoteOs !== "macos" && typeof sv?.webrtc?.send === "function") {{
         sv.webrtc.send({{ type: "secureattention" }});
       }}
-      if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
+    }};
+    document.getElementById("hl-cap-tab").onclick = () => {{
+      closePopover();
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view?.webrtc?.send) return;
+      view._releaseHeldModifiers?.();
+      const key = (type, keyCode, altKey) => {{
+        const event = {{ type, keyCode, altKey, code: "", key: "", ctrlKey: false, shiftKey: false, metaKey: false }};
+        if (view._sendKeyEvent) view._sendKeyEvent(event);
+        else view.webrtc.send(event);
+      }};
+      key("keydown", 18, true);
+      key("keydown", 9, true);
+      key("keyup", 9, true);
+      key("keyup", 18, false);
     }};
 
     document.getElementById("hl-cap-stats").onclick = () => {{
@@ -2814,6 +3218,7 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       const view = app?.streamView;
       refreshPermissionBanner(app);
       if (app) installLaunchGuards(app);
+      if (view) bindStreamInput(view);
       if (privacyModeActive && !privacyChanging && !reconnect && !streamEndedInDisplayList && now >= nextPrivacyPoll) {{
         nextPrivacyPoll = now + 4000;
         const privacySeq = clientPrivacySeq;
@@ -2871,6 +3276,7 @@ fn build_direct_stream_init_js(hl_ctx_json: &str) -> String {
       if (hasLiveFrame) {{
         if (reconnect) finishReconnect();
         if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
+        void syncMicCapture(app, view);
         if (!frameAcknowledged && !reportingFrame) {{
           reportingFrame = true;
           void postWindowAction("first_frame").then(result => {{
@@ -3109,6 +3515,146 @@ fn start_tls_loopback_proxy(
     }))
 }
 
+const FILE_UPLOAD_PATH: &str = "/homelook/file-upload";
+const CLIPBOARD_IMAGE_PATH: &str = "/homelook/clipboard-image";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+enum Transfer {
+    Upload(String),
+    SetImage,
+    GetImage,
+}
+
+impl Transfer {
+    fn parse(
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        token: &str,
+    ) -> Result<(Self, usize), reqwest::StatusCode> {
+        use reqwest::StatusCode as Status;
+        let mut length = None;
+        let mut authorized = false;
+        for &(name, value) in headers {
+            if name.eq_ignore_ascii_case("X-HomeLook-Window") {
+                authorized = value == token;
+            } else if name.eq_ignore_ascii_case("Content-Length") {
+                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Status::BAD_REQUEST);
+                }
+                length = Some(value.parse::<usize>().map_err(|_| Status::BAD_REQUEST)?);
+            } else if name.eq_ignore_ascii_case("Transfer-Encoding") || name.eq_ignore_ascii_case("Upgrade") {
+                return Err(Status::BAD_REQUEST);
+            }
+        }
+        if !authorized {
+            return Err(Status::FORBIDDEN);
+        }
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let (transfer, limit) = match (method, path) {
+            ("POST", FILE_UPLOAD_PATH) => {
+                let name = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, value)| key == "name" && !value.is_empty())
+                    .ok_or(Status::BAD_REQUEST)?.1;
+                (Self::Upload(name.into_owned()), crate::transfer::MAX_UPLOAD_BYTES)
+            }
+            ("POST", CLIPBOARD_IMAGE_PATH) => (Self::SetImage, MAX_CLIPBOARD_IMAGE_BYTES),
+            ("GET", CLIPBOARD_IMAGE_PATH) if length.unwrap_or(0) == 0 => return Ok((Self::GetImage, 0)),
+            _ => return Err(Status::METHOD_NOT_ALLOWED),
+        };
+        let length = length.ok_or(Status::LENGTH_REQUIRED)?;
+        if length > limit {
+            return Err(Status::PAYLOAD_TOO_LARGE);
+        }
+        Ok((transfer, length))
+    }
+
+    // Rebuild the query so the page can supply only the filename.
+    fn request(
+        &self,
+        http: &reqwest::Client,
+        port: u16,
+        passcode: &str,
+        session: &str,
+        ts: u64,
+    ) -> reqwest::RequestBuilder {
+        let (action, path) = match self {
+            Self::Upload(name) => ("file_upload", format!("/api/files/upload?name={}&", encode_uri_component(name))),
+            Self::SetImage => ("clipboard_image_set", "/api/clipboard/image?".into()),
+            Self::GetImage => ("clipboard_image_get", "/api/clipboard/image?".into()),
+        };
+        let sig = sign_host_action(passcode, action, ts);
+        let url = format!("http://127.0.0.1:{port}{path}ts={ts}&sig={sig}&session={session}");
+        match self {
+            Self::Upload(_) => http.post(url).timeout(Duration::from_secs(610))
+                .header("Content-Type", "application/octet-stream"),
+            Self::SetImage => http.post(url).header("Content-Type", "image/png"),
+            Self::GetImage => http.get(url),
+        }
+    }
+
+    async fn forward(
+        &self,
+        client: &mut (impl tokio::io::AsyncRead + Unpin),
+        request: impl FnOnce() -> reqwest::RequestBuilder,
+        mut body: Vec<u8>,
+        length: usize,
+    ) -> Result<Vec<u8>, reqwest::StatusCode> {
+        use reqwest::StatusCode as Status;
+        // The digest precedes the payload on the wire. Bound simultaneous
+        // large buffers across windows and hash each chunk as it arrives.
+        static UPLOAD: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let upload = matches!(self, Self::Upload(_));
+        let _permit = if upload {
+            Some(UPLOAD.acquire().await.map_err(|_| Status::SERVICE_UNAVAILABLE)?)
+        } else {
+            None
+        };
+        body.truncate(length);
+        body.try_reserve_exact(length - body.len()).map_err(|_| Status::SERVICE_UNAVAILABLE)?;
+        let mut digest = Sha256::new();
+        if upload {
+            digest.update(&body);
+        }
+        while body.len() < length {
+            let start = body.len();
+            let mut chunk = client.take((length - start).min(64 * 1024) as u64);
+            let n = tokio::time::timeout(Duration::from_secs(15), chunk.read_buf(&mut body))
+                .await.map_err(|_| Status::REQUEST_TIMEOUT)?.map_err(|_| Status::BAD_REQUEST)?;
+            if n == 0 {
+                return Err(Status::BAD_REQUEST);
+            }
+            if upload {
+                digest.update(&body[start..]);
+            }
+        }
+        // Sign after reading the upload, within the host's timestamp window.
+        let mut req = request();
+        if upload {
+            req = req.header("X-HomeLook-Sha256", hex::encode(digest.finalize()));
+        } else if matches!(self, Self::SetImage) && !body.starts_with(PNG_SIGNATURE) {
+            return Err(Status::UNSUPPORTED_MEDIA_TYPE);
+        }
+        if !matches!(self, Self::GetImage) {
+            req = req.header("Content-Length", length).body(body);
+        }
+        let response = req.send().await.map_err(|_| Status::BAD_GATEWAY)?;
+        if response.status() != Status::OK {
+            return Err(response.status());
+        }
+        let image = matches!(self, Self::GetImage);
+        let max = if image { MAX_CLIPBOARD_IMAGE_BYTES } else { 64 * 1024 };
+        if response.content_length().is_none_or(|len| len > max as u64) {
+            return Err(Status::BAD_GATEWAY);
+        }
+        let bytes = response.bytes().await.map_err(|_| Status::BAD_GATEWAY)?;
+        if image && !bytes.starts_with(PNG_SIGNATURE) {
+            return Err(Status::BAD_GATEWAY);
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
 async fn handle_proxy_client(
     mut client: TcpStream,
     http_client: reqwest::Client,
@@ -3174,6 +3720,30 @@ async fn handle_proxy_client(
             }
         }
 
+        let path_only = target_path.split('?').next().unwrap_or(target_path);
+        if matches!(path_only, FILE_UPLOAD_PATH | CLIPBOARD_IMAGE_PATH) {
+            let result = match Transfer::parse(method_str, target_path, &raw_headers, &meta.window_token) {
+                Ok((transfer, length)) => {
+                    let request = || transfer.request(
+                        &http_client, meta.fwd_hs, &meta.passcode, &meta.session_id, unix_now(),
+                    );
+                    transfer.forward(&mut client, request, carry, length).await
+                }
+                Err(status) => Err(status),
+            };
+            let (status, body) = match result {
+                Ok(bytes) => (reqwest::StatusCode::OK, bytes),
+                Err(status) => (status, Vec::new()),
+            };
+            let mime = if method_str == "GET" { "image/png" } else { "application/json" };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            client.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
+            return client.write_all(&body).await.map_err(|e| e.to_string());
+        }
+
         if is_ws {
             let upstream_tcp = TcpStream::connect((upstream_host, upstream_port))
                 .await
@@ -3222,7 +3792,6 @@ async fn handle_proxy_client(
             return Ok(());
         }
 
-        let path_only = target_path.split('?').next().unwrap_or(target_path);
         let is_window_control = path_only == WINDOW_CONTROL_PATH;
         if is_window_control && (!method_str.eq_ignore_ascii_case("POST")
             || content_len > MAX_CLIPBOARD_BYTES * 6 + 4096
@@ -3430,6 +3999,7 @@ fn open_split_window(
         .title(format!("HomeLook 分屏 — {} ({display_name})", meta.hostname))
         .inner_size(1100.0, 720.0)
         .resizable(true)
+        .disable_drag_drop_handler()
         .initialization_script(&meta.init_script(&label, settings))
         .build()
         .map_err(|error| error.to_string())?;
@@ -4064,12 +4634,53 @@ html, body, #app, #main-content {
 #homelook-capsule-zone:hover .hl-capsule-handle {
   opacity: 0.15;
 }
-#homelook-capsule-zone [hidden], #homelook-veil [hidden] {
+#homelook-capsule-zone [hidden], #homelook-veil [hidden], #hl-input-layer [hidden] {
   display: none !important;
 }
-#hl-stream-popover {
+#hl-drop, #hl-ime-bar {
+  position: fixed;
+  z-index: 2147483646;
+  display: flex;
+  align-items: center;
+  background: rgba(15, 23, 42, .92);
+  color: #f1f5f9;
+  border-radius: 12px;
+}
+#hl-drop {
+  inset: 12px;
+  pointer-events: none;
+  justify-content: center;
+  border: 2px dashed #7dd3fc;
+  background: rgba(8, 47, 73, .78);
+  font: 600 16px system-ui;
+}
+#hl-ime-bar {
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(430px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 6px;
+  border: 1px solid rgba(125, 211, 252, .45);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .4);
+}
+#hl-ime {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 5px 8px;
+  color: inherit;
+  background: transparent;
+  font: 15px system-ui;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#hl-ime-close { font-size: 16px; }
+#hl-stream-popover, #hl-keys {
   box-sizing: border-box;
   width: min(340px, calc(100vw - 24px));
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
   margin-top: 6px;
   padding: 12px;
   border: 1px solid rgba(255, 255, 255, .18);
@@ -4080,14 +4691,15 @@ html, body, #app, #main-content {
   color-scheme: dark;
   font-size: 12px;
 }
-.hl-os-macos #hl-stream-popover {
+#hl-keys .hl-sp-toggles { justify-content: space-evenly; }
+.hl-os-macos #hl-stream-popover, .hl-os-macos #hl-keys {
   border-radius: 18px;
   background: rgba(37, 42, 54, .74);
   -webkit-backdrop-filter: saturate(140%) blur(20px);
   backdrop-filter: saturate(140%) blur(20px);
   box-shadow: inset 0 1px rgba(255, 255, 255, .16), 0 12px 32px rgba(0, 0, 0, .35);
 }
-.hl-os-windows #hl-stream-popover {
+.hl-os-windows #hl-stream-popover, .hl-os-windows #hl-keys {
   border-radius: 8px;
   background: rgba(32, 32, 32, .84);
   backdrop-filter: blur(20px);
@@ -4128,7 +4740,7 @@ html, body, #app, #main-content {
   padding: 3px 6px;
   border-radius: 999px;
 }
-.hl-sp-toggles label:has(:checked) {
+.hl-sp-toggles label:has(:checked:not(:indeterminate)) {
   background: rgba(14, 165, 233, .28);
   color: #bae6fd;
 }
@@ -4417,7 +5029,14 @@ window.__HOMELOOK_APP__?.init();"#,
                 return None;
             }
             let body = body.replace("No video 15s after connect", "No video 25s after connect");
-            Some(format!("{before}{timer}{body}25000);{rest}").into_bytes())
+            // With swapped keys the physical Command key presents as Ctrl.
+            // Keep macOS paste detection and missing-keyup handling on Command.
+            let script = format!("{before}{timer}{body}25000);{rest}")
+                .replace("this._appleKeyboard ? e.metaKey && !e.ctrlKey : e.ctrlKey",
+                    "this._appleKeyboard && !e.hlSwapped ? e.metaKey && !e.ctrlKey : e.ctrlKey")
+                .replace("this._appleKeyboard && e.metaKey && !StreamView.MODIFIER_CODES.has(e.code)",
+                    "this._appleKeyboard && (e.hlSwapped ? e.ctrlKey : e.metaKey) && !StreamView.MODIFIER_CODES.has(e.code)");
+            Some(script.into_bytes())
         }
         _ => None,
     }
@@ -4459,7 +5078,7 @@ function deferred() {
 function setup({
   state = "app_list", hostUuid, appCards = cards, hostCards = cards,
   apps = models, launch, search = "", context = {}, appBindings = {},
-  storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction
+  storage = new Map([["mw-streaming-settings", '{"others_off":true}']]), onAction, onTransfer
 } = {}) {
   const nativeHost = "moonlightweb-native-host";
   const launches = [], actions = [], stopped = [], keepaliveActions = [];
@@ -4490,7 +5109,8 @@ function setup({
       dispatchEvent() {},
       get max() { return this.attributes.get("max") ?? ""; },
       setAttribute(name, value) { this.attributes.set(name, value); },
-      focus() {},
+      focus() { this.focused = true; },
+      blur() { this.focused = false; },
       reportValidity() { return true; },
       classList: {
         names: new Set(),
@@ -4612,6 +5232,7 @@ function setup({
     fetch(url, opts) {
       if (url !== "/__homelook__/window") {
         actions.push(url);
+        if (onTransfer) return Promise.resolve(onTransfer(url, opts));
         return Promise.resolve({ ok: false });
       }
       const data = JSON.parse(opts.body);
@@ -4628,7 +5249,7 @@ function setup({
     app, window, body, launches, actions, requests, delays, elements, element, stopped, storage, keepaliveActions,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
     resize: () => listeners.get("resize")(),
-    emit: name => listeners.get(name)(),
+    emit: (name, event) => listeners.get(name)(event),
     changePixelRatio(ratio) {
       const query = "(resolution: " + window.devicePixelRatio + "dppx)";
       window.devicePixelRatio = ratio;
@@ -4851,7 +5472,8 @@ async function run() {
   await split.runTo(300);
   assert.deepEqual(split.launches, ["3"]);
   assert.deepEqual(JSON.parse(splitStorage.get("mw-streaming-settings")),
-    { ...customCbrSettings, others_off: true, quality_preset: "custom" });
+    { ...customCbrSettings, others_off: true, quality_preset: "custom",
+      mic_chosen: false, mic_enabled: false, mic: false, gamepad_enabled: true });
   assert.equal(split.elements.get("hl-cap-privacy").hidden, true);
   const quit = [], splitLaunch = [];
   const slot1 = { session_slot: 1, quit_ticket: "second" };
@@ -5576,6 +6198,321 @@ async function checkPrivacyAcknowledgement() {
   assert.ok(midRelaunchSim.actions.includes("close"));
 }
 
+async function checkStreamInput() {
+  const sent = [], pads = [], keys = [], launches = [];
+  const sim = setup({
+    context: { controllerOs: "macos", remoteOs: "windows" },
+    appBindings: { navigator: { mediaDevices: { getUserMedia() {} } } },
+  });
+  const el = id => sim.elements.get(id);
+  const view = {
+    _firstFrameRendered: true, _appleKeyboard: true, webrtc: { send: msg => sent.push({ ...msg }) },
+    handleKeyDown(e) {
+      e.preventDefault();
+      keys.push([e.key, e.code, e.keyCode, e.ctrlKey, e.metaKey, e.getModifierState("Control")]);
+    },
+    handleKeyUp(e) { keys.push([e.key, e.code, e.keyCode, e.ctrlKey, e.metaKey]); },
+    _holdPads: source => pads.push("hold " + source),
+    _releasePads: source => pads.push("release " + source)
+  };
+  await sim.runTo(300);
+  sim.app._startStreamView(view);
+  await sim.runTo(600);
+  const cmd = {
+    key: "Meta", code: "MetaRight", keyCode: 92, metaKey: true, ctrlKey: false,
+    getModifierState(name) { return name === "Meta"; },
+    preventDefault() { this.prevented = true; }
+  };
+  view.handleKeyDown(cmd);
+  assert.deepEqual(keys.pop(), ["Meta", "MetaRight", 92, false, true, false]);
+  el("hl-cap-keys").onclick();
+  assert.equal(el("hl-keys").hidden, false);
+  el("hl-swap").checked = true;
+  el("hl-swap").onchange();
+  view.handleKeyDown(cmd);
+  assert.deepEqual(keys.pop(), ["Control", "ControlRight", 17, true, false, true]);
+  view.handleKeyDown({ ...cmd, key: "a", code: "KeyA", keyCode: 65 });
+  assert.deepEqual(keys.pop(), ["a", "KeyA", 65, true, false, true]);
+  view.handleKeyUp({ ...cmd, metaKey: false });
+  assert.deepEqual(keys.pop(), ["Control", "ControlRight", 17, false, false]);
+  view.handleKeyUp({ key: "Control", code: "ControlLeft", metaKey: false, ctrlKey: false });
+  assert.deepEqual(keys.pop(), ["Meta", "MetaLeft", 91, false, false]);
+  el("hl-cap-cad").onclick();
+  assert.equal(el("hl-keys").hidden, true);
+  assert.deepEqual(sent.pop(), { type: "secureattention" });
+  el("hl-cap-keys").onclick();
+  el("hl-cap-tab").onclick();
+  assert.deepEqual(sent.splice(0).map(m => [m.type, m.keyCode, m.altKey]), [
+    ["keydown", 18, true], ["keydown", 9, true], ["keyup", 9, true], ["keyup", 18, false]
+  ]);
+  el("hl-cap-keys").onclick();
+  await el("hl-cap-lock").onclick();
+  assert.equal(sim.actions.at(-1), "lock_remote");
+
+  const bar = el("hl-ime-bar"), ime = el("hl-ime");
+  el("hl-cap-ime").onclick();
+  assert.equal(bar.hidden, false);
+  assert.equal(ime.focused, true);
+  const enter = { key: "Enter", stopPropagation() {}, preventDefault() {} };
+  ime.oncompositionstart();
+  ime.value = "zhongwen";
+  bar.onkeydown(enter);
+  assert.equal(sent.length, 0);
+  ime.value = "中文输入";
+  ime.oncompositionend({ data: ime.value });
+  await sim.runTo(610);
+  assert.equal(sent.length, 0);
+  assert.equal(ime.value, "中文输入");
+  bar.onkeydown({ ...enter, isComposing: true });
+  bar.onkeydown({ ...enter, keyCode: 229 });
+  assert.equal(sent.length, 0);
+  assert.equal(ime.value, "中文输入");
+  ime.value += "。";
+  bar.onkeydown(enter);
+  assert.equal(ime.value, "");
+  ime.value = "日本語 한글 🌙";
+  bar.onkeydown(enter);
+  assert.deepEqual(sent, [{ type: "textinput", text: "中文输入。" }, { type: "textinput", text: "日本語 한글 🌙" }]);
+  assert.equal(ime.value, "");
+  el("hl-ime-close").onclick();
+  assert.equal(bar.hidden, true);
+
+  sim.app._lastStreamingSettings = {};
+  const backend = { launchApp: async (_, id, opts) => { launches.push(opts); return {}; } };
+  sim.configure(backend);
+  sim.app._seamlessRelaunch = () => backend.launchApp("host", "1", sim.app._lastStreamingSettings);
+  el("hl-cap-host").onclick();
+  assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-sp-gamepad").checked, true);
+  el("hl-sp-mic").checked = true;
+  el("hl-sp-gamepad").checked = false;
+  await el("hl-sp-apply").onclick();
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].mic_enabled && launches[0].mic && launches[0].mic_chosen, true);
+  assert.equal(launches[0].gamepad_enabled, false);
+  assert.deepEqual(pads, ["hold homelook"]);
+  const restored = setup({ storage: sim.storage });
+  restored.elements.get("hl-cap-host").onclick();
+  assert.equal(restored.elements.get("hl-sp-mic").checked, true);
+  assert.equal(restored.elements.get("hl-sp-gamepad").checked, false);
+  assert.equal(restored.elements.get("hl-swap").checked, true);
+  const settings = JSON.parse(sim.storage.get("mw-streaming-settings"));
+  assert.equal(settings.mic && settings.mic_enabled && settings.mic_chosen, true);
+  assert.equal(settings.gamepad_enabled, false);
+  // The old view is still visible while the new microphone leg starts.
+  await sim.runTo(1700);
+  assert.doesNotMatch(el("hl-toast").textContent, /麦克风透传失败/);
+  const micCalls = [], permission = deferred();
+  const mic = { state: "muted", async setMuted(muted) {
+    micCalls.push(muted);
+    if (!muted) await permission.promise;
+    this.state = muted ? "muted" : "live";
+    return !muted;
+  } };
+  sim.app._startStreamView({ _mic: mic, _releasePads: view._releasePads,
+    _holdPads: source => pads.push("new " + source) });
+  await sim.runTo(2800);
+  assert.deepEqual(micCalls, []);
+  sim.app.streamView._firstFrameRendered = true;
+  await sim.runTo(4200);
+  assert.deepEqual(micCalls, [false]);
+  assert.equal(el("hl-sp-mic").indeterminate, true);
+  permission.resolve();
+  await sim.runTo(5600);
+  el("hl-cap-host").onclick();
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-mic-state").textContent, "麦克风透传中");
+  el("hl-sp-gamepad").checked = true;
+  await el("hl-sp-apply").onclick();
+  assert.deepEqual(pads, ["hold homelook", "new homelook", "release homelook"]);
+  assert.equal(launches.length, 1);
+  mic.state = "muted";
+  await sim.runTo(7000);
+  assert.deepEqual(micCalls, [false]);
+  assert.equal(el("hl-sp-mic").checked, false);
+}
+
+async function checkMicrophoneRecovery() {
+  const storage = new Map([["mw-hl-input", '{"mic":true}']]);
+  const sim = setup({ storage });
+  const el = id => sim.elements.get(id);
+  await sim.runTo(300);
+  let attempts = 0;
+  const denied = { state: "muted", async setMuted(muted) {
+    attempts++;
+    this.state = "denied";
+    return false;
+  } };
+  sim.app._startStreamView({ _firstFrameRendered: true, _mic: denied });
+  await sim.runTo(2000);
+  el("hl-cap-host").onclick();
+  assert.equal(attempts, 1);
+  assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.match(el("hl-toast").textContent, /麦克风权限/);
+  const pending = deferred();
+  sim.app._startStreamView({ _firstFrameRendered: true, _mic: { setMuted: () => pending.promise } });
+  await sim.runTo(3200);
+  assert.equal(el("hl-sp-mic").indeterminate, true);
+  const calls = [];
+  sim.app._micUplink = { async setMuted(value) { calls.push(value); return !value; } };
+  sim.app._startStreamView({ _firstFrameRendered: true });
+  await sim.runTo(4300);
+  pending.reject(new Error("old stream"));
+  await new Promise(setImmediate);
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  storage.set("mw-hl-input", '{"mic":false}');
+  sim.emit("storage", { key: "mw-hl-input" });
+  assert.equal(el("hl-sp-mic").checked, false);
+  await sim.runTo(5600);
+  assert.deepEqual(calls, [false, true]);
+  sim.app._micUplink = null;
+  storage.set("mw-hl-input", '{"mic":true}');
+  sim.emit("storage", { key: "mw-hl-input" });
+  sim.app._startStreamView({ _firstFrameRendered: true, _mic: {
+    async setMuted() { throw new Error("device lost"); }
+  } });
+  await sim.runTo(6800);
+  assert.equal(el("hl-sp-mic").checked, false);
+  assert.match(el("hl-toast").textContent, /麦克风透传失败/);
+  const request = deferred(), toggles = [];
+  sim.app._startStreamView({ _firstFrameRendered: true, _mic: {
+    setMuted(value) { toggles.push(value); return value ? false : request.promise; }
+  } });
+  await sim.runTo(8000);
+  storage.set("mw-hl-input", '{"mic":false}');
+  sim.emit("storage", { key: "mw-hl-input" });
+  request.resolve(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(toggles, [false, true]);
+  assert.equal(el("hl-sp-mic").checked, false);
+}
+
+async function checkSharedInputs() {
+  const storage = new Map([["mw-hl-input", '{"extra":7}']]);
+  const main = setup({ storage, appBindings: { navigator: { mediaDevices: { getUserMedia() {} } } } });
+  const split = setup({ storage, search: "?hl_slot=1&hl_display=1" });
+  const prefs = () => JSON.parse(storage.get("mw-hl-input"));
+  const settings = () => JSON.parse(storage.get("mw-streaming-settings"));
+  const holds = [];
+  let released = 0;
+  await main.runTo(300);
+  main.app._lastStreamingSettings = {};
+  main.app._startStreamView({
+    _firstFrameRendered: true, _releaseAllPhysKeys() { released++; },
+    _holdPads: source => holds.push(source), _releasePads: source => holds.push("-" + source)
+  });
+  main.app._standbyView = { _holdPads: source => holds.push("standby " + source) };
+  const el = id => main.elements.get(id);
+  el("hl-cap-host").onclick();
+  // Both windows opened before either edit. Delay delivery of the storage event.
+  const swap = split.elements.get("hl-swap");
+  swap.checked = true;
+  swap.onchange();
+  assert.deepEqual(prefs(), { extra: 7, swap: true });
+  storage.set("mw-streaming-settings", JSON.stringify({ ...settings(), mic: true, other: 42 }));
+  el("hl-sp-gamepad").checked = false;
+  await el("hl-sp-apply").onclick();
+  assert.deepEqual(prefs(), { extra: 7, swap: true, gamepad: false });
+  assert.equal(settings().gamepad_enabled, false);
+  assert.equal(settings().mic, true);
+  assert.equal(settings().other, 42);
+  assert.equal(el("hl-swap").checked, true);
+  assert.equal(released, 1);
+  // A stale window changing swap must not revert the gamepad preference.
+  swap.checked = false;
+  swap.onchange();
+  assert.deepEqual(prefs(), { extra: 7, swap: false, gamepad: false });
+  main.emit("storage", { key: "mw-hl-input", newValue: '{"swap":true}' });
+  assert.equal(el("hl-swap").checked, false);
+  assert.equal(released, 2);
+  assert.deepEqual(holds, ["homelook", "standby homelook"]);
+  split.elements.get("hl-cap-host").onclick();
+  split.elements.get("hl-sp-gamepad").checked = true;
+  await split.elements.get("hl-sp-apply").onclick();
+  main.emit("storage", { key: "mw-hl-input" });
+  assert.equal(el("hl-sp-gamepad").checked, true);
+  assert.equal(main.app._lastStreamingSettings.gamepad_enabled, true);
+  assert.equal(holds.at(-1), "-homelook");
+  main.app._standbyView = null;
+  main.app._seamlessRelaunch = () => {};
+  el("hl-cap-host").onclick();
+  el("hl-sp-mic").checked = true;
+  split.elements.get("hl-cap-host").onclick();
+  split.elements.get("hl-sp-gamepad").checked = false;
+  await split.elements.get("hl-sp-apply").onclick();
+  await el("hl-sp-apply").onclick();
+  assert.deepEqual(prefs(), { extra: 7, swap: false, gamepad: false, mic: true });
+  assert.equal(settings().gamepad_enabled, false);
+  assert.equal(settings().other, 42);
+  assert.equal(settings().mic_enabled, true);
+  split.emit("storage", { key: "mw-hl-input" });
+  assert.equal(split.elements.get("hl-sp-mic").indeterminate, true);
+}
+
+async function checkStreamTransfers() {
+  const sent = [], transfers = [], writes = [];
+  const png = { type: "image/png", size: 16 * 1024 * 1024 };
+  const item = { types: ["image/png"], getType: async () => png };
+  const sim = setup({
+    context: { windowToken: "window-test" },
+    appBindings: {
+      ClipboardItem: class { constructor(data) { this.data = data; } },
+      navigator: { clipboard: { read: async () => [item], write: async ([image]) => writes.push(await image.data["image/png"]) } }
+    },
+    onAction: ({ action }) => action === "read_clipboard" ? { ok: true, text: "纯文本" } : undefined,
+    onTransfer(url, opts) {
+      transfers.push({ url, ...opts });
+      return { ok: true, status: 200, json: async () => ({ ok: true }), blob: async () => png };
+    }
+  });
+  await sim.runTo(300);
+  const view = { _firstFrameRendered: true, _clipboardEnabled: true,
+    webrtc: { send: msg => sent.push({ ...msg }) }, _applyHostClipboard() {} };
+  sim.app._startStreamView(view);
+  await sim.runTo(600);
+  const file = { name: "报告 + & #.pdf", size: 5 }, other = { name: "b", size: 0 };
+  const drag = { dataTransfer: { types: ["Files"], files: [file, other] },
+    preventDefault() { this.blocked = true; }, stopPropagation() {} };
+  sim.emit("dragover", drag);
+  assert.equal(sim.elements.get("hl-drop").hidden, false);
+  assert.equal(drag.dataTransfer.dropEffect, "copy");
+  await sim.emit("drop", drag);
+  assert.equal(drag.blocked, true);
+  assert.equal(sim.elements.get("hl-drop").hidden, true);
+  assert.deepEqual(transfers.map(t => [t.method, t.url, t.body]), [
+    ["POST", "/homelook/file-upload?name=" + encodeURIComponent(file.name), file],
+    ["POST", "/homelook/file-upload?name=b", other]
+  ]);
+  const toast = sim.elements.get("hl-toast");
+  assert.equal(toast.textContent, "已发送 b 到被控端下载目录");
+  const paste = { clipboardData: { items: [{ type: "image/png", getAsFile: () => png }] },
+    preventDefault() { this.blocked = true; }, stopImmediatePropagation() {} };
+  view._pendingPasteKey = { code: "KeyV" };
+  await sim.emit("paste", paste);
+  assert.equal(paste.blocked, true);
+  assert.equal(view._pendingPasteKey, null);
+  assert.equal(view._suppressPasteKeyUpCode, "KeyV");
+  assert.deepEqual(sent.pop(), { type: "clipboardpaste", text: "", injectCtrl: true });
+  await sim.emit("paste", { ...paste, clipboardData: { files: [{ ...png, size: png.size + 1 }] } });
+  assert.match(toast.textContent, /16 MB/);
+  await sim.elements.get("hl-image-send").onclick();
+  await sim.elements.get("hl-image-read").onclick();
+  assert.deepEqual(writes, [png]);
+  assert.deepEqual(transfers.slice(2).map(t => [t.method, t.url, t.body]), [
+    ["POST", "/homelook/clipboard-image", png], ["POST", "/homelook/clipboard-image", png],
+    ["GET", "/homelook/clipboard-image", undefined]
+  ]);
+  assert.ok(transfers.every(t => t.headers["X-HomeLook-Window"] === "window-test"));
+  sim.emit("paste", { clipboardData: { items: [{ type: "text/plain" }] } });
+  await sim.elements.get("hl-cap-clip").onclick();
+  assert.deepEqual(sent.pop(), { type: "clipboardpaste", text: "纯文本", injectCtrl: true });
+  view._applyHostClipboard("从远端复制");
+  assert.equal(sim.requests.at(-1).text, "从远端复制");
+}
+
 async function checkStreamSettings() {
   const requested = [];
   let hdrSupported = false;
@@ -6132,7 +7069,8 @@ process.once("beforeExit", () => {
   if (!process.exitCode) assert.ok(simulationCompleted, "display simulation did not finish");
 });
 run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDisplay).then(checkWindowState)
-  .then(checkPrivacyAcknowledgement).then(checkStreamSettings)
+  .then(checkPrivacyAcknowledgement).then(checkStreamSettings).then(checkStreamInput)
+  .then(checkMicrophoneRecovery).then(checkSharedInputs).then(checkStreamTransfers)
   .then(checkFirstFrameAndNotices).then(checkSmartNetwork).then(checkReconnect).then(checkRecoveryGuards)
   .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });
@@ -6161,6 +7099,59 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
             println!("NODE_EXIT: {code}");
         }
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn transfer_routes_require_window_token_and_sign_distinct_actions() {
+        use reqwest::StatusCode as Status;
+        let http = build_direct_http_client(Duration::from_secs(2)).unwrap();
+        let path = CLIPBOARD_IMAGE_PATH;
+        let auth = ("X-HomeLook-Window", "test-window");
+        assert_eq!(Transfer::parse("GET", path, &[], auth.1).err(), Some(Status::FORBIDDEN));
+        let large = (MAX_CLIPBOARD_IMAGE_BYTES + 1).to_string();
+        assert_eq!(Transfer::parse("POST", path, &[auth, ("Content-Length", &large)], auth.1).err(),
+            Some(Status::PAYLOAD_TOO_LARGE));
+        for (method, action, length) in [("GET", "clipboard_image_get", "0"), ("POST", "clipboard_image_set", "16777216")] {
+            let (route, _) = Transfer::parse(method, path, &[auth, ("Content-Length", length)], auth.1).unwrap();
+            let req = route.request(&http, 49200, "test", "s1", 123).build().unwrap();
+            assert_eq!(req.method().as_str(), method);
+            let sig = sign_host_action("test", action, 123);
+            assert_eq!(req.url().as_str(), format!("http://127.0.0.1:49200/api/clipboard/image?ts=123&sig={sig}&session=s1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_binary_upload_with_digest_including_header_read_ahead() {
+        let http = build_direct_http_client(Duration::from_secs(3)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let data = b"\0\xff\r\n\r\nHi";
+        let name = encode_uri_component("报告 + &.pdf");
+        let target = format!("{FILE_UPLOAD_PATH}?name={name}&ts=0&session=other");
+        let headers = [("X-HomeLook-Window", "local"), ("Content-Length", "8")];
+        let (route, length) = Transfer::parse("POST", &target, &headers, "local").unwrap();
+        let host = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+                let Some(end) = find_double_crlf(&bytes) else { continue };
+                if bytes.len() < end + 4 + data.len() { continue; }
+                let head = std::str::from_utf8(&bytes[..end]).unwrap();
+                let sig = sign_host_action("test", "file_upload", 123);
+                assert!(head.starts_with(&format!("POST /api/files/upload?name={name}&ts=123&sig={sig}&session=s1 HTTP/1.1")));
+                assert!(head.to_ascii_lowercase().contains(&format!("x-homelook-sha256: {}", hex::encode(Sha256::digest(data)))));
+                assert!(!head.to_ascii_lowercase().contains("x-homelook-window"));
+                assert_eq!(&bytes[end + 4..], data);
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                break;
+            }
+        };
+        let request = || route.request(&http, port, "test", "s1", 123);
+        let mut tail = &data[3..];
+        let forward = route.forward(&mut tail, request, data[..3].to_vec(), length);
+        let (body, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(forward, host) }).await.unwrap();
+        assert_eq!(body.unwrap(), b"{}");
     }
 
     #[test]

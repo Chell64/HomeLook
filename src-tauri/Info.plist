@@ -4,6 +4,8 @@
 <dict>
   <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
   <false/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>HomeLook 需要麦克风权限以在远程控制期间向被控设备传输语音。</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

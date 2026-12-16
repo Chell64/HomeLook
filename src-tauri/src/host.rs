@@ -1,4 +1,5 @@
 use crate::credentials;
+use crate::{transfer, wol};
 use crate::protocol::{
     clean_device_id, derive_mesh_credentials, generate_device_id, generate_passcode,
     is_fake_ip, is_usable_public_ip, parse_host_action, sanitize_bootstrap_peers, verify_handshake,
@@ -176,6 +177,8 @@ pub struct RecentPeer {
     pub hostname: String,
     #[serde(default)]
     pub os: String,
+    #[serde(default)]
+    pub mac_address: Option<String>,
     pub last_used: u64,
 }
 
@@ -426,6 +429,8 @@ pub struct UiState {
 pub struct HandshakeResponse {
     pub hostname: String,
     pub os: String,
+    #[serde(default, deserialize_with = "deserialize_peer_mac")]
+    pub mac_address: Option<String>,
     pub https_port: u16,
     pub access_pin: String,
     pub cert_sha256: String,
@@ -441,6 +446,40 @@ pub struct HandshakeResponse {
     pub default_virtual_display: bool,
 }
 
+// The proxy records a peer only after the first frame, using the original four
+// arguments. Scope the extra handshake metadata to that connection's future.
+tokio::task_local! {
+    pub(crate) static CONNECTING_MAC: std::cell::RefCell<Option<String>>;
+}
+
+fn deserialize_peer_mac<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let mac = Option::<String>::deserialize(d)?.filter(|s| wol::parse_mac(s).is_ok());
+    let _ = CONNECTING_MAC.try_with(|slot| slot.replace(mac.clone()));
+    Ok(mac)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerProbeResult {
+    pub peer: String,
+    pub reachable: bool,
+    pub rtt_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MobileWebAccess {
+    pub url: String,
+    pub pin: String,
+    pub qr_svg: String,
+    pub release_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinUse {
+    Mobile(u32),
+    Desktop(Instant),
+}
+
 fn default_true() -> bool {
     true
 }
@@ -453,6 +492,7 @@ struct Disconnect {
 
 pub struct HostManager {
     hostname: String,
+    mac_address: Option<String>,
     config: PersistedConfig,
     config_path: PathBuf,
     app_data_dir: PathBuf,
@@ -477,7 +517,7 @@ pub struct HostManager {
     vdd_pending_release: Option<String>,
     handshake_bound: bool,
     focus_token: String,
-    last_issued_pin: Option<(String, Instant)>,
+    pin_use: Option<PinUse>,
     last_remote_activity: Option<Instant>,
     live_sessions: Vec<(String, Instant)>,
     ended_sessions: VecDeque<String>,
@@ -548,6 +588,7 @@ impl HostManager {
     ) -> Self {
         Self {
             hostname: local_hostname(),
+            mac_address: None,
             config,
             config_path,
             #[cfg(windows)]
@@ -578,7 +619,7 @@ impl HostManager {
             vdd_pending_release: None,
             handshake_bound,
             focus_token,
-            last_issued_pin: None,
+            pin_use: None,
             last_remote_activity: None,
             live_sessions: Vec::new(),
             ended_sessions: VecDeque::new(),
@@ -1028,6 +1069,8 @@ impl HostManager {
     ) -> Option<io::Error> {
         let clean = clean_device_id(device_id);
         let mut peers = self.config.recent_peers.clone();
+        let mac_address = CONNECTING_MAC.try_with(|slot| slot.take()).ok().flatten()
+            .or_else(|| peers.iter().find(|p| p.device_id == clean)?.mac_address.clone());
         peers.retain(|p| p.device_id != clean);
         peers.insert(
             0,
@@ -1036,6 +1079,7 @@ impl HostManager {
                 passcode: passcode.to_uppercase(),
                 hostname: hostname.to_string(),
                 os: os.to_string(),
+                mac_address,
                 last_used: unix_now(),
             },
         );
@@ -1054,6 +1098,32 @@ impl HostManager {
     pub fn set_bootstrap_peers(&mut self, peers: Vec<String>) {
         self.config.bootstrap_peers = sanitize_bootstrap_peers(peers);
         self.save_best_effort();
+    }
+
+    pub fn bootstrap_peers(&self) -> Vec<String> {
+        self.config.bootstrap_peers.clone()
+    }
+
+    fn show_mobile_pin(&mut self, pin: &str, release_id: u32) {
+        // Displaying the same PIN must neither extend nor release a desktop handshake.
+        if self.access_pin == pin && matches!(self.pin_use, Some(PinUse::Desktop(_))) {
+            return;
+        }
+        pin.clone_into(&mut self.access_pin);
+        self.pin_use = Some(PinUse::Mobile(release_id));
+    }
+
+    pub fn release_mobile_web_pin(&mut self, release_id: u32) {
+        if self.pin_use == Some(PinUse::Mobile(release_id)) {
+            self.pin_use = None;
+        }
+    }
+
+    pub fn recent_peer_mac(&self, device_id: &str) -> Result<String, String> {
+        let clean = clean_device_id(device_id);
+        self.config.recent_peers.iter().find(|peer| peer.device_id == clean)
+            .ok_or("未找到最近连接的设备")?
+            .mac_address.clone().ok_or_else(|| "设备未提供 MAC 地址，请重新连接后再试".into())
     }
 
     pub fn rotate_passcode(&mut self) -> String {
@@ -1090,7 +1160,7 @@ impl HostManager {
         self.web_url.clear();
         self.cert_sha256.clear();
         self.access_pin.clear();
-        self.last_issued_pin = None;
+        self.pin_use = None;
         self.last_error = None;
     }
 
@@ -1256,6 +1326,53 @@ async fn doh_family(client: &reqwest::Client, host: &str, rr: u64) -> Option<Vec
 
 fn socket_peer(url: &url::Url) -> bool {
     matches!(url.scheme(), "tcp" | "udp" | "quic" | "wg" | "faketcp")
+}
+
+async fn probe_bootstrap_peer(peer: &str) -> Result<u64, String> {
+    let url = url::Url::parse(peer.trim()).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "tcp" | "ws" | "wss" | "http" | "https") {
+        return Err("不支持TCP测速".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("中继地址无效".into());
+    }
+    let host = url.host_str().ok_or("缺少中继主机名")?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default().filter(|p| *p != 0).ok_or("中继端口无效")?;
+    // Include DNS resolution in the TCP connect deadline.
+    let start = Instant::now();
+    timeout(Duration::from_millis(2500), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| "连接超时")?
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => "连接超时".to_string(),
+            _ => e.to_string(),
+        })?;
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+pub async fn probe_bootstrap_peers_list(peers: Vec<String>) -> Vec<PeerProbeResult> {
+    let mut results: Vec<_> = peers.into_iter().map(|peer| PeerProbeResult {
+        peer, reachable: false, rtt_ms: None, error: None,
+    }).collect();
+    let mut pending = tokio::task::JoinSet::new();
+    let mut next = 0;
+    while next < results.len() || !pending.is_empty() {
+        while next < results.len() && pending.len() < 32 {
+            let index = next;
+            let peer = results[index].peer.clone();
+            pending.spawn(async move { (index, probe_bootstrap_peer(&peer).await) });
+            next += 1;
+        }
+        if let Some(Ok((index, outcome))) = pending.join_next().await {
+            let result = &mut results[index];
+            result.reachable = outcome.is_ok();
+            match outcome {
+                Ok(ms) => result.rtt_ms = Some(ms),
+                Err(error) => result.error = Some(error),
+            }
+        }
+    }
+    results
 }
 
 pub fn fallback_cached_bootstrap_peers(peers: &[String]) -> Vec<String> {
@@ -1619,6 +1736,47 @@ fn unconsumed_pin(status: &Value) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn mobile_url(lan: Option<std::net::Ipv4Addr>, config: &PersistedConfig) -> Result<String, String> {
+    let ip = match lan {
+        Some(ip) => ip.to_string(),
+        None => derive_mesh_credentials(&config.device_id, &config.passcode)?.host_ip,
+    };
+    Ok(format!("https://{ip}:{MOONLIGHT_HTTPS_PORT}"))
+}
+
+pub async fn mobile_web_access(state: &Arc<Mutex<HostManager>>) -> Result<MobileWebAccess, String> {
+    const UNAVAILABLE: &str = "被控服务尚未就绪";
+    let lan = tokio::task::spawn_blocking(wol::primary_lan_ip).await.ok().flatten();
+    let lifecycle = state.lock().await.lifecycle_lock.clone();
+    let _operation = lifecycle.try_lock().map_err(|_| "被控服务忙，请稍后重试")?;
+    let ready = |mgr: &HostManager| {
+        mgr.config.host_enabled && !mgr.shutting_down && mgr.host_status == "ready"
+    };
+    let (url, generation) = {
+        let mgr = state.lock().await;
+        if !ready(&mgr) {
+            return Err(UNAVAILABLE.into());
+        }
+        (mobile_url(lan, &mgr.config)?, mgr.lifecycle_generation)
+    };
+    // Keep the PIN out of browser history and the QR payload. Do not rotate
+    // an unconsumed PIN that a desktop handshake may still be using.
+    let qr_svg = crate::protocol::render_qr_svg(&url)?;
+    let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await.ok_or(UNAVAILABLE)?;
+    let status = api.get("/api/auth/status").await.ok_or(UNAVAILABLE)?;
+    let pin = match unconsumed_pin(&status) {
+        Some(pin) => pin.to_owned(),
+        None => api.fresh_pin(pin_value(&status)).await.ok_or("无法获取访问 PIN")?,
+    };
+    let mut mgr = state.lock().await;
+    if !ready(&mgr) || mgr.lifecycle_generation != generation {
+        return Err(UNAVAILABLE.into());
+    }
+    let release_id = rand::random();
+    mgr.show_mobile_pin(&pin, release_id);
+    Ok(MobileWebAccess { url, pin, qr_svg, release_id })
 }
 
 fn issued_pin_is_protected(prior: &str, elapsed: Duration, status: Option<&Value>) -> bool {
@@ -3715,6 +3873,12 @@ pub fn start_focus_server(app: AppHandle, state: Arc<Mutex<HostManager>>, listen
 }
 
 pub fn start_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>, prebound: Option<StdListener>) {
+    let host = state.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(mac) = tokio::task::spawn_blocking(wol::detect_primary_mac).await {
+            host.lock().await.mac_address = mac;
+        }
+    });
     tauri::async_runtime::spawn(async move {
         let mut candidate = prebound;
         loop {
@@ -3805,6 +3969,26 @@ pub fn lock_local_workstation() -> Result<(), String> {
     Err("当前系统暂不支持锁屏".into())
 }
 
+async fn read_request_head(mut reader: impl tokio::io::AsyncRead + Unpin) -> io::Result<Option<(Vec<u8>, usize)>> {
+    let mut request = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let start = request.len().saturating_sub(3);
+        request.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = request[start..].windows(4).position(|end| end == b"\r\n\r\n") {
+            let end = start + pos + 4;
+            return Ok((end <= 8192).then_some((request, end)));
+        }
+        if request.len() >= 8192 {
+            return Ok(None);
+        }
+    }
+}
+
 async fn serve_request(
     app: &AppHandle,
     state: &Arc<Mutex<HostManager>>,
@@ -3812,26 +3996,32 @@ async fn serve_request(
     peer: SocketAddr,
     handshake: bool,
 ) -> io::Result<()> {
-    let receive = async {
-        let mut request = Vec::new();
-        let mut chunk = [0; 1024];
-        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
-            let read = socket.read(&mut chunk).await?;
-            if read == 0 || request.len() + read > 8192 {
-                return Ok(None);
-            }
-            request.extend_from_slice(&chunk[..read]);
-        }
-        Ok::<_, io::Error>(Some(request))
-    };
-    let Some(request) = timeout(Duration::from_secs(5), receive).await.unwrap_or(Ok(None))? else {
+    let receive = read_request_head(&mut *socket);
+    let Some((request, end)) = timeout(Duration::from_secs(5), receive).await.unwrap_or(Ok(None))? else {
         return Ok(());
     };
-    let request = String::from_utf8_lossy(&request);
+    let (head, prefix) = request.split_at(end);
+    let Ok(request) = std::str::from_utf8(head) else {
+        return respond(socket, "400 Bad Request", "", "").await;
+    };
     let mut first = request.lines().next().unwrap_or_default().split_whitespace();
     let method = first.next();
     let uri = first.next().unwrap_or_default();
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    if handshake {
+        let action = match (method, path) {
+            (Some("POST"), "/api/files/upload") => Some("file_upload"),
+            (Some("GET"), "/api/clipboard/image") => Some("clipboard_image_get"),
+            (Some("POST"), "/api/clipboard/image") => Some("clipboard_image_set"),
+            (_, "/api/files/upload" | "/api/clipboard/image") => {
+                return respond(socket, "405 Method Not Allowed", "", "").await;
+            }
+            _ => None,
+        };
+        if let Some(action) = action {
+            return serve_transfer(state, socket, action, query, request, prefix).await;
+        }
+    }
     if method != Some("GET") {
         return respond(socket, "405 Method Not Allowed", "", "").await;
     }
@@ -3866,6 +4056,278 @@ async fn serve_request(
     }
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+const BAD_REQUEST: &str = "400 Bad Request";
+const TOO_LARGE: &str = "413 Payload Too Large";
+
+// The protocol verifier's allowlist only covers /api/host-action. The three
+// binary routes use the same signer and window, with their own fixed actions.
+fn verify_host_action(passcode: &str, action: &str, ts: u64, sig: &str, now: u64) -> bool {
+    if !matches!(action, "file_upload" | "clipboard_image_get" | "clipboard_image_set") {
+        return verify_host_action_request(passcode, action, ts, sig, now);
+    }
+    if now.abs_diff(ts) > 120 {
+        return false;
+    }
+    type Tag = hmac::digest::CtOutput<hmac::Hmac<Sha256>>;
+    let mut actual = [0u8; 32];
+    let mut expected = [0u8; 32];
+    hex::decode_to_slice(sig, &mut actual).is_ok()
+        && hex::decode_to_slice(crate::protocol::sign_host_action(passcode, action, ts), &mut expected).is_ok()
+        && Tag::new(actual.into()) == Tag::new(expected.into())
+}
+
+fn authorize_transfer(mgr: &HostManager, action: &str, query: &str) -> Result<Option<String>, &'static str> {
+    let (mut ts, mut sig, mut name) = (None, None, None);
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "ts" => ts = value.parse::<u64>().ok(),
+            "sig" => sig = Some(value),
+            "name" => name = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    if !mgr.config.host_enabled || mgr.shutting_down
+        || mgr.session_has_ended(parse_session_param(query))
+        || !ts.zip(sig).is_some_and(|(ts, sig)| {
+            verify_host_action(&mgr.config.passcode, action, ts, &sig, unix_now())
+        })
+    {
+        return Err("401 Unauthorized");
+    }
+    if action == "file_upload" && name.as_deref().is_none_or(str::is_empty) {
+        return Err(BAD_REQUEST);
+    }
+    Ok(name)
+}
+
+fn transfer_headers(request: &str, limit: usize) -> Result<(usize, Option<&str>, bool), &'static str> {
+    let (mut length, mut sha256, mut expect_continue) = (None, None, false);
+    for line in request.lines().skip(1).take_while(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "content-length" if length.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                length = Some(value.parse::<usize>().map_err(|_| BAD_REQUEST)?);
+            }
+            "x-homelook-sha256" if sha256.is_none() => sha256 = Some(value),
+            "content-length" | "x-homelook-sha256" | "transfer-encoding" => return Err(BAD_REQUEST),
+            "expect" if value.eq_ignore_ascii_case("100-continue") => expect_continue = true,
+            "expect" => return Err("417 Expectation Failed"),
+            _ => {}
+        }
+    }
+    let length = length.ok_or("411 Length Required")?;
+    if length > limit {
+        return Err(TOO_LARGE);
+    }
+    Ok((length, sha256, expect_continue))
+}
+
+async fn serve_transfer(
+    state: &Arc<Mutex<HostManager>>,
+    socket: &mut TcpStream,
+    action: &str,
+    query: &str,
+    request: &str,
+    prefix: &[u8],
+) -> io::Result<()> {
+    const JSON: &str = "Content-Type: application/json\r\nCache-Control: no-store\r\n";
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let authorized = {
+        let mgr = state.lock().await;
+        authorize_transfer(&mgr, action, query)
+    };
+    let name = match authorized {
+        Ok(name) => name,
+        Err(status) => return respond(socket, status, "", "").await,
+    };
+    let Ok(_slot) = SLOTS.try_acquire() else {
+        return respond(socket, "429 Too Many Requests", "", "").await;
+    };
+    if action == "clipboard_image_get" {
+        return match clipboard_png(None).await {
+            Ok(png) if png.is_empty() => respond(socket, "204 No Content", "", "").await,
+            Ok(png) => respond_bytes(socket, "200 OK", "Content-Type: image/png\r\nCache-Control: no-store\r\n", &png).await,
+            Err(status) => respond(socket, status, "", "").await,
+        };
+    }
+    let upload = action == "file_upload";
+    let limit = if upload { transfer::MAX_UPLOAD_BYTES } else { MAX_CLIPBOARD_BYTES };
+    let (length, hash, expect_continue) = match transfer_headers(request, limit) {
+        Ok(fields) => fields,
+        Err(status) => return respond(socket, status, "", "").await,
+    };
+    if prefix.len() > length {
+        return respond(socket, BAD_REQUEST, "", "").await;
+    }
+    if expect_continue {
+        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+    }
+    // The final header read may also have received arbitrary binary body bytes.
+    let mut body = AsyncReadExt::chain(prefix, &mut *socket);
+    if upload {
+        let Some(dir) = dirs::download_dir() else {
+            return respond(socket, "503 Service Unavailable", "", "").await;
+        };
+        let save = transfer::save_uploaded_file(&dir, name.as_deref().unwrap_or_default(), body, length, hash);
+        match timeout(Duration::from_secs(600), save).await {
+            Ok(Ok(saved)) => {
+                let mut payload = serde_json::to_value(saved)?;
+                payload["ok"] = json!(true);
+                respond(socket, "200 OK", JSON, &payload.to_string()).await
+            }
+            Ok(Err(e)) => {
+                let status = match e.kind() {
+                    io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof => BAD_REQUEST,
+                    io::ErrorKind::InvalidData => "422 Unprocessable Entity",
+                    _ => "500 Internal Server Error",
+                };
+                respond(socket, status, "", "").await
+            }
+            Err(_) => respond(socket, "408 Request Timeout", "", "").await,
+        }
+    } else {
+        let mut png = vec![0; length];
+        match timeout(Duration::from_secs(30), body.read_exact(&mut png)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return respond(socket, BAD_REQUEST, "", "").await,
+            Err(_) => return respond(socket, "408 Request Timeout", "", "").await,
+        }
+        match clipboard_png(Some(png)).await {
+            Ok(_) => respond(socket, "200 OK", JSON, r#"{"ok":true}"#).await,
+            Err(status) => respond(socket, status, "", "").await,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clipboard_command(write: bool) -> Command {
+    // Use the STA clipboard API and binary standard streams. No user data is
+    // interpolated into the command or passed through a text encoding.
+    const SET: &str = r#"
+        $stream = [IO.MemoryStream]::new()
+        [Console]::OpenStandardInput().CopyTo($stream)
+        $stream.Position = 0
+        $image = [Drawing.Image]::FromStream($stream)
+        $stream.Position = 0
+        $data = [Windows.Forms.DataObject]::new()
+        $data.SetImage($image)
+        $data.SetData('PNG', $false, $stream)
+        [Windows.Forms.Clipboard]::SetDataObject($data, $true)
+    "#;
+    const GET: &str = r#"
+        $stream = [Windows.Forms.Clipboard]::GetData('PNG')
+        if ($stream -isnot [IO.MemoryStream]) {
+            $image = [Windows.Forms.Clipboard]::GetImage()
+            if ($null -eq $image) { exit 0 }
+            $stream = [IO.MemoryStream]::new()
+            $image.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+        }
+        $stream.WriteTo([Console]::OpenStandardOutput())
+    "#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command"])
+        .arg(format!("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; {}",
+            if write { SET } else { GET }));
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_command(write: bool) -> Command {
+    let script = if write {
+        r#"const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+           pb.clearContents;
+           if (!pb.setDataForType(data, $.NSPasteboardTypePNG)) throw Error("pasteboard");"#
+    } else {
+        r#"let data = pb.dataForType($.NSPasteboardTypePNG);
+           if (!data) {
+               const tiff = pb.dataForType($.NSPasteboardTypeTIFF);
+               if (tiff) data = $.NSBitmapImageRep.imageRepWithData(tiff).representationUsingTypeProperties(4, $({}));
+           }
+           if (data) $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);"#
+    };
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args(["-l", "JavaScript", "-e"])
+        .arg(format!("ObjC.import('AppKit'); const pb = $.NSPasteboard.generalPasteboard; {script}"));
+    cmd
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn clipboard_command(write: bool) -> Command {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut cmd = Command::new(if write { "wl-copy" } else { "wl-paste" });
+        cmd.args(["--type", "image/png"]);
+        if !write {
+            cmd.arg("--no-newline");
+        }
+        cmd
+    } else {
+        let mut cmd = Command::new("xclip");
+        cmd.args(["-selection", "clipboard", "-t", "image/png", if write { "-i" } else { "-o" }]);
+        cmd
+    }
+}
+
+fn png_dimensions_allowed(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") || bytes.len() < 33 {
+        return false;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    // Limit decoded memory before passing compressed input to an image decoder.
+    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024
+}
+
+async fn clipboard_png(input: Option<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
+    use std::process::Stdio;
+    const FAILED: &str = "503 Service Unavailable";
+    const INVALID: &str = "415 Unsupported Media Type";
+    let mut cmd = clipboard_command(input.is_some());
+    configure_hidden_command(&mut cmd);
+    cmd.kill_on_drop(true).stderr(Stdio::null());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+    } else {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    }
+    timeout(Duration::from_secs(10), async {
+        let mut output = Vec::new();
+        if let Some(png) = input {
+            if png.len() > MAX_CLIPBOARD_BYTES {
+                return Err(TOO_LARGE);
+            }
+            let png = tokio::task::spawn_blocking(move || {
+                if !png_dimensions_allowed(&png) || tauri::image::Image::from_bytes(&png).is_err() {
+                    return Err(INVALID);
+                }
+                Ok(png)
+            }).await.map_err(|_| FAILED)??;
+            let mut child = cmd.spawn().map_err(|_| FAILED)?;
+            let mut stdin = child.stdin.take().ok_or(FAILED)?;
+            stdin.write_all(&png).await.map_err(|_| FAILED)?;
+            drop(stdin);
+            if !child.wait().await.map_err(|_| FAILED)?.success() {
+                return Err(FAILED);
+            }
+        } else {
+            let mut child = cmd.spawn().map_err(|_| FAILED)?;
+            child.stdout.take().ok_or(FAILED)?.take(MAX_CLIPBOARD_BYTES as u64 + 1)
+                .read_to_end(&mut output).await.map_err(|_| FAILED)?;
+            if output.len() > MAX_CLIPBOARD_BYTES {
+                return Err(TOO_LARGE);
+            }
+            if !child.wait().await.map_err(|_| FAILED)?.success() {
+                return Err(FAILED);
+            }
+            if !output.is_empty() && !png_dimensions_allowed(&output) {
+                return Err(INVALID);
+            }
+        }
+        Ok(output)
+    }).await.map_err(|_| "504 Gateway Timeout")?
+}
+
 fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOutcome) -> Value {
     json!({
         "ok": true,
@@ -3881,8 +4343,15 @@ fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOu
 }
 
 async fn respond(socket: &mut TcpStream, status: &str, headers: &str, body: &str) -> io::Result<()> {
-    let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    timeout(Duration::from_secs(5), socket.write_all(response.as_bytes()))
+    respond_bytes(socket, status, headers, body.as_bytes()).await
+}
+
+async fn respond_bytes(socket: &mut TcpStream, status: &str, headers: &str, body: &[u8]) -> io::Result<()> {
+    let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    timeout(Duration::from_secs(5), async {
+        socket.write_all(response.as_bytes()).await?;
+        socket.write_all(body).await
+    })
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
@@ -4552,26 +5021,34 @@ async fn serve_host_action(
 }
 
 async fn issue_handshake_pin(
-    previous: Option<(String, Instant)>,
+    previous: Option<PinUse>,
     current_pin: String,
 ) -> Option<String> {
     let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await?;
-    if let Some((pin, issued)) = &previous {
-        if issued.elapsed() < ISSUED_PIN_TTL {
+    match previous {
+        Some(PinUse::Mobile(_)) => {
+            // An open QR dialog can share a confirmed, unused PIN with an authenticated desktop.
             let status = api.get("/api/auth/status").await;
-            if issued_pin_is_protected(pin, issued.elapsed(), status.as_ref()) {
+            if status.as_ref().and_then(unconsumed_pin) == Some(current_pin.as_str()) {
+                return Some(current_pin);
+            }
+        }
+        Some(PinUse::Desktop(issued)) if issued.elapsed() < ISSUED_PIN_TTL => {
+            let status = api.get("/api/auth/status").await;
+            if issued_pin_is_protected(&current_pin, issued.elapsed(), status.as_ref()) {
                 return None;
             }
         }
+        _ => {}
     }
-    let prior_pin = previous.as_ref().map_or(current_pin.as_str(), |(pin, _)| pin.as_str());
-    api.fresh_pin(Some(prior_pin)).await
+    api.fresh_pin(Some(&current_pin)).await
 }
 
 fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
     HandshakeResponse {
         hostname: mgr.hostname.clone(),
         os: std::env::consts::OS.to_string(),
+        mac_address: mgr.mac_address.clone(),
         https_port: MOONLIGHT_HTTPS_PORT,
         access_pin: String::new(),
         cert_sha256: mgr.cert_sha256.clone(),
@@ -4586,7 +5063,7 @@ fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
 async fn serve_handshake<F>(
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-    issue_pin: impl FnOnce(Option<(String, Instant)>, String) -> F,
+    issue_pin: impl FnOnce(Option<PinUse>, String) -> F,
 ) -> Result<HandshakeResponse, &'static str>
 where
     F: std::future::Future<Output = Option<String>>,
@@ -4620,7 +5097,7 @@ where
             return Err(UNAVAILABLE);
         }
         let response = build_handshake_response(&mgr);
-        (response, mgr.last_issued_pin.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
+        (response, mgr.pin_use, mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
     // Keep the PIN deadline separate. Cancelling a blocking VDD acquire would lose its lease ID.
     timeout(Duration::from_millis(3750), async {
@@ -4675,7 +5152,7 @@ where
             return Err(UNAVAILABLE);
         }
     }
-    mgr.last_issued_pin = Some((response.access_pin.clone(), Instant::now()));
+    mgr.pin_use = Some(PinUse::Desktop(Instant::now()));
     mgr.access_pin.clone_from(&response.access_pin);
     mgr.cert_sha256.clone_from(&response.cert_sha256);
     mgr.record_session_handshake(req_session);
@@ -4771,6 +5248,7 @@ mod tests {
                 passcode: String::new(),
                 hostname: String::new(),
                 os: String::new(),
+                mac_address: None,
                 last_used: 0,
             }).collect();
             mgr.save_sync().unwrap();
@@ -4815,6 +5293,7 @@ mod tests {
                 passcode: "peer-secret".into(),
                 hostname: "peer".into(),
                 os: String::new(),
+                mac_address: None,
                 last_used: 1,
             });
             save_state(path, &config, |_, _| Err("unsupported".into())).unwrap();
@@ -5041,6 +5520,131 @@ mod tests {
         ] {
             assert_eq!(parse_host_action(action), Err("400 Bad Request"), "{action}");
         }
+    }
+
+    #[test]
+    fn binary_actions_are_independently_signed_and_host_gated() {
+        let mut mgr = session_test_manager();
+        let now = unix_now();
+        for action in ["file_upload", "clipboard_image_get", "clipboard_image_set"] {
+            let sig = crate::protocol::sign_host_action(&mgr.config.passcode, action, now);
+            let query = format!("name=%E5%9B%BE%2B1.png&ts={now}&sig={sig}&session=live");
+            assert_eq!(authorize_transfer(&mgr, action, &query).unwrap().as_deref(), Some("图+1.png"));
+            assert!(!verify_host_action(&mgr.config.passcode, action, now, &sig, now + 121));
+            let other = if action == "clipboard_image_get" { "clipboard_image_set" } else { "clipboard_image_get" };
+            assert!(authorize_transfer(&mgr, other, &query).is_err());
+            mgr.config.host_enabled = false;
+            assert!(authorize_transfer(&mgr, action, &query).is_err());
+            mgr.config.host_enabled = true;
+            mgr.ended_sessions.push_back("live".into());
+            assert!(authorize_transfer(&mgr, action, &query).is_err());
+            mgr.ended_sessions.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_keeps_binary_prefix_and_rejects_ambiguous_lengths() {
+        let data = b"POST /api/files/upload HTTP/1.1\r\ncontent-length: 4\r\nX-HomeLook-SHA256: abc\r\n\r\n\0\xff\r\n";
+        let (request, end) = read_request_head(&data[..]).await.unwrap().unwrap();
+        let head = std::str::from_utf8(&request[..end]).unwrap();
+        assert_eq!(&request[end..], b"\0\xff\r\n");
+        assert_eq!(transfer_headers(head, 4), Ok((4, Some("abc"), false)));
+        assert_eq!(transfer_headers(head, 3), Err(TOO_LARGE));
+        for headers in ["Content-Length: 1\r\nContent-Length: 2", "Transfer-Encoding: chunked", "Content-Length: -1"] {
+            assert_eq!(transfer_headers(&format!("POST / HTTP/1.1\r\n{headers}\r\n\r\n"), 4), Err(BAD_REQUEST));
+        }
+        assert_eq!(clipboard_png(Some(b"not a png".to_vec())).await, Err("415 Unsupported Media Type"));
+    }
+
+    #[tokio::test]
+    async fn probes_preserve_order_and_time_only_tcp_transports() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supported = ["tcp", "ws", "wss", "http", "https"];
+        let unsupported = ["udp", "quic", "wg", "faketcp"];
+        let mut peers: Vec<_> = supported.iter().chain(&unsupported)
+            .map(|scheme| format!("{scheme}://{addr}")).collect();
+        peers.push("tcp://missing-port".into());
+        let results = probe_bootstrap_peers_list(peers.clone()).await;
+        assert_eq!(results.len(), peers.len());
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result.peer, peers[i]);
+            assert_eq!(result.reachable, i < supported.len());
+            assert_eq!(result.rtt_ms.is_some(), result.reachable);
+            let expected = if i < supported.len() {
+                None
+            } else if i < supported.len() + unsupported.len() {
+                Some("不支持TCP测速")
+            } else {
+                Some("中继端口无效")
+            };
+            assert_eq!(result.error.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn mobile_access_prefers_lan_and_falls_back_to_mesh() {
+        let cfg = PersistedConfig::default();
+        let lan = "192.168.2.3".parse().unwrap();
+        assert_eq!(mobile_url(Some(lan), &cfg).unwrap(), "https://192.168.2.3:48443");
+        let mesh = derive_mesh_credentials(&cfg.device_id, &cfg.passcode).unwrap();
+        assert_eq!(mobile_url(None, &cfg).unwrap(), format!("https://{}:48443", mesh.host_ip));
+    }
+
+    #[test]
+    fn only_the_current_mobile_dialog_can_release_its_pin() {
+        let mut mgr = session_test_manager();
+        mgr.show_mobile_pin("123456", 1);
+        mgr.show_mobile_pin("123456", 2);
+        mgr.release_mobile_web_pin(1);
+        assert_eq!(mgr.pin_use, Some(PinUse::Mobile(2)));
+        mgr.release_mobile_web_pin(2);
+        assert_eq!(mgr.pin_use, None);
+        assert_eq!(mgr.access_pin, "123456");
+    }
+
+    #[tokio::test]
+    async fn mobile_pin_handoff_preserves_desktop_protection() {
+        let mut mgr = session_test_manager();
+        mgr.host_status = "ready".into();
+        mgr.cert_sha256 = "test-cert".into();
+        mgr.show_mobile_pin("123456", 1);
+        let ts = unix_now();
+        let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
+        let state = Arc::new(Mutex::new(mgr));
+        let query = format!("ts={ts}&sig={sig}&session=A");
+        let response = serve_handshake(&state, &query, |previous, pin| async move {
+            assert_eq!(previous, Some(PinUse::Mobile(1)));
+            Some(pin)
+        }).await.unwrap();
+        assert_eq!(response.access_pin, "123456");
+        let mut mgr = state.lock().await;
+        let issued = mgr.pin_use;
+        assert!(matches!(issued, Some(PinUse::Desktop(_))));
+        mgr.release_mobile_web_pin(1);
+        mgr.show_mobile_pin("123456", 2);
+        mgr.release_mobile_web_pin(2);
+        assert_eq!(mgr.pin_use, issued);
+    }
+
+    #[test]
+    fn handshake_mac_persists_and_survives_an_older_peer_reconnect() {
+        with_test_state(|path| {
+            let mut mgr = session_test_manager();
+            mgr.config_path = path.to_owned();
+            let mac = "02:11:22:33:44:55";
+            mgr.mac_address = Some(mac.into());
+            let response = serde_json::to_value(build_handshake_response(&mgr)).unwrap();
+            CONNECTING_MAC.sync_scope(Default::default(), || {
+                let hs: HandshakeResponse = serde_json::from_value(response).unwrap();
+                assert_eq!(hs.mac_address.as_deref(), Some(mac));
+                assert!(mgr.record_recent_peer("123456789", "", &hs.hostname, &hs.os).is_none());
+            });
+            assert!(mgr.record_recent_peer("123456789", "", "older", "linux").is_none());
+            assert_eq!(mgr.recent_peer_mac("123456789").unwrap(), mac);
+            let config: PersistedConfig = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(config.recent_peers[0].mac_address.as_deref(), Some(mac));
+        });
     }
 
     #[test]
@@ -5864,7 +6468,7 @@ mod tests {
         let mgr = state.lock().await;
         assert!(mgr.session_has_ended(Some("A")));
         assert!(mgr.live_sessions.is_empty());
-        assert!(mgr.last_issued_pin.is_none());
+        assert!(mgr.pin_use.is_none());
     }
 
     #[test]
@@ -6153,6 +6757,7 @@ mod tests {
             "cert_sha256": "fingerprint",
         })).unwrap();
         assert!(response.input_permission_ok);
+        assert!(response.mac_address.is_none());
         assert!(!response.virtual_display_ready);
         assert!(!response.virtual_display_active);
         assert!(!response.default_privacy_mode);

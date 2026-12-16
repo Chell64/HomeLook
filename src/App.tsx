@@ -7,10 +7,14 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  Gauge,
   Laptop,
+  LoaderCircle,
   Monitor,
   Pencil,
   Play,
+  Power,
+  QrCode,
   RefreshCw,
   Settings,
   SlidersHorizontal,
@@ -20,6 +24,8 @@ import {
 import packageJson from "../package.json";
 import type {
   ConnectResult,
+  MobileWebAccess,
+  PeerProbeResult,
   RecentPeer,
   StreamSettings,
   StreamSettingsPatch,
@@ -92,6 +98,12 @@ function osShortLabel(os?: string): string {
   return "PC";
 }
 
+function probeFailureLabel(error: PeerProbeResult["error"]) {
+  if (error === "不支持TCP测速") return "不支持";
+  if (error === "连接超时") return "超时";
+  return "连接失败";
+}
+
 function Switch({
   checked,
   onChange,
@@ -156,6 +168,134 @@ function SegmentedGroup<T extends string | number>({
   );
 }
 
+function WakeButton({
+  peer,
+  compact = false,
+  showToast,
+}: {
+  peer: RecentPeer;
+  compact?: boolean;
+  showToast: (message: string) => void;
+}) {
+  const [waking, setWaking] = useState(false);
+  if (!peer.mac_address?.trim()) return null;
+
+  const wake = async () => {
+    setWaking(true);
+    try {
+      await invoke("wake_recent_peer", { deviceId: peer.device_id });
+      showToast("已发送唤醒请求");
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setWaking(false);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      title="唤醒"
+      aria-label="唤醒"
+      disabled={waking}
+      onClick={(e) => {
+        e.stopPropagation();
+        void wake();
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+      className={`inline-flex items-center justify-center gap-1 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 transition cursor-pointer disabled:opacity-60 ${
+        compact ? "size-5 rounded" : "px-2 py-1.5 rounded-lg bg-sky-500/10"
+      }`}
+    >
+      {waking ? <LoaderCircle className="size-3.5 animate-spin" /> : <Power className="size-3.5" />}
+      {!compact && "唤醒"}
+    </button>
+  );
+}
+
+type MobileDialogAccess = MobileWebAccess & { release_id: number };
+
+function releaseMobilePin(access: MobileDialogAccess) {
+  void invoke("release_mobile_web_pin", { releaseId: access.release_id }).catch(console.error);
+}
+
+function MobileWebButton({ showToast }: { showToast: (message: string) => void }) {
+  const [loading, setLoading] = useState(false);
+  const [access, setAccess] = useState<MobileDialogAccess | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  const openAccess = async () => {
+    setLoading(true);
+    try {
+      const next = await invoke<MobileDialogAccess>("get_mobile_web_access");
+      if (dialogRef.current) setAccess(next);
+      else releaseMobilePin(next);
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!access) return;
+    dialogRef.current?.showModal();
+    return () => releaseMobilePin(access);
+  }, [access]);
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        disabled={loading}
+        onClick={() => void openAccess()}
+        className="inline-flex shrink-0 items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer disabled:opacity-60"
+      >
+        {loading ? <LoaderCircle className="size-3.5 animate-spin" /> : <QrCode className="size-3.5" />}
+        手机扫码
+      </button>
+      <dialog
+        ref={dialogRef}
+        aria-labelledby="mobile-web-title"
+        onClose={() => setAccess(null)}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) e.currentTarget.close();
+        }}
+        className="m-auto w-80 rounded-2xl bg-white text-slate-900 shadow-xl dark:bg-slate-800 dark:text-slate-100 backdrop:bg-slate-950/45"
+      >
+        {access && (
+          <div className="flex flex-col items-center gap-3 p-5">
+            <div className="flex w-full items-center justify-between">
+              <h2 id="mobile-web-title" className="text-sm font-bold">手机扫码</h2>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => dialogRef.current?.close()}
+                className="grid size-7 place-items-center rounded-lg hover:bg-black/[0.06] dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <img
+              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(access.qr_svg)}`}
+              alt="手机访问二维码"
+              className="size-56 rounded-xl bg-white p-2"
+            />
+            <span className="mono max-w-full break-all text-center text-xs text-slate-600 dark:text-slate-300 select-all">
+              {access.url}
+            </span>
+            <div className="flex items-center gap-2 text-xs font-semibold">
+              PIN
+              <span className="mono text-lg font-bold tracking-widest select-all">{access.pin}</span>
+            </div>
+          </div>
+        )}
+      </dialog>
+    </>
+  );
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>("remote");
   const [state, setState] = useState<UiState | null>(null);
@@ -180,7 +320,9 @@ export default function App() {
 
   const [customPassInput, setCustomPassInput] = useState("");
   const [peersDraft, setPeersDraft] = useState<string | null>(null);
-  const peersText = peersDraft ?? (state?.bootstrap_peers ?? DEFAULT_PEERS).join("\n");
+  const bootstrapPeers = state?.bootstrap_peers ?? DEFAULT_PEERS;
+  const [probing, setProbing] = useState(false);
+  const [probeResults, setProbeResults] = useState<Map<string, PeerProbeResult>>(new Map());
 
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -420,12 +562,26 @@ export default function App() {
     });
   };
 
+  const handleProbePeers = async () => {
+    setProbing(true);
+    try {
+      const results = await invoke<PeerProbeResult[]>("probe_bootstrap_peers");
+      setProbeResults(new Map(results.map((result) => [result.peer, result])));
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setProbing(false);
+    }
+  };
+
   const handleSavePeers = async () => {
-    const peers = peersText
+    if (peersDraft === null) return;
+    const peers = peersDraft
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
     if (await saveSettings(() => invoke("save_bootstrap_peers", { peers }))) {
+      setProbeResults(new Map());
       setPeersDraft((current) => (current === peersDraft ? null : current));
       showToast("节点已保存");
     }
@@ -720,20 +876,25 @@ export default function App() {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      state &&
-                      void copyText(
-                        `设备码: ${formatDeviceId(state.device_id)}\n验证码: ${state.passcode}`,
-                        "连接信息",
-                        "bundle"
-                      )
-                    }
-                    className="w-full py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer"
-                  >
-                    复制本机连接信息
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        state &&
+                        void copyText(
+                          `设备码: ${formatDeviceId(state.device_id)}\n验证码: ${state.passcode}`,
+                          "连接信息",
+                          "bundle"
+                        )
+                      }
+                      className="flex-1 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer"
+                    >
+                      复制本机连接信息
+                    </button>
+                    {state?.host_enabled && state.host_status === "ready" && !pendingHostAction && (
+                      <MobileWebButton showToast={showToast} />
+                    )}
+                  </div>
                 </div>
 
                 {/* Status Pills */}
@@ -859,6 +1020,7 @@ export default function App() {
                           <span className="font-semibold truncate max-w-[90px]">
                             {peer.hostname || formatDeviceId(peer.device_id)}
                           </span>
+                          <WakeButton peer={peer} compact showToast={showToast} />
                           <button
                             type="button"
                             onClick={(e) => {
@@ -926,6 +1088,7 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <WakeButton peer={peer} showToast={showToast} />
                       <button
                         type="button"
                         disabled={connecting}
@@ -1247,45 +1410,105 @@ export default function App() {
             </div>
 
             <div className="card-surface rounded-2xl p-4 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   组网节点
                 </span>
+                {peersDraft === null && (
+                  <button
+                    type="button"
+                    disabled={!state || !bootstrapPeers.length || probing}
+                    onClick={() => void handleProbePeers()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20 transition cursor-pointer disabled:opacity-60"
+                  >
+                    {probing ? <LoaderCircle className="size-3.5 animate-spin" /> : <Gauge className="size-3.5" />}
+                    {probing ? "测速中" : "测速"}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
                     void copyText(CLASH_DIRECT_RULES, "代理直连规则")
                   }
-                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
+                  className="ml-auto px-2.5 py-1 rounded-lg text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
                 >
                   复制代理直连规则
                 </button>
+                {peersDraft === null && (
+                  <button
+                    type="button"
+                    disabled={probing}
+                    onClick={() => setPeersDraft(bootstrapPeers.join("\n"))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer disabled:opacity-60"
+                  >
+                    <Pencil className="size-3" />
+                    编辑节点
+                  </button>
+                )}
               </div>
 
-              <textarea
-                rows={4}
-                value={peersText}
-                onChange={(e) => setPeersDraft(e.target.value)}
-                className="mono w-full px-3 py-2 text-xs rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
-              />
-
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPeersDraft(DEFAULT_PEERS.join("\n"))}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition cursor-pointer"
-                >
-                  恢复默认
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleSavePeers()}
-                  disabled={savingSettings}
-                  className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
-                >
-                  保存节点
-                </button>
-              </div>
+              {peersDraft === null ? (
+                <ul className="flex flex-col gap-1 text-xs" aria-live="polite" aria-busy={probing}>
+                  {bootstrapPeers.length === 0 && <li className="text-slate-500">暂无节点</li>}
+                  {bootstrapPeers.map((peer) => {
+                    const result = probeResults.get(peer);
+                    const timed = result?.reachable && result.rtt_ms !== null;
+                    return (
+                      <li key={peer} className="flex min-h-5 items-center gap-2">
+                        <span className="mono break-all select-text">{peer}</span>
+                        {result && (
+                          <span
+                            title={result.error ?? undefined}
+                            className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                              timed
+                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                                : "bg-black/[0.05] text-slate-500 dark:bg-white/[0.08] dark:text-slate-400"
+                            }`}
+                          >
+                            {timed ? `${result.rtt_ms} ms` : probeFailureLabel(result.error)}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <>
+                  <textarea
+                    rows={4}
+                    aria-label="组网节点"
+                    autoFocus
+                    value={peersDraft}
+                    onChange={(e) => setPeersDraft(e.target.value)}
+                    className="mono w-full px-3 py-2 text-xs rounded-xl bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+                  />
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPeersDraft(DEFAULT_PEERS.join("\n"))}
+                      className="mr-auto px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition cursor-pointer"
+                    >
+                      恢复默认
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPeersDraft(null)}
+                      disabled={savingSettings}
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition cursor-pointer"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSavePeers()}
+                      disabled={savingSettings}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
+                    >
+                      保存节点
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}

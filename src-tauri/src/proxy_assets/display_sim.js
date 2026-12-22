@@ -2350,6 +2350,82 @@ async function checkLanIceMacImeAndHdrHint() {
   lanSim.window.__HOMELOOK_MENU_ACTION__("clipboard");
   await new Promise(setImmediate);
   assert.equal(lanSim.elements.get("hl-clip-popover").hidden, false);
+
+  // 5. Physical display device launch must force stream_match_display=false (preventing
+  //    ChangeDisplaySettings 0x80070005 crash loop), while virtual display keeps true;
+  //    and explicit 4:4:4 vs HDR user intent is strictly honored on outgoing /start.
+  const physLaunches = [];
+  const chromaSim = setup({
+    context: {
+      rawStreamSettings: {
+        ...JSON.parse(defaultContext).rawStreamSettings,
+        resolution: "device",
+        chroma_444: true,
+        hdr: false
+      }
+    }
+  });
+  const chromaBackend = {
+    async launchApp(_host, _id, opts) {
+      physLaunches.push({ id: _id, ...opts });
+      return { status: "streaming" };
+    }
+  };
+  chromaSim.configure(chromaBackend);
+  await chromaSim.runTo(300);
+  await chromaBackend.launchApp("native", "1", {
+    stream_resolution: "device",
+    stream_match_display: true,
+    stream_allow_upscale: true,
+    hdr_enabled: true,
+    chroma_444_enabled: true
+  });
+  assert.equal(physLaunches[0].stream_match_display, false);
+  assert.equal(physLaunches[0].stream_allow_upscale, false);
+  assert.equal(physLaunches[0].chroma_444_enabled, true);
+  assert.equal(physLaunches[0].hdr_enabled, false);
+
+  await chromaBackend.launchApp("native", "2", {
+    stream_resolution: "device",
+    stream_match_display: true,
+    stream_allow_upscale: true,
+    hdr_enabled: true,
+    chroma_444_enabled: true
+  });
+  assert.equal(physLaunches[1].stream_match_display, true);
+  assert.equal(physLaunches[1].stream_allow_upscale, true);
+  assert.equal(physLaunches[1].chroma_444_enabled, true);
+  assert.equal(physLaunches[1].hdr_enabled, false);
+
+  const hdrLaunches = [];
+  const hdrSim = setup({
+    context: {
+      rawStreamSettings: {
+        ...JSON.parse(defaultContext).rawStreamSettings,
+        resolution: "device",
+        chroma_444: false,
+        hdr: true
+      }
+    }
+  });
+  const hdrBackend = {
+    async launchApp(_host, _id, opts) {
+      hdrLaunches.push({ id: _id, ...opts });
+      return { status: "streaming" };
+    }
+  };
+  hdrSim.configure(hdrBackend);
+  await hdrSim.runTo(300);
+  await hdrBackend.launchApp("native", "1", {
+    stream_resolution: "device",
+    stream_match_display: true,
+    stream_allow_upscale: true,
+    hdr_enabled: true,
+    chroma_444_enabled: true
+  });
+  assert.equal(hdrLaunches[0].stream_match_display, false);
+  assert.equal(hdrLaunches[0].hdr_enabled, true);
+  assert.equal(hdrLaunches[0].chroma_444_enabled, false);
 }
 
 let simulationCompleted = false;

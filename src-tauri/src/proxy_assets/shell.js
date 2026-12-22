@@ -189,7 +189,7 @@
       const epoch = launchEpoch;
       const attemptId = reconnect?.attempt?.id ?? 0;
       const requested = settings.stream_bitrate;
-      const prepared = prepareLaunch(settings);
+      const prepared = prepareLaunch(settings, id);
       settings = prepared.settings;
       const start = async options => {
         if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
@@ -448,7 +448,7 @@
       const hdr = view._hdrEnabled ?? app._nativeFormat?.hdr ?? settings?.hdr_enabled;
       const chroma = view._yuv444 ?? settings?.chroma_444_enabled;
       if (draftStreamSettings.hdr && hdr === false && !notices.some(s => /HDR|SDR/.test(s))) {
-        notices.push("当前屏幕或编解码器不支持 HDR，已回退至 SDR");
+        notices.push("被控端显示器未开启系统 HDR（若仅开启了 Windows 自动色彩管理 ACM 需开启“使用 HDR”），已回退至 SDR");
       }
       if (draftStreamSettings.chroma_444 && chroma === false && !notices.some(s => s.includes("4:4:4"))) {
         notices.push("当前编解码器不支持 4:4:4，已回退至 4:2:0");
@@ -635,10 +635,34 @@
         ? Math.min(kbps, 24000) : kbps;
     }
     // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
-    prepareLaunch = settings => {
+    prepareLaunch = (settings, targetId) => {
       // MoonlightWeb checks browser support before launch. Preserve its veto.
       const mic = inputPrefs.mic && settings.mic_enabled !== false;
       settings = { ...settings, ...streamInputs(), mic, mic_enabled: mic };
+      const app = window.__HOMELOOK_APP__;
+      const targetCard = targetId != null
+        ? cachedDisplays.find(card => String(card.id) === String(targetId))
+        : null;
+      const targetModel = targetId != null ? findAppModel(app, targetId) : null;
+      const isVirtual = targetCard || targetModel
+        ? Boolean(targetCard?.virtual || (targetModel && isAppModelVirtual(targetModel)) || String(targetId) === "1000")
+        : (String(targetId) === "1000" || isStreamingVirtualDisplay(app));
+      if (!isVirtual) {
+        settings.stream_match_display = false;
+        settings.stream_allow_upscale = false;
+      }
+      const wantHdr = Boolean(draftStreamSettings.hdr && !draftStreamSettings.chroma_444);
+      const wantChroma = Boolean(draftStreamSettings.chroma_444 && !draftStreamSettings.hdr);
+      if (wantChroma) {
+        settings.hdr_enabled = false;
+        if (settings.chroma_444_enabled !== false) settings.chroma_444_enabled = true;
+      } else if (wantHdr) {
+        settings.chroma_444_enabled = false;
+        if (settings.hdr_enabled !== false) settings.hdr_enabled = true;
+      } else {
+        settings.hdr_enabled = false;
+        settings.chroma_444_enabled = false;
+      }
       const adaptive = adaptiveBitrate(settings);
       const rate = limitedRate(settings.stream_bitrate, adaptive);
       if (rate > 0 && rate < settings.stream_bitrate) {

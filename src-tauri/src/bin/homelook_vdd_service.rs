@@ -614,7 +614,8 @@ mod windows {
                 if device.disabled()? {
                     device.set_enabled(true)?;
                 }
-                self.display(self.session, DisplayAction::Apply(mode))?;
+                self.display(self.session, DisplayAction::Apply(mode))
+                    .map_err(|error| format!("{error} [{}]", device.status_summary()))?;
                 if stopping() {
                     return Err("service is stopping".into());
                 }
@@ -962,6 +963,17 @@ mod windows {
     }
 
     impl Device {
+        fn status_summary(&self) -> String {
+            let mut flags = 0;
+            let mut problem = 0;
+            let code = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, self.node, 0) };
+            if code == CR_SUCCESS {
+                format!("devnode_flags=0x{flags:X}, problem={problem}")
+            } else {
+                format!("devnode_cm=0x{code:X}")
+            }
+        }
+
         fn disabled(&self) -> ServiceResult<bool> {
             let mut flags = 0;
             let mut problem = 0;

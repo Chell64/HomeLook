@@ -2478,6 +2478,11 @@ fn rewrite_stream_resolution(text: &str) -> String {
     }"#,
         1,
     )
+    .replacen(
+        "                allowUpscale: true,\n                matchDisplay: true,\n                followsScreen: true,\n                fallback: autoBox(dev, touch, tv, maxHeight),",
+        "                allowUpscale: !globalThis.__HOMELOOK_PROXY__,\n                matchDisplay: !globalThis.__HOMELOOK_PROXY__,\n                followsScreen: true,\n                fallback: autoBox(dev, touch, tv, maxHeight),",
+        1,
+    )
 }
 
 fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
@@ -2503,6 +2508,14 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             .replace(
                 "await BackendClient.quitApp(host.uuid, { session_slot: 0 });",
                 "if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0 }); }",
+            )
+            .replace(
+                "            streamingSettings.hdr_enabled =\n                hdrOverride === true || (cap.ok && !this._nativeHdrDeclined);",
+                "            streamingSettings.hdr_enabled =\n                hdrOverride === true || ((window.__HOMELOOK_PROXY__ ? streamingSettings.hdr_enabled === true && !streamingSettings.chroma_444_enabled : true) && cap.ok && !this._nativeHdrDeclined);",
+            )
+            .replace(
+                "        settings.hdr_enabled = cap.ok && !this._nativeHdrDeclined;",
+                "        settings.hdr_enabled = (window.__HOMELOOK_PROXY__ ? settings.hdr_enabled === true && !settings.chroma_444_enabled : true) && cap.ok && !this._nativeHdrDeclined;",
             )
             .replace(
                 "MoonlightApp.init();",
@@ -3033,7 +3046,7 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
         .unwrap();
         assert!(out_pc.contains("if (globalThis.__HOMELOOK_PROXY__) return false;"));
 
-        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }\nawait BackendClient.quitApp(host.uuid, { session_slot: 0 });\nMoonlightApp.init();";
+        let app_js = b"if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;\nif (window.location.protocol === 'http:' && !this._plainHttpTv) { this._renderInsecureGate(main); }\nawait BackendClient.quitApp(host.uuid, { session_slot: 0 });\n            streamingSettings.hdr_enabled =\n                hdrOverride === true || (cap.ok && !this._nativeHdrDeclined);\n        settings.hdr_enabled = cap.ok && !this._nativeHdrDeclined;\nMoonlightApp.init();";
         let out_app =
             String::from_utf8(rewrite_moonlight_asset("/js/app.js", app_js).unwrap()).unwrap();
         assert!(out_app.contains("!window.__HOMELOOK_PROXY__ && (await this._initPlainHttpTv())"));
@@ -3044,6 +3057,8 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
         assert!(out_app.contains("typeof resolveStreamSize !== 'undefined' ? resolveStreamSize : undefined"));
         assert!(out_app.contains("if (this?._homeLookMayQuitAbortedLaunch !== false)"));
         assert!(out_app.contains("typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0"));
+        assert!(out_app.contains("window.__HOMELOOK_PROXY__ ? streamingSettings.hdr_enabled === true && !streamingSettings.chroma_444_enabled : true"));
+        assert!(out_app.contains("window.__HOMELOOK_PROXY__ ? settings.hdr_enabled === true && !settings.chroma_444_enabled : true"));
     }
 
     #[test]
@@ -3066,19 +3081,34 @@ assert.equal(window.__HOMELOOK_RESOLVE_STREAM_SIZE__, undefined);
 
     #[test]
     fn fullscreen_resolution_uses_even_viewport_pixels() {
-        let source = b"export function devicePixelSize(win) { return (win || globalThis.window).screen; }";
+        let source = concat!(
+            "export function devicePixelSize(win) { return (win || globalThis.window).screen; }\n",
+            "export function resolveDevice(dev, touch, tv, maxHeight) {\n",
+            "    return {\n",
+            "                allowUpscale: true,\n",
+            "                matchDisplay: true,\n",
+            "                followsScreen: true,\n",
+            "                fallback: autoBox(dev, touch, tv, maxHeight),\n",
+            "    };\n",
+            "}\n",
+        ).as_bytes();
         let script = rewrite_moonlight_asset("/js/util/StreamResolution.js", source).unwrap();
         let script = std::str::from_utf8(&script).unwrap().replace("export function", "function");
         let test = r#"
 const assert = require('node:assert/strict');
+function autoBox() { return { width: 2216, height: 1440 }; }
 globalThis.window = {
     screen: { width: 1512, height: 982 },
     innerWidth: 1441, innerHeight: 901, devicePixelRatio: 1.5,
 };
 globalThis.__HOMELOOK_FULLSCREEN__ = true;
 assert.deepEqual(devicePixelSize(), window.screen);
+assert.equal(resolveDevice().matchDisplay, true);
+assert.equal(resolveDevice().allowUpscale, true);
 globalThis.__HOMELOOK_PROXY__ = true;
 assert.deepEqual(devicePixelSize(), { width: 2162, height: 1352 });
+assert.equal(resolveDevice().matchDisplay, false);
+assert.equal(resolveDevice().allowUpscale, false);
 assert.deepEqual(devicePixelSize({ innerWidth: 701, innerHeight: 901 }), { width: 900, height: 700 });
 assert.deepEqual(devicePixelSize({ innerWidth: 0, screen: window.screen }), window.screen);
 globalThis.__HOMELOOK_FULLSCREEN__ = false;

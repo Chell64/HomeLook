@@ -1818,9 +1818,26 @@
     }
     const inputViews = new WeakSet();
     const imeKeyFields = new WeakSet();
+    const composingViews = new WeakSet();
+    const localSwallowedCodes = new WeakMap();
     const deadConsumedViews = new WeakMap();
     const imeKeyPendingViews = new WeakMap();
     const imeJustComposedViews = new WeakMap();
+    function isLocalUiTarget(target, keyField) {
+      if (!target || target === keyField) return false;
+      if (target === ime) return true;
+      const tag = String(target.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      return Boolean(target.closest?.("#homelook-capsule-zone, #hl-stream-popover, #hl-clip-popover, #hl-ime-bar"));
+    }
+    function swallowedSet(view) {
+      let set = localSwallowedCodes.get(view);
+      if (!set) {
+        set = new Set();
+        localSwallowedCodes.set(view, set);
+      }
+      return set;
+    }
     function bindStreamInput(view) {
       if (!inputViews.has(view)) {
         inputViews.add(view);
@@ -1829,14 +1846,27 @@
           const handle = view[method];
           if (typeof handle !== "function") continue;
           view[method] = function(event) {
-            const isImeKey = event.isComposing || event.keyCode === 229 || event.key === "Process";
-            if (!this._gamingMode && this._keyField && isImeKey
-                && (event.target === this._keyField || event.target === document.body)
-                && !this._deadPending) {
-              if (method === "handleKeyDown") imeKeyPendingViews.set(this, true);
-              return;
+            const keyField = this._keyField;
+            const localUi = isLocalUiTarget(event.target, keyField);
+            const isImeKey = composingViews.has(this) || event.isComposing || event.keyCode === 229 || event.key === "Process";
+            const isModified = Boolean(event.ctrlKey || event.metaKey || event.altKey);
+            const isLocalPrintable = isMac && !isModified && typeof event.key === "string"
+              && [...event.key].length === 1 && event.code !== "Space" && !this._deadPending;
+            if (!this._gamingMode && keyField && !localUi) {
+              if (method === "handleKeyDown" && ((isImeKey && !this._deadPending) || isLocalPrintable)) {
+                imeJustComposedViews.delete(this);
+                if (typeof keyField.focus === "function" && document.activeElement !== keyField) {
+                  try { keyField.focus({ preventScroll: true }); } catch (_) { keyField.focus(); }
+                }
+                if (event.code) swallowedSet(this).add(event.code);
+                imeKeyPendingViews.set(this, true);
+                return;
+              }
+              if (method === "handleKeyUp" && ((isImeKey && !this._deadPending) || (event.code && swallowedSet(this).delete(event.code)))) {
+                return;
+              }
             }
-            if (method === "handleKeyDown" && !isImeKey) imeKeyPendingViews.delete(this);
+            if (method === "handleKeyDown" && !isImeKey && !isLocalPrintable) imeKeyPendingViews.delete(this);
             const hadDead = method === "handleKeyDown" && this._deadPending === true;
             const forwarded = (!inputPrefs.swap || event.isComposing || event.target === ime)
               ? event
@@ -1857,21 +1887,30 @@
       if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
         imeKeyFields.add(keyField);
         positionKeyField(keyField);
+        keyField.addEventListener("compositionstart", () => {
+          if (!view._gamingMode) composingViews.add(view);
+        }, true);
+        keyField.addEventListener("blur", () => {
+          composingViews.delete(view);
+          swallowedSet(view).clear();
+        }, true);
         keyField.addEventListener("compositionend", event => {
+          composingViews.delete(view);
           const deadConsumed = deadConsumedViews.get(view) === true;
           deadConsumedViews.delete(view);
           imeKeyPendingViews.delete(view);
           if (view._gamingMode || !event.data || typeof view._sendTextInput !== "function") return;
           if ((deadConsumed || view._deadPending) && event.data.length === 1) return;
-          imeJustComposedViews.set(view, true);
+          imeJustComposedViews.set(view, event.data);
           setTimeout(() => imeJustComposedViews.delete(view), 0);
           event.stopImmediatePropagation?.();
           view._sendTextInput(event.data);
           setTimeout(() => { keyField.value = ""; }, 0);
         }, true);
         keyField.addEventListener("input", event => {
-          if (view._gamingMode || event.isComposing || event.inputType !== "insertText" || !event.data) return;
-          if (!imeKeyPendingViews.get(view) || imeJustComposedViews.get(view)) return;
+          if (view._gamingMode || event.isComposing || composingViews.has(view) || !event.data) return;
+          if (event.inputType !== "insertText" && event.inputType !== "insertFromComposition") return;
+          if ((!imeKeyPendingViews.get(view) && !isMac) || imeJustComposedViews.get(view) === event.data) return;
           if (typeof view._sendTextInput !== "function") return;
           const deadConsumed = deadConsumedViews.get(view) === true;
           if ((deadConsumed || view._deadPending) && event.data.length === 1) return;

@@ -485,6 +485,7 @@ mod platform {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const WM_IME_CONTROL: u32 = 0x0283;
+    const IMC_SETCONVERSIONMODE: usize = 0x0002;
     const IMC_SETOPENSTATUS: usize = 0x0006;
     const IMC_CLOSESTATUSWINDOW: usize = 0x0021;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
@@ -974,6 +975,16 @@ mod platform {
                 return;
             }
             let mut result = 0usize;
+            // Switch Microsoft Pinyin (0x0804) to alphanumeric conversion mode (0) and close open/status state.
+            let _ = SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_SETCONVERSIONMODE,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                &mut result,
+            );
             let _ = SendMessageTimeoutW(
                 ime_wnd,
                 WM_IME_CONTROL,

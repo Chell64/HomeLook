@@ -2426,6 +2426,51 @@ async function checkLanIceMacImeAndHdrHint() {
   assert.equal(hdrLaunches[0].stream_match_display, false);
   assert.equal(hdrLaunches[0].hdr_enabled, true);
   assert.equal(hdrLaunches[0].chroma_444_enabled, false);
+
+  // 6. Full macOS local IME routing: unmodified printable keys (even without keyCode 229)
+  //    focus _keyField and stay local so macOS Pinyin composes natively; compositionstart keeps
+  //    Space/Backspace/Enter local; shortcuts and Space/Enter outside composition still forward.
+  const macImeListeners = new Map();
+  let macKeyFieldFocused = false;
+  const macKeyField = {
+    value: "",
+    style: {},
+    focus() { macKeyFieldFocused = true; },
+    addEventListener(name, fn) { macImeListeners.set(name, fn); }
+  };
+  const macImeTexts = [];
+  const macImeKeys = [];
+  const macImeView = {
+    _firstFrameRendered: true, _gamingMode: false, _keyField: macKeyField,
+    _sendTextInput: text => macImeTexts.push(text),
+    handleKeyDown: e => macImeKeys.push(["down", e.key]),
+    handleKeyUp: e => macImeKeys.push(["up", e.key]),
+  };
+  lanSim.app._startStreamView(macImeView);
+  await lanSim.runTo(900);
+  // First letter 'n' on canvas (NOT keyCode 229) must stay local and focus _keyField.
+  macImeView.handleKeyDown({ target: {}, key: "n", code: "KeyN", keyCode: 78, isComposing: false });
+  macImeView.handleKeyUp({ target: {}, key: "n", code: "KeyN", keyCode: 78, isComposing: false });
+  assert.equal(macKeyFieldFocused, true);
+  assert.deepEqual(macImeKeys, []);
+  // During active composition, Space/Backspace/Enter must stay local to macOS candidate bar.
+  macImeListeners.get("compositionstart")({});
+  macImeView.handleKeyDown({ target: macKeyField, key: "Backspace", code: "Backspace", keyCode: 8 });
+  macImeView.handleKeyDown({ target: macKeyField, key: " ", code: "Space", keyCode: 32 });
+  assert.deepEqual(macImeKeys, []);
+  macImeListeners.get("compositionend")({ data: "你好", stopImmediatePropagation() {} });
+  assert.deepEqual(macImeTexts, ["你好"]);
+  // Unmodified English letter 'a' arrives via insertText without raw keydown/keyup.
+  macImeView.handleKeyDown({ target: macKeyField, key: "a", code: "KeyA", keyCode: 65 });
+  macImeListeners.get("input")({ isComposing: false, inputType: "insertText", data: "a", stopImmediatePropagation() {} });
+  macImeView.handleKeyUp({ target: macKeyField, key: "a", code: "KeyA", keyCode: 65 });
+  assert.deepEqual(macImeTexts, ["你好", "a"]);
+  assert.deepEqual(macImeKeys, []);
+  // Outside composition, Enter, Space, and Cmd+C still forward normally.
+  macImeView.handleKeyDown({ target: macKeyField, key: "Enter", code: "Enter", keyCode: 13 });
+  macImeView.handleKeyDown({ target: macKeyField, key: " ", code: "Space", keyCode: 32 });
+  macImeView.handleKeyDown({ target: macKeyField, key: "c", code: "KeyC", keyCode: 67, metaKey: true });
+  assert.deepEqual(macImeKeys, [["down", "Enter"], ["down", " "], ["down", "c"]]);
 }
 
 let simulationCompleted = false;

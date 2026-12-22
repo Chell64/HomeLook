@@ -20,6 +20,27 @@ pub const LEGACY_DEAD_PEERS: &[&str] = &[
     "public.easytier.top",
 ];
 
+pub fn validate_bootstrap_peers(peers: &[String]) -> Result<(), String> {
+    for raw in peers {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| format!("节点地址格式无效: {trimmed}"))?;
+        if !matches!(
+            parsed.scheme(),
+            "tcp" | "udp" | "ws" | "wss" | "wg" | "quic" | "ring"
+        ) {
+            return Err(format!("不支持的节点协议 ({}): {trimmed}", parsed.scheme()));
+        }
+        if parsed.host_str().map(str::trim).unwrap_or("").is_empty() {
+            return Err(format!("节点地址缺少主机名: {trimmed}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn sanitize_bootstrap_peers(peers: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut cleaned = Vec::new();

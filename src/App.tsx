@@ -1229,11 +1229,15 @@ export default function App() {
                 </span>
                 <Switch
                   checked={streamSettings.chroma_444}
-                  onChange={() =>
-                    void updateStreamSettings({
-                      chroma_444: !streamSettings.chroma_444,
-                    })
-                  }
+                  onChange={() => {
+                    const next = !streamSettings.chroma_444;
+                    if (next && streamSettings.hdr) {
+                      showToast("4:4:4 与 HDR 不能同时开启，已自动关闭 HDR");
+                      void updateStreamSettings({ chroma_444: true, hdr: false });
+                    } else {
+                      void updateStreamSettings({ chroma_444: next });
+                    }
+                  }}
                 />
               </div>
               <div className="flex items-center justify-between">
@@ -1242,9 +1246,15 @@ export default function App() {
                 </span>
                 <Switch
                   checked={streamSettings.hdr}
-                  onChange={() =>
-                    void updateStreamSettings({ hdr: !streamSettings.hdr })
-                  }
+                  onChange={() => {
+                    const next = !streamSettings.hdr;
+                    if (next && streamSettings.chroma_444) {
+                      showToast("HDR 与 4:4:4 不能同时开启，已自动关闭 4:4:4");
+                      void updateStreamSettings({ hdr: true, chroma_444: false });
+                    } else {
+                      void updateStreamSettings({ hdr: next });
+                    }
+                  }}
                 />
               </div>
               <div className="flex items-center justify-between">
@@ -1401,8 +1411,9 @@ export default function App() {
                 />
                 <button
                   type="button"
+                  disabled={customPassInput.trim().length < 4}
                   onClick={() => void handleApplyPasscode(customPassInput)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 text-white transition cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-40 disabled:cursor-not-allowed text-white transition cursor-pointer"
                 >
                   应用
                 </button>

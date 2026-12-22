@@ -110,8 +110,40 @@ impl StreamSettings {
         }
         let mut next: Self =
             serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())?;
+        next.bitrate_mbps = next.bitrate_mbps.clamp(5, 120);
+        if !matches!(
+            next.quality_preset.as_str(),
+            "auto" | "smooth" | "hd" | "original" | "custom"
+        ) {
+            next.quality_preset = "original".to_string();
+        }
+        if !matches!(
+            next.resolution.as_str(),
+            "device" | "source" | "1080p" | "1440p" | "2160p"
+        ) {
+            next.resolution = "device".to_string();
+        }
+        if !matches!(next.video_codec.as_str(), "auto" | "hevc" | "av1" | "h264") {
+            next.video_codec = "hevc".to_string();
+        }
+        if next.fps != 0 {
+            next.fps = next.fps.clamp(30, 240);
+        }
+        if next.audio_source != "focused" {
+            next.audio_source = "system".to_string();
+        }
         if next.scale_mode != "fill" {
             next.scale_mode = "contain".to_string();
+        }
+        // Browser WebCodecs/MoonlightWeb cannot decode 10-bit 4:4:4 HDR simultaneously.
+        if next.hdr && next.chroma_444 {
+            let asked_chroma = patch.get("chroma_444").and_then(Value::as_bool) == Some(true);
+            let asked_hdr = patch.get("hdr").and_then(Value::as_bool) == Some(true);
+            if asked_chroma && !asked_hdr {
+                next.hdr = false;
+            } else {
+                next.chroma_444 = false;
+            }
         }
         Ok(next)
     }
@@ -930,9 +962,7 @@ impl HostManager {
 
     #[cfg(any(windows, test))]
     fn headless_vdd_mode(&self, physical_displays: usize) -> Option<(u32, u32, u32)> {
-        (self.virtual_display_ready()
-            && self.vdd_lease_id.is_none()
-            && (physical_displays == 0 || self.config.default_virtual_display))
+        (physical_displays == 0 && self.virtual_display_ready() && self.vdd_lease_id.is_none())
             .then(|| {
                 let settings = &self.config.stream_settings;
                 let (width, height) = settings.display_size();
@@ -1565,6 +1595,7 @@ fn build_moonlight_settings(mut map: Map<String, Value>, stream_settings: &Strea
     for (k, v) in stream_settings.to_moonlight_json() {
         map.insert(k, v);
     }
+    map.insert("virtual_display".to_string(), json!(false));
     map.insert("virtual_display_enabled".to_string(), json!(false));
     map.insert("virtual_display_exclusive".to_string(), json!(false));
 
@@ -5077,6 +5108,21 @@ async fn enter_vdd(
     acquire_vdd_lease(state, generation, owner_session, width, height, refresh_hz).await
 }
 
+fn append_vdd_diagnostic(base_dir: &Path, line: &str) {
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base_dir.join("vdd.log"))
+    {
+        let _ = writeln!(file, "[{ts}] {line}");
+    }
+}
+
 // Both manual entry and cold start hold curtain_action_lock until the lease is tracked.
 async fn acquire_vdd_lease(
     state: &Arc<Mutex<HostManager>>,
@@ -5130,6 +5176,7 @@ async fn acquire_vdd_lease(
             mgr.set_vdd_capabilities(true, Some(status.mttvdd_installed));
         }
         Err(error) => {
+            append_vdd_diagnostic(&mgr.app_data_dir, &format!("acquire {width}x{height}@{refresh_hz} failed: {error}"));
             mgr.vdd_pending_release = Some(lease_id);
             return match mgr.release_active_vdd_lease().await {
                 Ok(()) => Err(error),
@@ -5772,9 +5819,7 @@ where
                 .await
                 .map_err(|_| UNAVAILABLE)
         };
-        if response.virtual_display_ready
-            && (response.default_virtual_display || physical_displays().await? == 0)
-        {
+        if response.virtual_display_ready && physical_displays().await? == 0 {
             // Recheck after waiting for any topology changes and hold through registration.
             let lock = state.lock().await.curtain_action_lock.clone();
             let guard = lock.lock_owned().await;
@@ -6370,8 +6415,11 @@ mod tests {
         assert_eq!(mgr.headless_vdd_mode(1), None);
         assert_eq!(mgr.headless_vdd_mode(2), None);
         assert_eq!(mgr.headless_vdd_mode(0), Some((1920, 1080, 60)));
+        // Default virtual display enters via shell.js with the client's real viewport size
+        // rather than stalling handshake when a physical display is present.
         mgr.config.default_virtual_display = true;
-        assert_eq!(mgr.headless_vdd_mode(1), Some((1920, 1080, 60)));
+        assert_eq!(mgr.headless_vdd_mode(1), None);
+        assert_eq!(mgr.headless_vdd_mode(0), Some((1920, 1080, 60)));
         mgr.config.default_virtual_display = false;
         mgr.config.stream_settings.resolution = "1440p".into();
         for (fps, hz) in [(0, 60), (15, 30), (144, 144), (240, 240), (360, 240)] {
@@ -6380,8 +6428,29 @@ mod tests {
         }
         mgr.vdd_lease_id = Some("existing".into());
         assert_eq!(mgr.headless_vdd_mode(0), None);
-        mgr.config.default_virtual_display = true;
-        assert_eq!(mgr.headless_vdd_mode(1), None);
+    }
+
+    #[test]
+    fn stream_settings_merged_clamps_values_and_resolves_hdr_444_conflict() {
+        let base = StreamSettings::default();
+        let patch = serde_json::json!({
+            "quality_preset": "custom",
+            "bitrate_mbps": 999,
+            "fps": 500,
+            "hdr": true,
+            "chroma_444": true
+        });
+        let merged = base.merged(patch.as_object().unwrap()).unwrap();
+        assert_eq!(merged.quality_preset, "custom");
+        assert_eq!(merged.bitrate_mbps, 120);
+        assert_eq!(merged.fps, 240);
+        assert!(merged.hdr);
+        assert!(!merged.chroma_444);
+
+        let flip = serde_json::json!({ "chroma_444": true });
+        let merged2 = merged.merged(flip.as_object().unwrap()).unwrap();
+        assert!(merged2.chroma_444);
+        assert!(!merged2.hdr);
     }
 
     #[test]

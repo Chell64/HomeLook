@@ -185,6 +185,7 @@ async fn save_bootstrap_peers(
     shared: State<'_, AppShared>,
     peers: Vec<String>,
 ) -> Result<UiState, String> {
+    protocol::validate_bootstrap_peers(&peers)?;
     update_host(&app, &shared.host, false, |mgr| {
         mgr.set_bootstrap_peers(peers);
         Ok(())

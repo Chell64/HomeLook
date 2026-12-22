@@ -1054,15 +1054,45 @@ async function checkWindowState() {
   assert.deepEqual(updated, [{ width: 1920, height: 1200 }]);
   await sim.runTo(1550);
   assert.equal(invalidated, 2);
-  assert.equal(updated.length, 2);
+  // Deduplicated: unchanged 1920x1200 pixel size does not re-trigger _onClientScreenChanged.
+  assert.equal(updated.length, 1);
 
   fullscreen = false;
+  let nextPixelSize = { width: 1920, height: 1200 };
+  sim.window.__HOMELOOK_DEVICE_PIXEL_SIZE__ = () => nextPixelSize;
   sim.resize();
   await sim.runTo(1650);
   assert.equal(sim.fullscreen(), false);
   await sim.runTo(2450);
   assert.equal(invalidated, 4);
-  assert.equal(updated.length, 4);
+  assert.equal(updated.length, 1);
+
+  // Changing devicePixelSize() forwards once and deduplicates subsequent unchanged timers.
+  fullscreen = true;
+  nextPixelSize = { width: 2560, height: 1600 };
+  sim.resize();
+  await sim.runTo(2550);
+  assert.equal(sim.fullscreen(), true);
+  await sim.runTo(3400);
+  assert.deepEqual(updated, [{ width: 1920, height: 1200 }, { width: 2560, height: 1600 }]);
+
+  // Guard _noteNativeAspect so fit_box / device / custom stream_aspect is never overwritten.
+  const aspectSim = setup();
+  let observedHostAspect = null;
+  aspectSim.app._lastStreamingSettings = {
+    stream_fit_box: true, stream_resolution: "device", stream_aspect: "3024:1964"
+  };
+  aspectSim.app._noteNativeAspect = function(w, h) {
+    observedHostAspect = `${w}:${h}`;
+    if (this._lastStreamingSettings) this._lastStreamingSettings.stream_aspect = `${w}:${h}`;
+  };
+  await aspectSim.runTo(300);
+  aspectSim.app._noteNativeAspect(2216, 1246);
+  assert.equal(observedHostAspect, "2216:1246");
+  assert.equal(aspectSim.app._lastStreamingSettings.stream_aspect, "3024:1964");
+  aspectSim.app._lastStreamingSettings = { stream_fit_box: false, stream_resolution: "1080p", stream_aspect: "16:9" };
+  aspectSim.app._noteNativeAspect(2216, 1246);
+  assert.equal(aspectSim.app._lastStreamingSettings.stream_aspect, "2216:1246");
 
   // A transient throw inside one tick must not kill future watchdog ticks.
   const tickCountBefore = sim.delays.length;
@@ -1075,7 +1105,7 @@ async function checkWindowState() {
       throw new Error("transient hostListView read error");
     }
   });
-  await sim.runTo(4500);
+  await sim.runTo(5500);
   assert.ok(sim.delays.length > tickCountBefore + 1);
 }
 
@@ -1838,7 +1868,10 @@ async function checkReconnect() {
   const track = { kind: "video", readyState: "live" };
   const soft = setup();
   await soft.runTo(300);
-  soft.app._startStreamView({ _firstFrameRendered: true, webrtc: { pc: { getReceivers: () => [{ track }] } } });
+  soft.app._startStreamView({
+    _firstFrameRendered: true, _transport: "webrtc-media",
+    webrtc: { pc: { getReceivers: () => [{ track }] } }
+  });
   await soft.runTo(600);
   let attempts = 0;
   soft.app._relaunchTransport = () => {
@@ -1854,6 +1887,42 @@ async function checkReconnect() {
   await soft.runTo(3500);
   assert.equal(soft.hidden(), true);
   assert.deepEqual(soft.actions, ["window_state", "first_frame"]);
+
+  // DataChannel mode ("webrtc") has a dummy silent rxbuf RTP track that stays muted forever:
+  // it must NOT trigger reconnect, whereas a closed video DataChannel after connect must.
+  const dcSim = setup();
+  let dcReconnects = 0;
+  dcSim.app._relaunchTransport = () => { dcReconnects++; };
+  await dcSim.runTo(300);
+  const dcVideoChannel = { readyState: "open" };
+  dcSim.app._startStreamView({
+    _firstFrameRendered: true, _transport: "webrtc", connected: true,
+    webrtc: {
+      pc: { connectionState: "connected", getReceivers: () => [{ track: { kind: "video", readyState: "live", muted: true } }] },
+      dataChannels: { video: dcVideoChannel }
+    }
+  });
+  await dcSim.runTo(10000);
+  assert.equal(dcReconnects, 0);
+  assert.equal(dcSim.hidden(), true);
+  dcVideoChannel.readyState = "closed";
+  await dcSim.runTo(11500);
+  assert.ok(dcReconnects >= 1);
+
+  // Real RTP video mode ("webrtc-media") with a muted video track for >= 3s still triggers level 1 reconnect.
+  const mediaSim = setup();
+  let mediaReconnects = 0;
+  mediaSim.app._relaunchTransport = () => { mediaReconnects++; };
+  await mediaSim.runTo(300);
+  const mediaTrack = { kind: "video", readyState: "live", muted: true };
+  mediaSim.app._startStreamView({
+    _firstFrameRendered: true, _transport: "webrtc-media", connected: true,
+    webrtc: { pc: { connectionState: "connected", getReceivers: () => [{ track: mediaTrack }] } }
+  });
+  await mediaSim.runTo(3000);
+  assert.equal(mediaReconnects, 0);
+  await mediaSim.runTo(5000);
+  assert.ok(mediaReconnects >= 1);
 
   const times = [];
   let allow = false;

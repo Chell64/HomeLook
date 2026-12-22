@@ -324,6 +324,7 @@
           <div class="hl-sp-toggles">
             <label><input id="hl-sp-chroma" type="checkbox">4:4:4</label>
             <label><input id="hl-sp-hdr" type="checkbox">HDR</label>
+            <label><input id="hl-sp-enhance" type="checkbox">锐化增强</label>
             <label><input id="hl-sp-mute" type="checkbox">被控端静音</label>
             <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
             <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
@@ -539,9 +540,21 @@
     const fields = Object.fromEntries(Object.entries({
       quality_preset: "quality", bitrate_mbps: "bitrate", resolution: "resolution",
       fps: "fps", scale_mode: "scale", video_codec: "codec", chroma_444: "chroma",
-      hdr: "hdr", mute_host_audio: "mute",
+      hdr: "hdr", video_enhancement: "enhance", mute_host_audio: "mute",
     }).map(([key, id]) => [key, document.getElementById("hl-sp-" + id)]));
-    const toggleFields = ["chroma_444", "hdr", "mute_host_audio"];
+    const toggleFields = ["chroma_444", "hdr", "video_enhancement", "mute_host_audio"];
+    fields.chroma_444.onchange = () => {
+      if (fields.chroma_444.checked && fields.hdr.checked) {
+        fields.hdr.checked = false;
+        showToast("4:4:4 与 HDR 不能同时开启，已自动取消 HDR");
+      }
+    };
+    fields.hdr.onchange = () => {
+      if (fields.hdr.checked && fields.chroma_444.checked) {
+        fields.chroma_444.checked = false;
+        showToast("HDR 与 4:4:4 不能同时开启，已自动取消 4:4:4");
+      }
+    };
     function clampBitrate(value) {
       const bitrate = Number(value ?? presetBitrates.original);
       return Number.isFinite(bitrate) ? Math.min(120, Math.max(5, Math.round(bitrate))) : presetBitrates.original;
@@ -1098,6 +1111,25 @@
           if (vddState === "off") return screenChanged.apply(this, args);
         };
       }
+      const noteNativeAspect = app._noteNativeAspect;
+      if (typeof noteNativeAspect === "function") {
+        app._noteNativeAspect = function(...args) {
+          const settings = this._lastStreamingSettings;
+          const preserveAspect = Boolean(settings) && (
+            settings.stream_fit_box === true
+            || settings.stream_resolution === "device"
+            || settings.stream_resolution === "custom"
+          );
+          const hasAspect = preserveAspect && Object.hasOwn(settings, "stream_aspect");
+          const savedAspect = hasAspect ? settings.stream_aspect : undefined;
+          const result = noteNativeAspect.apply(this, args);
+          if (preserveAspect && this._lastStreamingSettings === settings) {
+            if (hasAspect) settings.stream_aspect = savedAspect;
+            else delete settings.stream_aspect;
+          }
+          return result;
+        };
+      }
       const restore = app._restoreLiveQuality;
       if (typeof restore === "function") {
         app._restoreLiveQuality = function(...args) {
@@ -1252,7 +1284,9 @@
         && !app._relaunching && !app._standbyView && !app._standbyLaunching;
     }
 
+    let lastViewportSize = null;
     function setVddState(state) {
+      if (vddState !== state) lastViewportSize = null;
       vddState = state;
       vddButton.disabled = vddBusy();
       const pressed = state === "active" || state === "exiting";
@@ -1805,7 +1839,24 @@
     function refreshViewport() {
       const app = window.__HOMELOOK_APP__;
       app?.streamView?._invalidateMediaRect?.();
-      if (vddState === "off") app?._onClientScreenChanged?.(window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.());
+      if (vddState !== "off") {
+        lastViewportSize = null;
+        return;
+      }
+      if (typeof app?._onClientScreenChanged !== "function") return;
+      const size = window.__HOMELOOK_DEVICE_PIXEL_SIZE__?.();
+      const view = app.streamView ?? null;
+      const width = Number(size?.width);
+      const height = Number(size?.height);
+      const sameSize = lastViewportSize
+        && lastViewportSize.app === app
+        && lastViewportSize.view === view
+        && Number.isFinite(width) && Number.isFinite(height)
+        && lastViewportSize.width === width && lastViewportSize.height === height;
+      if (sameSize) return;
+      lastViewportSize = Number.isFinite(width) && Number.isFinite(height)
+        ? { app, view, width, height } : null;
+      app._onClientScreenChanged(size);
     }
     function applyPrivacyStatus(state, privacySeq) {
       if (closingSent || privacySeq !== clientPrivacySeq || !privacyModeActive || privacyChanging) return;
@@ -1947,12 +1998,22 @@
       if (view?.connected === false && (view._everConnected || connectedView === view)) return pc ? 1 : 2;
       const broken = state => ["failed", "disconnected", "closed"].includes(state);
       if (broken(pc?.connectionState) || broken(pc?.iceConnectionState)) return 1;
-      const track = view?.videoEl?.srcObject?.getVideoTracks?.()[0]
-        ?? pc?.getReceivers?.().find(receiver => receiver.track?.kind === "video")?.track;
-      if (view?.videoEl?.ended || track?.readyState === "ended") return 1;
-      if (!track?.muted || view !== activeViewRef) mutedSince = 0;
-      else if (!mutedSince) mutedSince = now;
-      return mutedSince && now - mutedSince >= 3000 ? 1 : 0;
+      const isMediaTransport = view?._transport === "webrtc-media"
+        || (typeof view?._transport === "string" && view._transport.startsWith("webrtc-media"));
+      if (isMediaTransport) {
+        const track = view?.videoEl?.srcObject?.getVideoTracks?.()[0]
+          ?? pc?.getReceivers?.().find(receiver => receiver.track?.kind === "video")?.track;
+        if (view?.videoEl?.ended || track?.readyState === "ended") return 1;
+        if (!track?.muted || view !== activeViewRef) mutedSince = 0;
+        else if (!mutedSince) mutedSince = now;
+        return mutedSince && now - mutedSince >= 3000 ? 1 : 0;
+      }
+      mutedSince = 0;
+      if ((view?._everConnected || connectedView === view)
+          && transport?.dataChannels?.video?.readyState === "closed") {
+        return 1;
+      }
+      return 0;
     }
     const tunnelDelays = [1000, 2000, 4000, 8000];
     function showRecovery() {

@@ -1812,6 +1812,7 @@ fn attach_windows_remote_menu(app: &AppHandle, win: &WebviewWindow) {
     let Ok(remote_menu) = SubmenuBuilder::new(app, "远控")
         .text("win_remote_stream_settings", "串流设置…")
         .text("win_remote_keys", "快捷组合键…")
+        .text("win_remote_clipboard", "剪贴板…")
         .text("win_remote_ime", "本地输入法栏")
         .text("win_remote_stats", "性能统计")
         .separator()
@@ -1842,6 +1843,7 @@ fn attach_windows_remote_menu(app: &AppHandle, win: &WebviewWindow) {
                 "win_remote_toggle_bar" => "toggle_bar",
                 "win_remote_stream_settings" => "stream_settings",
                 "win_remote_keys" => "keys",
+                "win_remote_clipboard" => "clipboard",
                 "win_remote_privacy" => "privacy",
                 "win_remote_vdd" => "vdd",
                 "win_remote_fullscreen" => "fullscreen",
@@ -2125,27 +2127,45 @@ async fn handle_window_control_action(
         }
         "set_privacy_curtain" if !is_split => {
             let enabled = body["enabled"].as_bool() == Some(true);
+            let exclude_physical = body["excludePhysical"].as_bool() == Some(true);
             let timeout = Duration::from_millis(4500);
             let privacy_gen = body["privacyGen"].as_u64().filter(|&g| g > 0);
             let previous_gen = privacy_gen.unwrap_or_else(|| meta.last_privacy_gen.load(Ordering::Acquire));
             let guarded_action;
-            let (action, fallback) = match (enabled, privacy_gen) {
-                (true, _) => ("privacy_on_curtain_only", None),
-                (false, Some(gen)) => {
+            let (action, fallback) = match (enabled, exclude_physical, privacy_gen) {
+                (true, true, _) => ("privacy_on", Some("privacy_on_curtain_only")),
+                (true, false, _) => ("privacy_on_curtain_only", None),
+                (false, _, Some(gen)) => {
                     guarded_action = format!("privacy_off:{gen}");
                     (guarded_action.as_str(), Some("privacy_off"))
                 }
-                (false, None) => ("privacy_off", None),
+                (false, _, None) => ("privacy_off", None),
             };
             let (status, mut data) =
                 send_host_action_status_json(meta.fwd_hs, &meta.passcode, &meta.session_id, action, timeout).await;
             if let (Some(400 | 401), Some(fallback)) = (status, fallback) {
                 data = send_host_action_json(meta.fwd_hs, &meta.passcode, &meta.session_id, fallback, timeout).await;
             }
-            let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
-            let curtain_desired = data.as_ref().and_then(|v| v["curtain_desired"].as_bool());
+            let mut curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
+            let mut curtain_desired = data.as_ref().and_then(|v| v["curtain_desired"].as_bool());
+            let mut confirmed_gen = data.as_ref().and_then(|v| v["privacy_gen"].as_u64()).unwrap_or(0);
             let ok = curtain_active == Some(enabled) && (enabled || curtain_desired != Some(true));
-            let confirmed_gen = data.as_ref().and_then(|v| v["privacy_gen"].as_u64()).unwrap_or(0);
+            if ok && enabled && exclude_physical && confirmed_gen > 0 {
+                let exclude_action = format!("privacy_exclude_physical:{confirmed_gen}");
+                if let (Some(200), Some(ex_data)) = send_host_action_status_json(
+                    meta.fwd_hs, &meta.passcode, &meta.session_id, &exclude_action, timeout,
+                ).await {
+                    if let Some(active) = ex_data["curtain_active"].as_bool() {
+                        curtain_active = Some(active);
+                    }
+                    if let Some(desired) = ex_data["curtain_desired"].as_bool() {
+                        curtain_desired = Some(desired);
+                    }
+                    if let Some(gen) = ex_data["privacy_gen"].as_u64().filter(|&g| g > 0) {
+                        confirmed_gen = gen;
+                    }
+                }
+            }
             if ok {
                 if confirmed_gen > 0 {
                     meta.last_privacy_gen.fetch_max(confirmed_gen, Ordering::AcqRel);
@@ -2489,6 +2509,7 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 r#"window.__HOMELOOK_APP__ = typeof MoonlightApp !== 'undefined' ? MoonlightApp : undefined;
 window.__HOMELOOK_DEVICE_PIXEL_SIZE__ = typeof devicePixelSize !== 'undefined' ? devicePixelSize : undefined;
 window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = typeof resolveStreamSize !== 'undefined' ? resolveStreamSize : undefined;
+window.__HOMELOOK_HDR_CAPABILITY__ = typeof hdrClientCapability !== 'undefined' ? hdrClientCapability : undefined;
 window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, host, appInstance) {
   if (!streamingSettings || typeof streamingSettings !== 'object') return streamingSettings;
   const targetApp = appInstance || window.__HOMELOOK_APP__;
@@ -2516,7 +2537,12 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
     const cap = await hdrClientCapability();
     if (!cap?.ok) {
       streamingSettings.hdr_enabled = false;
-      downgrades.push((cap?.reason ? cap.reason + '，' : '') + '当前屏幕或解码器不支持 HDR，已回退至 SDR');
+      const why = cap?.reason
+        || (cap?.webgpu === false ? '当前窗口 WebView 暂不支持 WebGPU HDR'
+          : cap?.display === false ? '当前显示器未开启 HDR'
+          : cap?.decode === false ? '当前设备不支持 10-bit HDR 解码'
+          : '当前屏幕或解码器不支持 HDR');
+      downgrades.push(why + '，已回退至 SDR');
     }
   }
   if (codecAuto && (streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1')) {

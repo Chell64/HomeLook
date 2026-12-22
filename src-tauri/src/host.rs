@@ -1001,9 +1001,33 @@ impl HostManager {
     async fn release_active_vdd_lease(&mut self) -> Result<(), String> {
         self.cancel_active_vdd_lease();
         if let Some(lease_id) = self.vdd_pending_release.clone() {
+            if crate::native_ui::is_physical_display_excluded() {
+                let restore_id = lease_id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::vdd_client::set_physical_excluded(restore_id, false)
+                })
+                .await
+                {
+                    Ok(Ok(status)) if !status.physical_excluded => {
+                        crate::native_ui::set_physical_exclusion_state(false, false);
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        eprintln!(
+                            "释放虚拟显示器前恢复物理显示器失败(将由服务清理兜底): {error}"
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "释放虚拟显示器前恢复物理显示器任务失败(将由服务清理兜底): {error}"
+                        );
+                    }
+                }
+            }
             tokio::task::spawn_blocking(move || crate::vdd_client::release(lease_id))
                 .await
                 .map_err(|error| error.to_string())??;
+            crate::native_ui::set_physical_exclusion_state(false, false);
             self.vdd_pending_release = None;
         }
         Ok(())
@@ -5004,12 +5028,27 @@ async fn respond_bytes(socket: &mut TcpStream, status: &str, headers: &str, body
 }
 
 async fn serve_focus(app: &AppHandle, state: &Arc<Mutex<HostManager>>, peer: SocketAddr, query: &str) -> bool {
-    let authorized = {
+    let (authorized, restore_lease_id) = {
         let mgr = state.lock().await;
-        !mgr.shutting_down && peer.ip().is_loopback() && query.strip_prefix("token=") == Some(mgr.focus_token.as_str())
+        let authorized = !mgr.shutting_down && peer.ip().is_loopback() && query.strip_prefix("token=") == Some(mgr.focus_token.as_str());
+        let restore_lease_id = (authorized && crate::native_ui::is_physical_display_excluded())
+            .then(|| mgr.vdd_lease_id.clone().or_else(|| mgr.vdd_pending_release.clone()))
+            .flatten();
+        (authorized, restore_lease_id)
     };
     if !authorized {
         return false;
+    }
+    if let Some(lease_id) = restore_lease_id {
+        if let Ok(Ok(status)) = tokio::task::spawn_blocking(move || {
+            crate::vdd_client::set_physical_excluded(lease_id, false)
+        })
+        .await
+        {
+            if !status.physical_excluded {
+                crate::native_ui::set_physical_exclusion_state(false, false);
+            }
+        }
     }
     let (sent, received) = tokio::sync::oneshot::channel();
     let handle = app.clone();
@@ -5241,6 +5280,7 @@ async fn heartbeat_vdd(
                 mgr.vdd_lease_id = None;
                 mgr.vdd_lease_owner_session = None;
                 mgr.vdd_heartbeat_cancel = None;
+                crate::native_ui::set_physical_exclusion_state(false, false);
             }
         }
         break;
@@ -5514,7 +5554,7 @@ async fn serve_host_action(
     } else {
         None
     };
-    let (locked, privacy_action, session_end, pending_owner) = {
+    let (locked, privacy_action, session_end, pending_owner, exclude_vdd_lease) = {
         let mut mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
             || !crate::protocol::verify_host_action_signature(&mgr.config.passcode, action, ts, sig, unix_now())
@@ -5613,13 +5653,49 @@ async fn serve_host_action(
                 });
             }
         };
-        if mgr.vdd_pending_release.is_some() && matches!(privacy_action, PrivacyAction::Disable(_)) {
-            if let Err(error) = mgr.release_active_vdd_lease().await {
-                eprintln!("结束远程会话时释放虚拟显示器失败: {error}");
-                if let Some(end) = session_end {
-                    mgr.rollback_failed_session_end(req_session, end);
+        if matches!(privacy_action, PrivacyAction::Disable(_)) {
+            if mgr.vdd_pending_release.is_some() {
+                if let Err(error) = mgr.release_active_vdd_lease().await {
+                    eprintln!("结束远程会话时释放虚拟显示器失败: {error}");
+                    if let Some(end) = session_end {
+                        mgr.rollback_failed_session_end(req_session, end);
+                    }
+                    return Err("503 Service Unavailable");
                 }
-                return Err("503 Service Unavailable");
+            } else if crate::native_ui::is_physical_display_excluded() {
+                if let Some(lease_id) = mgr.vdd_lease_id.clone() {
+                    let restored = tokio::task::spawn_blocking(move || {
+                        crate::vdd_client::set_physical_excluded(lease_id, false)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|res| res);
+                    match restored {
+                        Ok(status) if !status.physical_excluded => {
+                            crate::native_ui::set_physical_exclusion_state(false, false);
+                        }
+                        Ok(_) => {
+                            eprintln!("恢复物理显示器失败: 服务仍报告物理显示器处于断开状态");
+                            if !should_lock {
+                                if let Some(end) = session_end {
+                                    mgr.rollback_failed_session_end(req_session, end);
+                                }
+                                return Err("503 Service Unavailable");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("恢复物理显示器失败: {error}");
+                            if !should_lock {
+                                if let Some(end) = session_end {
+                                    mgr.rollback_failed_session_end(req_session, end);
+                                }
+                                return Err("503 Service Unavailable");
+                            }
+                        }
+                    }
+                } else {
+                    crate::native_ui::set_physical_exclusion_state(false, false);
+                }
             }
         }
         let locked = should_lock && try_lock_workstation().await;
@@ -5631,16 +5707,29 @@ async fn serve_host_action(
         }
         let pending_owner = matches!(privacy_action, PrivacyAction::Enable { .. })
             .then(|| (req_session.map(str::to_string), mgr.handshake_generation));
-        (locked, privacy_action, session_end, pending_owner)
+        let exclude_vdd_lease = matches!(privacy_action, PrivacyAction::Exclude(_))
+            .then(|| mgr.vdd_lease_id.clone())
+            .flatten();
+        (locked, privacy_action, session_end, pending_owner, exclude_vdd_lease)
     };
     let disabling = matches!(privacy_action, PrivacyAction::Disable(_));
-    let outcome = timeout(PRIVACY_ACTION_TIMEOUT, async {
+    let action_timeout = if matches!(privacy_action, PrivacyAction::Exclude(_)) {
+        Duration::from_secs(crate::vdd_protocol::VDD_CLIENT_RELEASE_TIMEOUT_SECS)
+    } else {
+        PRIVACY_ACTION_TIMEOUT
+    };
+    let outcome = timeout(action_timeout, async {
         match privacy_action {
             PrivacyAction::Enable { prepare_backup } => {
                 crate::native_ui::apply_privacy_curtain_detailed(app, true, prepare_backup).await
             }
             PrivacyAction::Exclude(generation) => {
-                crate::native_ui::exclude_privacy_physical_displays(app, generation).await
+                crate::native_ui::exclude_privacy_physical_displays(
+                    app,
+                    generation,
+                    exclude_vdd_lease,
+                )
+                .await
             }
             PrivacyAction::Disable(generation) => {
                 crate::native_ui::disable_privacy_curtain_for_gen(app, generation).await

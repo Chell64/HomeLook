@@ -290,10 +290,10 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .text("remote_toggle_bar", "显示/隐藏工具栏")
         .text("remote_stream_settings", "串流设置…")
         .text("remote_keys", "快捷组合键…")
+        .text("remote_clipboard", "剪贴板…")
         .separator()
         .text("remote_privacy", "隐私屏")
         .text("remote_vdd", "虚拟屏")
-        .text("remote_ime", "本地输入法栏")
         .text("remote_stats", "性能统计")
         .separator()
         .text("remote_fullscreen", "切换全屏")
@@ -316,9 +316,9 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
             "remote_toggle_bar" => "toggle_bar",
             "remote_stream_settings" => "stream_settings",
             "remote_keys" => "keys",
+            "remote_clipboard" => "clipboard",
             "remote_privacy" => "privacy",
             "remote_vdd" => "vdd",
-            "remote_ime" => "ime",
             "remote_stats" => "stats",
             "remote_fullscreen" => "fullscreen",
             "remote_mini" => "mini",

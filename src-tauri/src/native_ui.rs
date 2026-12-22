@@ -10,6 +10,8 @@ use tokio::sync::watch;
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static CURTAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_EXCLUDED: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_EXCLUSION_VERIFIED: AtomicBool = AtomicBool::new(false);
 static CURTAIN_CHANGES: OnceLock<watch::Sender<bool>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 const CURTAIN_PREFIX: &str = "hl-privacy-curtain-";
@@ -65,11 +67,16 @@ pub fn is_privacy_curtain_active() -> bool {
 }
 
 pub fn is_physical_display_excluded() -> bool {
-    false
+    PHYSICAL_EXCLUDED.load(Ordering::Acquire)
 }
 
 pub fn is_physical_exclusion_verified() -> bool {
-    false
+    PHYSICAL_EXCLUSION_VERIFIED.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_physical_exclusion_state(excluded: bool, verified: bool) {
+    PHYSICAL_EXCLUDED.store(excluded, Ordering::Release);
+    PHYSICAL_EXCLUSION_VERIFIED.store(excluded && verified, Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,20 +106,63 @@ fn curtain_only_outcome(
 
 pub fn privacy_curtain_status_detailed() -> PrivacyCurtainOutcome {
     #[cfg(any(windows, target_os = "macos"))]
-    {
-        platform::curtain_status()
-    }
+    let mut outcome = platform::curtain_status();
     #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        curtain_only_outcome(is_privacy_curtain_active(), false, 0)
+    let mut outcome = curtain_only_outcome(is_privacy_curtain_active(), false, 0);
+    if is_physical_display_excluded() {
+        outcome.backup_ready = true;
     }
+    outcome
 }
 
 pub async fn exclude_privacy_physical_displays(
     _app: &AppHandle,
-    _gen: u64,
+    gen: u64,
+    vdd_lease_id: Option<String>,
 ) -> Result<PrivacyCurtainOutcome, &'static str> {
-    Ok(privacy_curtain_status_detailed())
+    let status = privacy_curtain_status_detailed();
+    if gen != 0 && status.privacy_gen != 0 && status.privacy_gen != gen {
+        return Err("privacy curtain update was superseded");
+    }
+    if !status.curtain_desired {
+        return Ok(status);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(lease_id) = vdd_lease_id {
+            match tokio::task::spawn_blocking(move || {
+                crate::vdd_client::set_physical_excluded(lease_id, true)
+            })
+            .await
+            {
+                Ok(Ok(vdd_status)) if vdd_status.physical_excluded => {
+                    set_physical_exclusion_state(true, true);
+                    let mut updated = privacy_curtain_status_detailed();
+                    updated.backup_ready = true;
+                    return Ok(updated);
+                }
+                Ok(Ok(_)) => {
+                    set_physical_exclusion_state(false, false);
+                }
+                Ok(Err(error)) => {
+                    eprintln!("硬件隐私黑屏(断开物理显示器)失败，回退至隐私遮罩: {error}");
+                    set_physical_exclusion_state(false, false);
+                }
+                Err(error) => {
+                    eprintln!("硬件隐私黑屏任务异常，回退至隐私遮罩: {error}");
+                    set_physical_exclusion_state(false, false);
+                }
+            }
+        } else {
+            set_physical_exclusion_state(false, false);
+        }
+        Ok(privacy_curtain_status_detailed())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = vdd_lease_id;
+        Ok(status)
+    }
 }
 
 fn curtain_changes() -> &'static watch::Sender<bool> {
@@ -436,7 +486,10 @@ mod platform {
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const WM_IME_CONTROL: u32 = 0x0283;
     const IMC_SETOPENSTATUS: usize = 0x0006;
+    const IMC_CLOSESTATUSWINDOW: usize = 0x0021;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
@@ -456,12 +509,14 @@ mod platform {
         cmd_hwnd: 0,
         generation: CurtainGeneration::new(),
         windows: Vec::new(),
+        win_event_hook: 0,
     });
 
     struct CurtainState {
         cmd_hwnd: isize,
         generation: CurtainGeneration,
         windows: Vec<isize>,
+        win_event_hook: isize,
     }
 
     #[derive(Clone, Copy)]
@@ -639,6 +694,24 @@ mod platform {
             timeout: u32,
             result: *mut usize,
         ) -> isize;
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            hmod_win_event_proc: isize,
+            pfn_win_event_proc: unsafe extern "system" fn(
+                isize,
+                u32,
+                isize,
+                i32,
+                i32,
+                u32,
+                u32,
+            ),
+            id_process: u32,
+            id_thread: u32,
+            dw_flags: u32,
+        ) -> isize;
+        fn UnhookWinEvent(h_win_event_hook: isize) -> i32;
     }
 
     #[link(name = "imm32")]
@@ -910,6 +983,69 @@ mod platform {
                 100,
                 &mut result,
             );
+            let _ = SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_CLOSESTATUSWINDOW,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                &mut result,
+            );
+        }
+    }
+
+    unsafe extern "system" fn foreground_hook(
+        _hook: isize,
+        _event: u32,
+        _hwnd: isize,
+        _id_object: i32,
+        _id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if is_privacy_curtain_active() {
+            close_foreground_ime();
+        }
+    }
+
+    fn install_foreground_hook() {
+        let already_installed = CURTAIN_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .win_event_hook
+            != 0;
+        if already_installed {
+            return;
+        }
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                0,
+                foreground_hook,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook != 0 {
+            CURTAIN_STATE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .win_event_hook = hook;
+        }
+    }
+
+    fn uninstall_foreground_hook() {
+        let hook = {
+            let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut state.win_event_hook, 0)
+        };
+        if hook != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
         }
     }
 
@@ -1024,12 +1160,16 @@ mod platform {
             cancel_curtain_gen(gen);
             return Err(error);
         }
-        let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.generation.apply(gen) {
-            return Err("privacy curtain update was superseded");
-        }
-        set_curtain_active(true);
-        Ok(state.generation.status(true))
+        let outcome = {
+            let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.generation.apply(gen) {
+                return Err("privacy curtain update was superseded");
+            }
+            set_curtain_active(true);
+            state.generation.status(true)
+        };
+        install_foreground_hook();
+        Ok(outcome)
     }
 
     fn disable_curtain(hwnd: isize, gen: u64, guarded: bool) -> CurtainResult {
@@ -1044,6 +1184,7 @@ mod platform {
             }
             set_curtain_active(false);
         }
+        uninstall_foreground_hook();
         stop_curtain_timers(hwnd);
         destroy_all_curtain_windows();
         Ok(curtain_status())
@@ -1102,6 +1243,7 @@ mod platform {
                 0
             }
             WM_DESTROY => {
+                uninstall_foreground_hook();
                 stop_curtain_timers(hwnd);
                 destroy_all_curtain_windows();
                 0

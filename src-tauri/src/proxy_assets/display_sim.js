@@ -45,7 +45,7 @@ function setup({
     }
     if (action !== "set_privacy_curtain") return { ok: true };
     if (enabled) {
-      assert.equal(excludePhysical, false);
+      assert.equal(typeof excludePhysical, "boolean");
       mockPrivacyGen++;
     }
     mockCurtainActive = enabled;
@@ -791,6 +791,7 @@ async function checkVirtualDisplay() {
   assert.equal(mac.redraws() - redrawsBeforeNotch, 2);
   assert.deepEqual(vddActions(mac), [enterAction]);
   await mac.elements.get("hl-cap-privacy").onclick();
+  assert.equal(mac.requests.find(r => r.action === "set_privacy_curtain")?.excludePhysical, true);
   assert.equal(mac.button.attributes.get("aria-pressed"), "true");
   physicalFrameReady = false;
   mac.button.onclick();
@@ -1382,32 +1383,44 @@ async function checkStreamInput() {
   assert.equal(resSim.app._lastStreamingSettings.stream_match_display, false);
   assert.equal(resSim.app._aspectAuto, true);
 
-  const bar = el("hl-ime-bar"), ime = el("hl-ime");
+  // macOS routes IME transparently via _keyField; manual #hl-ime-bar stays disabled on macOS,
+  // while remaining available on Windows controllers.
   el("hl-cap-ime").onclick();
+  assert.equal(el("hl-ime-bar").hidden, true);
+  const winSent = [];
+  const winImeSim = setup({ context: { controllerOs: "windows", remoteOs: "windows" } });
+  const winEl = id => winImeSim.elements.get(id);
+  await winImeSim.runTo(300);
+  winImeSim.app._startStreamView({
+    _firstFrameRendered: true, webrtc: { send: msg => winSent.push({ ...msg }) }
+  });
+  await winImeSim.runTo(600);
+  const bar = winEl("hl-ime-bar"), ime = winEl("hl-ime");
+  winEl("hl-cap-ime").onclick();
   assert.equal(bar.hidden, false);
   assert.equal(ime.focused, true);
   const enter = { key: "Enter", stopPropagation() {}, preventDefault() {} };
   ime.oncompositionstart();
   ime.value = "zhongwen";
   bar.onkeydown(enter);
-  assert.equal(sent.length, 0);
+  assert.equal(winSent.length, 0);
   ime.value = "中文输入";
   ime.oncompositionend({ data: ime.value });
-  await sim.runTo(610);
-  assert.equal(sent.length, 0);
+  await winImeSim.runTo(610);
+  assert.equal(winSent.length, 0);
   assert.equal(ime.value, "中文输入");
   bar.onkeydown({ ...enter, isComposing: true });
   bar.onkeydown({ ...enter, keyCode: 229 });
-  assert.equal(sent.length, 0);
+  assert.equal(winSent.length, 0);
   assert.equal(ime.value, "中文输入");
   ime.value += "。";
   bar.onkeydown(enter);
   assert.equal(ime.value, "");
   ime.value = "日本語 한글 🌙";
   bar.onkeydown(enter);
-  assert.deepEqual(sent, [{ type: "textinput", text: "中文输入。" }, { type: "textinput", text: "日本語 한글 🌙" }]);
+  assert.deepEqual(winSent, [{ type: "textinput", text: "中文输入。" }, { type: "textinput", text: "日本語 한글 🌙" }]);
   assert.equal(ime.value, "");
-  el("hl-ime-close").onclick();
+  winEl("hl-ime-close").onclick();
   assert.equal(bar.hidden, true);
 
   sim.app._lastStreamingSettings = {};
@@ -1449,13 +1462,15 @@ async function checkStreamInput() {
   sim.app.streamView._firstFrameRendered = true;
   await sim.runTo(4200);
   assert.deepEqual(micCalls, [false]);
-  assert.equal(el("hl-sp-mic").indeterminate, true);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.equal(el("hl-mic-state").textContent, "麦克风开启中");
   permission.resolve();
   await sim.runTo(5600);
   el("hl-cap-host").onclick();
   assert.equal(el("hl-sp-mic").checked, true);
   assert.equal(el("hl-sp-mic").indeterminate, false);
-  assert.equal(el("hl-mic-state").textContent, "麦克风透传中");
+  assert.equal(el("hl-mic-state").textContent, "麦克风已连接");
   el("hl-sp-gamepad").checked = true;
   await el("hl-sp-apply").onclick();
   assert.deepEqual(pads, ["hold homelook", "new homelook", "release homelook"]);
@@ -1463,12 +1478,13 @@ async function checkStreamInput() {
   mic.state = "muted";
   await sim.runTo(7000);
   assert.deepEqual(micCalls, [false]);
-  assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.equal(el("hl-mic-state").textContent, "麦克风已静音");
 }
 
 async function checkMicrophoneRecovery() {
   const storage = new Map([["mw-hl-input", '{"mic":true}']]);
-  const sim = setup({ storage });
+  const sim = setup({ storage, appBindings: { navigator: { mediaDevices: { getUserMedia() {} } } } });
   const el = id => sim.elements.get(id);
   await sim.runTo(300);
   let attempts = 0;
@@ -1481,13 +1497,15 @@ async function checkMicrophoneRecovery() {
   await sim.runTo(2000);
   el("hl-cap-host").onclick();
   assert.equal(attempts, 1);
-  assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-sp-mic").checked, true);
   assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-mic-state").textContent, "麦克风未授权");
   assert.match(el("hl-toast").textContent, /麦克风权限/);
   const pending = deferred();
   sim.app._startStreamView({ _firstFrameRendered: true, _mic: { setMuted: () => pending.promise } });
   await sim.runTo(3200);
-  assert.equal(el("hl-sp-mic").indeterminate, true);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-mic-state").textContent, "麦克风开启中");
   const calls = [];
   sim.app._micUplink = { async setMuted(value) { calls.push(value); return !value; } };
   sim.app._startStreamView({ _firstFrameRendered: true });
@@ -1496,9 +1514,11 @@ async function checkMicrophoneRecovery() {
   await new Promise(setImmediate);
   assert.equal(el("hl-sp-mic").checked, true);
   assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-mic-state").textContent, "麦克风已连接");
   storage.set("mw-hl-input", '{"mic":false}');
   sim.emit("storage", { key: "mw-hl-input" });
   assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-mic-state").textContent, "麦克风透传（已关闭）");
   await sim.runTo(5600);
   assert.deepEqual(calls, [false, true]);
   sim.app._micUplink = null;
@@ -1508,13 +1528,22 @@ async function checkMicrophoneRecovery() {
     async setMuted() { throw new Error("device lost"); }
   } });
   await sim.runTo(6800);
-  assert.equal(el("hl-sp-mic").checked, false);
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
   assert.match(el("hl-toast").textContent, /麦克风透传失败/);
+  // Missing uplink after first frame must NOT stay stuck at "麦克风待连接" forever.
+  sim.app._startStreamView({ _firstFrameRendered: false });
+  await sim.runTo(7200);
+  sim.app.streamView._firstFrameRendered = true;
+  await sim.runTo(7600);
+  assert.equal(el("hl-sp-mic").indeterminate, false);
+  assert.equal(el("hl-sp-mic").checked, true);
+  assert.match(el("hl-mic-state").textContent, /VB-CABLE|虚拟声卡/);
   const request = deferred(), toggles = [];
   sim.app._startStreamView({ _firstFrameRendered: true, _mic: {
     setMuted(value) { toggles.push(value); return value ? false : request.promise; }
   } });
-  await sim.runTo(8000);
+  await sim.runTo(8600);
   storage.set("mw-hl-input", '{"mic":false}');
   sim.emit("storage", { key: "mw-hl-input" });
   request.resolve(true);
@@ -1582,7 +1611,8 @@ async function checkSharedInputs() {
   assert.equal(settings().other, 42);
   assert.equal(settings().mic_enabled, true);
   split.emit("storage", { key: "mw-hl-input" });
-  assert.equal(split.elements.get("hl-sp-mic").indeterminate, true);
+  assert.equal(split.elements.get("hl-sp-mic").indeterminate, false);
+  assert.equal(split.elements.get("hl-sp-mic").checked, true);
 }
 
 async function checkStreamTransfers() {
@@ -1640,7 +1670,13 @@ async function checkStreamTransfers() {
   ]);
   assert.ok(transfers.every(t => t.headers["X-HomeLook-Window"] === "window-test"));
   sim.emit("paste", { clipboardData: { items: [{ type: "text/plain" }] } });
+  const sentBeforeClip = sent.length;
   await sim.elements.get("hl-cap-clip").onclick();
+  assert.equal(sim.elements.get("hl-clip-popover").hidden, false);
+  assert.equal(sim.elements.get("hl-clip-text").value, "纯文本");
+  assert.equal(sent.length, sentBeforeClip);
+  sim.elements.get("hl-clip-send").onclick();
+  assert.equal(sim.elements.get("hl-clip-popover").hidden, true);
   assert.deepEqual(sent.pop(), { type: "clipboardpaste", text: "纯文本", injectCtrl: true });
   view._applyHostClipboard("从远端复制");
   assert.equal(sim.requests.at(-1).text, "从远端复制");
@@ -1910,7 +1946,10 @@ async function checkSmartNetwork() {
   assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 24M");
   assert.match(direct.elements.get("hl-cap-host").title, /配置 HEVC · CBR 60M/);
   direct.link.type = "srflx";
+  // Within 15s cooldown, no premature thrashing relaunch.
   await direct.runTo(8500);
+  assert.deepEqual(direct.rates, [60000, 24000]);
+  await direct.runTo(21000);
   assert.deepEqual(direct.rates, [60000, 24000, 60000]);
 
   const relay = network({ path: "relay", tunnel: true });
@@ -1934,7 +1973,7 @@ async function checkSmartNetwork() {
     assert.match(weak.badge.textContent, /直连 · 弱网自适应 24M/);
     weak.link.loss = 0;
     weak.link.rtt = 0.03;
-    await weak.runTo(20500);
+    await weak.runTo(25000);
     assert.deepEqual(weak.rates, [60000, 24000, 60000]);
   }
   const custom = network({ path: "relay", custom: true, tunnel: true });
@@ -2012,7 +2051,7 @@ async function checkReconnect() {
   await dcSim.runTo(11500);
   assert.ok(dcReconnects >= 1);
 
-  // Real RTP video mode ("webrtc-media") with a muted video track for >= 3s still triggers level 1 reconnect.
+  // Real RTP video mode ("webrtc-media") with a muted video track waits >= 10s before level 1 reconnect.
   const mediaSim = setup();
   let mediaReconnects = 0;
   mediaSim.app._relaunchTransport = () => { mediaReconnects++; };
@@ -2022,10 +2061,28 @@ async function checkReconnect() {
     _firstFrameRendered: true, _transport: "webrtc-media", connected: true,
     webrtc: { pc: { connectionState: "connected", getReceivers: () => [{ track: mediaTrack }] } }
   });
-  await mediaSim.runTo(3000);
+  await mediaSim.runTo(9500);
   assert.equal(mediaReconnects, 0);
-  await mediaSim.runTo(5000);
+  await mediaSim.runTo(12000);
   assert.ok(mediaReconnects >= 1);
+
+  // Transient WebRTC ICE "disconnected" < 6s must NOT trigger reconnect; >= 6s must.
+  const iceSim = setup();
+  let iceReconnects = 0;
+  iceSim.app._relaunchTransport = () => { iceReconnects++; };
+  await iceSim.runTo(300);
+  const icePc = { connectionState: "connected", iceConnectionState: "connected" };
+  iceSim.app._startStreamView({ _firstFrameRendered: true, webrtc: { pc: icePc } });
+  await iceSim.runTo(600);
+  icePc.iceConnectionState = "disconnected";
+  await iceSim.runTo(4500);
+  assert.equal(iceReconnects, 0);
+  icePc.iceConnectionState = "connected";
+  await iceSim.runTo(5500);
+  assert.equal(iceReconnects, 0);
+  icePc.iceConnectionState = "disconnected";
+  await iceSim.runTo(12500);
+  assert.ok(iceReconnects >= 1);
 
   const times = [];
   let allow = false;
@@ -2236,6 +2293,65 @@ async function checkRecoveryGuards() {
   assert.deepEqual(closeFailed.keepaliveActions, ["close"]);
 }
 
+async function checkLanIceMacImeAndHdrHint() {
+  // 1. Direct LAN UDP first: fallback loopback candidate uses priority 16777215 after 120ms,
+  //    and is skipped if ICE already connected directly.
+  const added = [];
+  class FakePeerConnection {
+    constructor(iceState = "checking", sigState = "have-remote-offer") {
+      this.iceConnectionState = iceState;
+      this.signalingState = sigState;
+    }
+    addIceCandidate(cand) { added.push({ pc: this, cand }); return Promise.resolve(); }
+  }
+  const lanSim = setup({
+    context: { mediaPort: 54321, controllerOs: "macos" },
+    appBindings: {
+      RTCPeerConnection: FakePeerConnection,
+      hdrClientCapability: async () => ({ ok: false, display: true, webgpu: false, decode: true }),
+    }
+  });
+  const pcChecking = new FakePeerConnection("checking");
+  const pcConnected = new FakePeerConnection("connected");
+  pcChecking.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.168.5.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  pcConnected.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.168.5.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  assert.equal(added.length, 2);
+  await lanSim.runTo(100);
+  assert.equal(added.length, 2);
+  await lanSim.runTo(200);
+  assert.equal(added.length, 3);
+  assert.equal(added[2].pc, pcChecking);
+  assert.match(added[2].cand.candidate, /UDP 16777215 127\.0\.0\.1 54321 typ host/);
+
+  // 2. macOS seamless IME: hl-ime-bar stays closed, and focus/first-frame auto-focuses _keyField.
+  let keyFieldFocused = 0;
+  const macView = {
+    _firstFrameRendered: true,
+    _gamingMode: false,
+    _keyField: { style: {}, addEventListener() {}, focus() { keyFieldFocused++; } },
+    _focusKeyField() { keyFieldFocused++; }
+  };
+  lanSim.app._startStreamView(macView);
+  await lanSim.runTo(600);
+  assert.ok(keyFieldFocused >= 1);
+  const beforeFocus = keyFieldFocused;
+  lanSim.emit("focus");
+  assert.equal(keyFieldFocused, beforeFocus + 1);
+  lanSim.window.__HOMELOOK_MENU_ACTION__("ime");
+  assert.equal(lanSim.elements.get("hl-ime-bar").hidden, true);
+
+  // 3. HDR inline hint when WebGPU is unavailable.
+  lanSim.elements.get("hl-cap-host").onclick();
+  await new Promise(setImmediate);
+  assert.equal(lanSim.elements.get("hl-hdr-hint").hidden, false);
+  assert.match(lanSim.elements.get("hl-hdr-hint").textContent, /WebGPU HDR/);
+
+  // 4. Menu action "clipboard" opens preview popover without blind-pasting.
+  lanSim.window.__HOMELOOK_MENU_ACTION__("clipboard");
+  await new Promise(setImmediate);
+  assert.equal(lanSim.elements.get("hl-clip-popover").hidden, false);
+}
+
 let simulationCompleted = false;
 process.once("beforeExit", () => {
   if (!process.exitCode) assert.ok(simulationCompleted, "display simulation did not finish");
@@ -2244,5 +2360,6 @@ run().then(checkDisplayDetection).then(checkCurtainPrivacy).then(checkVirtualDis
   .then(checkPrivacyAcknowledgement).then(checkStreamSettings).then(checkStreamInput)
   .then(checkMicrophoneRecovery).then(checkSharedInputs).then(checkStreamTransfers)
   .then(checkFirstFrameAndNotices).then(checkSmartNetwork).then(checkReconnect).then(checkRecoveryGuards)
+  .then(checkLanIceMacImeAndHdrHint)
   .then(() => { simulationCompleted = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });

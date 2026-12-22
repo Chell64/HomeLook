@@ -157,6 +157,10 @@ body.hl-os-macos .hl-capsule-handle,
 body.hl-os-windows .hl-capsule-handle {
   display: none !important;
 }
+body.hl-os-macos #hl-cap-ime,
+body.hl-os-macos #hl-ime-bar {
+  display: none !important;
+}
 #homelook-capsule {
   margin-top: 6px;
   display: flex;
@@ -225,7 +229,7 @@ body.hl-os-windows .hl-capsule-handle {
   -webkit-user-select: text;
 }
 #hl-ime-close { font-size: 16px; }
-#hl-stream-popover, #hl-keys {
+#hl-stream-popover, #hl-keys, #hl-clip-popover {
   pointer-events: auto;
   box-sizing: border-box;
   width: min(340px, calc(100vw - 24px));
@@ -241,15 +245,64 @@ body.hl-os-windows .hl-capsule-handle {
   color-scheme: dark;
   font-size: 12px;
 }
+#hl-clip-popover {
+  width: min(380px, calc(100vw - 24px));
+}
+.hl-clip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.hl-clip-title {
+  font-weight: 600;
+  color: #e2e8f0;
+}
+.hl-clip-meta {
+  font-size: 11px;
+  color: #94a3b8;
+}
+#hl-clip-text {
+  width: 100%;
+  min-height: 92px;
+  max-height: 220px;
+  box-sizing: border-box;
+  resize: vertical;
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 8px;
+  background: rgba(15, 23, 42, .72);
+  color: #f8fafc;
+  padding: 8px;
+  font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", monospace;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.hl-clip-actions {
+  justify-content: flex-start;
+}
+.hl-clip-spacer {
+  flex: 1;
+}
+.hl-hdr-hint {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, .1);
+  border: 1px solid rgba(251, 191, 36, .24);
+  border-radius: 8px;
+  padding: 5px 8px;
+}
 #hl-keys .hl-sp-toggles { justify-content: space-evenly; }
-.hl-os-macos #hl-stream-popover, .hl-os-macos #hl-keys {
+.hl-os-macos #hl-stream-popover, .hl-os-macos #hl-keys, .hl-os-macos #hl-clip-popover {
   border-radius: 18px;
   background: rgba(37, 42, 54, .74);
   -webkit-backdrop-filter: saturate(140%) blur(20px);
   backdrop-filter: saturate(140%) blur(20px);
   box-shadow: inset 0 1px rgba(255, 255, 255, .16), 0 12px 32px rgba(0, 0, 0, .35);
 }
-.hl-os-windows #hl-stream-popover, .hl-os-windows #hl-keys {
+.hl-os-windows #hl-stream-popover, .hl-os-windows #hl-keys, .hl-os-windows #hl-clip-popover {
   border-radius: 8px;
   background: rgba(32, 32, 32, .84);
   backdrop-filter: blur(20px);

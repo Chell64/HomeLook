@@ -72,22 +72,31 @@
       const res = origAdd.apply(this, arguments);
       if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {
         injected.add(this);
+        const pc = this;
         const extra = {
-          candidate: "candidate:999 1 UDP 2130706430 127.0.0.1 " + mediaPort + " typ host",
+          candidate: "candidate:999 1 UDP 16777215 127.0.0.1 " + mediaPort + " typ host",
           sdpMid: cand.sdpMid || "0",
           sdpMLineIndex: cand.sdpMLineIndex != null ? cand.sdpMLineIndex : 0
         };
-        try {
-          Promise.resolve(origAdd.call(this, extra)).catch(function() {});
-        } catch (_) {}
+        setTimeout(function() {
+          if (pc.signalingState === "closed"
+              || pc.iceConnectionState === "connected"
+              || pc.iceConnectionState === "completed") return;
+          try {
+            Promise.resolve(origAdd.call(pc, extra)).catch(function() {});
+          } catch (_) {}
+        }, 120);
       }
       return res;
     };
   }
 
   const { hostName } = ctx;
+  const isMac = ctx.controllerOs === "macos";
   let safePin = ctx.safePin;
   const launchRates = new WeakMap();
+  const micRequestedViews = new WeakSet();
+  const micRefusedReasons = new WeakMap();
   const viewAttempts = new WeakMap();
   let reconnect = null;
   let closingSent = false;
@@ -197,6 +206,12 @@
         }
         if (result && typeof result === "object") {
           viewAttempts.set(result, attemptId);
+          if (options.mic_enabled === true) {
+            micRequestedViews.add(result);
+            if (result.mic === false && result.mic_why) {
+              micRefusedReasons.set(result, String(result.mic_why));
+            }
+          }
           if (options.stream_bitrate > 0) {
             launchRates.set(result, { requested, effective: options.stream_bitrate, adaptive: prepared.adaptive });
           }
@@ -280,7 +295,7 @@
         <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-privacy">隐私屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-keys" aria-controls="hl-keys" aria-expanded="false">快捷按键</button>
-        <button type="button" class="hl-cap-btn" id="hl-cap-clip" title="发送本地剪贴板文本">剪贴板</button>
+        <button type="button" class="hl-cap-btn" id="hl-cap-clip" aria-controls="hl-clip-popover" aria-expanded="false" title="查看并发送本地剪贴板">剪贴板</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-sound">声音</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-stats">统计</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-mini">小窗</button>
@@ -296,6 +311,21 @@
           <button type="button" class="hl-cap-btn" id="hl-cap-ime" aria-controls="hl-ime-bar" aria-pressed="false">本地输入法栏</button>
           <button type="button" class="hl-cap-btn" id="hl-image-send" title="本机 → 被控端">同步图片剪贴板</button>
           <button type="button" class="hl-cap-btn" id="hl-image-read">取回被控端图片</button>
+        </div>
+      </div>
+      <div id="hl-clip-popover" hidden>
+        <div class="hl-clip-head">
+          <span class="hl-clip-title">本地剪贴板预览</span>
+          <span class="hl-clip-meta" id="hl-clip-meta"></span>
+        </div>
+        <textarea id="hl-clip-text" rows="4" placeholder="本地剪贴板为空，也可以直接输入要发送的文本" spellcheck="false"></textarea>
+        <div class="hl-sp-actions hl-clip-actions">
+          <button type="button" class="hl-cap-btn" id="hl-clip-refresh">刷新</button>
+          <button type="button" class="hl-cap-btn" id="hl-clip-img-send" title="本机 → 被控端">发送图片</button>
+          <button type="button" class="hl-cap-btn" id="hl-clip-img-read">取回图片</button>
+          <span class="hl-clip-spacer"></span>
+          <button type="button" class="hl-cap-btn" id="hl-clip-cancel">关闭</button>
+          <button type="button" class="hl-cap-btn is-active" id="hl-clip-send">粘贴到远程</button>
         </div>
       </div>
       <div id="hl-stream-popover" hidden>
@@ -329,6 +359,7 @@
             <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
             <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
           </div>
+          <div id="hl-hdr-hint" class="hl-hdr-hint" hidden></div>
         </div>
         <div class="hl-sp-actions">
           <button type="button" class="hl-cap-btn" id="hl-sp-cancel">取消</button>
@@ -467,12 +498,20 @@
       nextPrivacyPoll = Date.now() + 4000;
       refreshPrivacyButton();
     }
+    function isStreamingVirtualDisplay(app = window.__HOMELOOK_APP__) {
+      if (vddState === "active") return true;
+      const currentCard = cachedDisplays[currentDisplayIdx];
+      if (currentCard?.virtual) return true;
+      if (app?._lastStreamApp && isAppModelVirtual(app._lastStreamApp)) return true;
+      return false;
+    }
     async function setPrivacyCurtain(app, enabled, current = () => !closingSent) {
       const seq = ++clientPrivacySeq;
       privacyChanging = true;
       if (enabled) playCrtTransition();
+      const excludePhysical = enabled && isStreamingVirtualDisplay(app);
       const res = await postWindowAction("set_privacy_curtain", enabled ? {
-        enabled: true, excludePhysical: false
+        enabled: true, excludePhysical
       } : {
         enabled: false, ...(activePrivacyGen > 0 ? { privacyGen: activePrivacyGen } : {})
       });
@@ -530,10 +569,15 @@
     const popover = document.getElementById("hl-stream-popover");
     const keys = document.getElementById("hl-keys");
     const keysButton = document.getElementById("hl-cap-keys");
+    const clipButton = document.getElementById("hl-cap-clip");
+    const clipPopover = document.getElementById("hl-clip-popover");
+    const clipText = document.getElementById("hl-clip-text");
+    const clipMeta = document.getElementById("hl-clip-meta");
+    const hdrHint = document.getElementById("hl-hdr-hint");
     const micField = document.getElementById("hl-sp-mic");
     const padField = document.getElementById("hl-sp-gamepad");
     const applyButton = document.getElementById("hl-sp-apply");
-    popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = event => {
+    popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = clipPopover.onkeydown = clipPopover.onkeyup = event => {
       event.stopPropagation();
       if (event.key === "Escape" && !applyButton.disabled) closePopover();
     };
@@ -572,7 +616,7 @@
     const retiredViews = new WeakSet();
     let route = ctx.route ?? ctx.connectionPath;
     let icePath = null;
-    let sampleView, mediaStats, nextSample = 0, nextRouteCheck = 0;
+    let sampleView, mediaStats, nextSample = 0, nextRouteCheck = 0, nextNetworkRelaunchAt = 0;
     let badSamples = 0, goodSamples = 0, congested = false;
     function connectionPath() {
       const path = String(route?.path ?? route ?? "").toLowerCase();
@@ -717,13 +761,21 @@
           sample.rateTarget = target;
           sample.rateFailures = sample.retryAt = 0;
         }
+        const index = app._transportIndex || 0;
+        const canSeamless = !isSplitWindow && !splitOpen && !openingSplit && !privacyModeActive
+          && app._dualSupported !== false && !app._relaunching && !app._standbyView
+          && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
         if (target === effective || !canSwitch(app) || vddBusy() || openingSplit
-            || typeof app._relaunchTransport !== "function" || now < sample.retryAt || sample.rateFailures > 3) return;
+            || (!canSeamless && typeof app._relaunchTransport !== "function")
+            || now < nextNetworkRelaunchAt || now < sample.retryAt || sample.rateFailures > 3) return;
         // sample.pending serializes launches. Retry an unchanged view after 2, 4 and 8 seconds.
         try {
-          await app._relaunchTransport(app._transportIndex || 0);
+          if (canSeamless) await app._seamlessRelaunch(index);
+          else await app._relaunchTransport(index);
         } catch (_) {}
-        if (current()) {
+        if (!current() || app._standbyView) {
+          nextNetworkRelaunchAt = Date.now() + 15000;
+        } else {
           sample.rateFailures++;
           if (sample.rateFailures > 3) showToast("网络码率调整失败");
           else sample.retryAt = Date.now() + 2000 * 2 ** (sample.rateFailures - 1);
@@ -749,13 +801,36 @@
       document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
     }
     fields.quality_preset.onchange = refreshBitrateField;
+    function isLocalFocusTarget(el) {
+      if (!el || el === document.body || el === document.documentElement) return false;
+      const tag = String(el.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return true;
+      if (el.isContentEditable) return true;
+      return Boolean(el.closest?.("#hl-stream-popover, #hl-clip-popover, #hl-ime-bar, #hl-keys"));
+    }
+    function focusMacKeyField() {
+      if (!isMac || closingSent) return;
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view || view._gamingMode || !view._keyField) return;
+      const active = document.activeElement;
+      if (active === view._keyField || isLocalFocusTarget(active)) return;
+      if (typeof view._focusKeyField === "function") view._focusKeyField();
+      else view._keyField.focus?.({ preventScroll: true });
+    }
+    window.addEventListener("focus", focusMacKeyField);
+    document.addEventListener?.("visibilitychange", () => {
+      if (document.visibilityState !== "hidden") focusMacKeyField();
+    });
     function closePopover() {
       popover.hidden = true;
       keys.hidden = true;
+      clipPopover.hidden = true;
       zone.classList.remove("is-pinned");
       hostButton.setAttribute("aria-expanded", "false");
       keysButton.setAttribute("aria-expanded", "false");
+      clipButton.setAttribute("aria-expanded", "false");
       window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
+      focusMacKeyField();
     }
     function setBarOpen(open) {
       zone.classList.toggle("is-open", open);
@@ -793,23 +868,58 @@
         positionKeyField(window.__HOMELOOK_APP__?.streamView?._keyField);
       }
       if (zone.contains?.(event.target)) return;
-      if (!keys.hidden || !popover.hidden) closePopover();
+      if (!keys.hidden || !popover.hidden || !clipPopover.hidden) closePopover();
       if (zone.classList.contains("is-open")) setBarOpen(false);
     }, true);
     window.addEventListener("keydown", event => {
       if (event.key !== "Escape" || applyButton.disabled) return;
-      if (!popover.hidden || !keys.hidden) return;
+      if (!popover.hidden || !keys.hidden || !clipPopover.hidden) return;
       if (zone.classList.contains("is-open")) {
         event.preventDefault?.();
         event.stopPropagation?.();
         setBarOpen(false);
       }
     }, true);
+    let hdrProbeSeq = 0;
+    async function probeLocalHdrCapability() {
+      const fn = window.__HOMELOOK_HDR_CAPABILITY__ || window.hdrClientCapability;
+      if (typeof fn === "function") {
+        try { return await fn(); } catch (_) {}
+      }
+      const display = window.matchMedia?.("(dynamic-range: high)")?.matches === true;
+      const gpu = globalThis.navigator?.gpu;
+      let webgpu = false;
+      if (gpu) {
+        try { webgpu = typeof gpu.requestAdapter === "function" ? Boolean(await gpu.requestAdapter()) : true; }
+        catch (_) { webgpu = false; }
+      }
+      const decode = typeof globalThis.VideoDecoder !== "undefined";
+      return { display, webgpu, decode, ok: display && webgpu && decode };
+    }
+    async function refreshHdrHint() {
+      if (!hdrHint) return;
+      const seq = ++hdrProbeSeq;
+      const cap = await probeLocalHdrCapability();
+      if (seq !== hdrProbeSeq || closingSent) return;
+      if (!cap || cap.ok) {
+        hdrHint.hidden = true;
+        hdrHint.textContent = "";
+        return;
+      }
+      const reason = cap.reason
+        || (cap.webgpu === false ? "当前窗口 WebView 暂不支持 WebGPU HDR，将自动以 SDR 串流"
+          : cap.display === false ? "当前显示器未开启 HDR，将自动以 SDR 串流"
+          : cap.decode === false ? "当前设备不支持 10-bit HDR 解码，将自动以 SDR 串流"
+          : "当前环境暂不支持 HDR，将自动以 SDR 串流");
+      hdrHint.textContent = reason;
+      hdrHint.hidden = false;
+    }
     hostButton.onclick = () => {
       if (applyButton.disabled) return;
       if (!popover.hidden) return closePopover();
-      if (!keys.hidden) closePopover();
+      if (!keys.hidden || !clipPopover.hidden) closePopover();
       refreshMicField();
+      void refreshHdrHint();
       padField.checked = inputPrefs.gamepad;
       for (const [key, field] of Object.entries(fields)) {
         if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
@@ -1064,6 +1174,8 @@
       viewAttempts.set(view, id);
       attempt?.views.add(view);
       if (launchRates.has(source)) launchRates.set(view, launchRates.get(source));
+      if (micRequestedViews.has(source)) micRequestedViews.add(view);
+      if (micRefusedReasons.has(source)) micRefusedReasons.set(view, micRefusedReasons.get(source));
       return true;
     }
 
@@ -1538,20 +1650,25 @@
     const micLabel = document.getElementById("hl-mic-state");
     let micCapture = null;
     let micChecked = false;
+    let preMicView = null;
     function refreshMicField(keepDraft = false) {
-      // A saved opt-in is not evidence that this window is sending audio.
       const state = inputPrefs.mic ? micCapture?.state ?? "waiting" : "off";
       const edited = keepDraft && !popover.hidden && micField.checked !== micChecked;
-      const waiting = state === "waiting" || state === "pending";
-      micChecked = waiting || state === "live";
+      micChecked = Boolean(inputPrefs.mic);
+      micField.indeterminate = false;
       if (!edited) {
-        micField.indeterminate = waiting;
         micField.checked = micChecked;
       }
-      micLabel.textContent = ({
-        waiting: "麦克风待连接", pending: "麦克风开启中", live: "麦克风透传中",
-        denied: "麦克风未授权", error: "麦克风不可用", muted: "麦克风已静音"
-      })[state] || "麦克风透传";
+      micLabel.textContent = state === "error"
+        ? (micCapture?.reason || "被控端缺少虚拟声卡（如 VB-CABLE）")
+        : ({
+          off: "麦克风透传（已关闭）",
+          waiting: "麦克风待连接",
+          pending: "麦克风开启中",
+          live: "麦克风已连接",
+          denied: "麦克风未授权",
+          muted: "麦克风已静音"
+        })[state] || "麦克风透传";
     }
     function micUplink(app, view) {
       return view?._mic ?? view?._micUplink ?? app?._micUplink;
@@ -1568,19 +1685,33 @@
       capture.state = state;
       refreshMicField(true);
       if (state === "denied") showToast("麦克风权限被拒绝，请允许访问后重试");
-      if (state === "error") showToast("麦克风透传失败，请检查设备和被控端支持");
+      if (state === "error") {
+        showToast(capture.reason
+          ? "麦克风透传失败：" + capture.reason
+          : "麦克风透传失败，请检查设备和被控端支持");
+      }
     }
     async function syncMicCapture(app, view) {
       if (!inputPrefs.mic || closingSent || view._standby) return;
       const mic = micUplink(app, view);
-      // Enabling the preference cannot add an uplink to an already negotiated view.
-      if (!mic && !micCapture && view === activeViewRef) return;
+      // A pre-existing view started before mic opt-in cannot add an uplink until relaunch finishes.
+      if (!mic && (view === preMicView || app?._relaunching || app?._standbyLaunching)) return;
       if (micCapture?.view === view && micCapture.mic === mic) {
         // Respect later mutes from Moonlight's own shortcut. Never re-open on every tick.
         if (micCapture.state !== "pending" && mic?.state && mic.state !== micCapture.observed) {
           setMicState(micCapture, mic.state);
         }
         return;
+      }
+      if (!mic) {
+        const refusedWhy = micRefusedReasons.get(view) || view._micWhy || app?._lastMicWhy;
+        const reason = refusedWhy
+          ? String(refusedWhy)
+          : (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)
+            ? "当前窗口不支持麦克风采集"
+            : "被控端缺少虚拟声卡（如 VB-CABLE）或未授权";
+        const capture = micCapture = { view, mic: null, state: "error", reason };
+        return setMicState(capture, "error");
       }
       const capture = micCapture = { view, mic, state: "pending" };
       // A promoted standby may already be opening its inherited live microphone.
@@ -1617,6 +1748,7 @@
       if (previous.mic !== inputPrefs.mic) {
         changed.mic = inputPrefs.mic;
         micCapture = null;
+        preMicView = inputPrefs.mic ? (app?.streamView || null) : null;
         if (!inputPrefs.mic) {
           muteMic(micUplink(app, app?.streamView));
           muteMic(micUplink(null, app?._standbyView));
@@ -1731,6 +1863,7 @@
     const ime = document.getElementById("hl-ime");
     const imeButton = document.getElementById("hl-cap-ime");
     function toggleIme(open) {
+      if (isMac) return;
       closePopover();
       imeBar.hidden = !open;
       imeButton.setAttribute("aria-pressed", String(open));
@@ -1869,15 +2002,15 @@
       }
       return sendPng(png, view);
     }, true);
-    document.getElementById("hl-image-send").onclick = async () => {
+    async function sendClipboardImage() {
       closePopover();
       try {
         const items = await navigator.clipboard.read();
         const item = items.find(entry => entry.types.includes("image/png"));
         await sendPng(await item?.getType("image/png"));
       } catch (_) { showToast("无法读取图片，请在画面中粘贴"); }
-    };
-    document.getElementById("hl-image-read").onclick = async () => {
+    }
+    async function readClipboardImage() {
       closePopover();
       try {
         // Start the write within the click gesture, including on WebKit.
@@ -1885,19 +2018,59 @@
         await navigator.clipboard.write([image]);
         showToast("已取回被控端图片");
       } catch (_) { showToast("无法取回被控端图片"); }
-    };
+    }
+    document.getElementById("hl-image-send").onclick = sendClipboardImage;
+    document.getElementById("hl-image-read").onclick = readClipboardImage;
+    document.getElementById("hl-clip-img-send").onclick = sendClipboardImage;
+    document.getElementById("hl-clip-img-read").onclick = readClipboardImage;
 
-    document.getElementById("hl-cap-clip").onclick = async () => {
+    function updateClipMeta() {
+      if (!clipMeta) return;
+      const len = clipText.value.length;
+      clipMeta.textContent = len > 0 ? len + " 字符" : "空";
+    }
+    clipText.oninput = updateClipMeta;
+    let clipReadSeq = 0;
+    async function refreshClipboardPreview() {
+      const seq = ++clipReadSeq;
+      if (clipMeta) clipMeta.textContent = "读取中…";
+      const result = await postWindowAction("read_clipboard");
+      if (seq !== clipReadSeq || closingSent) return false;
+      if (!result?.ok) {
+        if (clipMeta) clipMeta.textContent = "读取失败";
+        showToast("读取本地剪贴板失败");
+        return false;
+      }
+      clipText.value = result.text || "";
+      updateClipMeta();
+      return true;
+    }
+    async function openClipboardPopover(toggle = false) {
+      if (applyButton.disabled) return;
+      if (toggle && !clipPopover.hidden) return closePopover();
+      closePopover();
+      clipPopover.hidden = false;
+      zone.classList.add("is-pinned");
+      clipButton.setAttribute("aria-expanded", "true");
+      clipText.focus();
+      await refreshClipboardPreview();
+    }
+    clipButton.onclick = () => openClipboardPopover(true);
+    document.getElementById("hl-clip-refresh").onclick = () => refreshClipboardPreview();
+    document.getElementById("hl-clip-cancel").onclick = () => closePopover();
+    document.getElementById("hl-clip-send").onclick = () => {
       const sv = window.__HOMELOOK_APP__?.streamView;
       if (!sv?._clipboardEnabled || typeof sv.webrtc?.send !== "function") {
         return showToast("当前连接未启用剪贴板");
       }
-      const result = await postWindowAction("read_clipboard");
-      if (!result?.ok) return showToast("读取本地剪贴板失败");
-      if (!result.text) return showToast("本地剪贴板没有文本");
+      const text = clipText.value;
+      if (!text) return showToast("本地剪贴板没有文本");
       if (sv !== window.__HOMELOOK_APP__?.streamView) return;
-      sv.webrtc.send({ type: "clipboardpaste", text: result.text, injectCtrl: true });
+      sv.webrtc.send({ type: "clipboardpaste", text, injectCtrl: true });
+      closePopover();
       sv._refocusCapture?.();
+      focusMacKeyField();
+      showToast("已粘贴到远程");
     };
 
     document.getElementById("hl-cap-sound").onclick = () => {
@@ -2096,6 +2269,12 @@
             if (keys.hidden) keysButton.onclick?.();
           }
           break;
+        case "clipboard":
+          if (!applyButton.disabled) {
+            setBarOpen(true);
+            void openClipboardPopover(false);
+          }
+          break;
         case "privacy":
           if (!privacyButton.hidden) privacyButton.onclick?.();
           break;
@@ -2109,7 +2288,7 @@
           miniButton.onclick?.();
           break;
         case "ime":
-          imeButton.onclick?.();
+          if (!isMac) imeButton.onclick?.();
           break;
         case "stats":
           document.getElementById("hl-cap-stats")?.onclick?.();
@@ -2178,25 +2357,50 @@
     let reportingFrame = false;
     let connectedView = null;
     let mutedSince = 0;
+    let mutedPackets = -1;
+    const iceDisconnectedAt = new WeakMap();
     function dropLevel(view, now) {
       const transport = view?.webrtc;
       const pc = transport?.pc ?? view?.pc;
       const usesSocket = !pc || transport?._wssMode || transport?._wsFallback;
       if (transport?.ws?.readyState >= 2 || (usesSocket && transport?.signalingWs?.readyState >= 2)) return 2;
       if (view?.connected === false && (view._everConnected || connectedView === view)) return pc ? 1 : 2;
-      const broken = state => ["failed", "disconnected", "closed"].includes(state);
-      if (broken(pc?.connectionState) || broken(pc?.iceConnectionState)) return 1;
+      const hardBroken = state => state === "failed" || state === "closed";
+      if (hardBroken(pc?.connectionState) || hardBroken(pc?.iceConnectionState)) return 1;
+      const iceDisc = pc?.connectionState === "disconnected" || pc?.iceConnectionState === "disconnected";
+      if (iceDisc) {
+        let since = iceDisconnectedAt.get(view);
+        if (!since) {
+          since = now;
+          iceDisconnectedAt.set(view, since);
+        }
+        if (now - since >= 6000) return 1;
+      } else if (!pc || pc.connectionState === "connected" || pc.connectionState === "completed"
+          || pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        iceDisconnectedAt.delete(view);
+      }
       const isMediaTransport = view?._transport === "webrtc-media"
         || (typeof view?._transport === "string" && view._transport.startsWith("webrtc-media"));
       if (isMediaTransport) {
         const track = view?.videoEl?.srcObject?.getVideoTracks?.()[0]
           ?? pc?.getReceivers?.().find(receiver => receiver.track?.kind === "video")?.track;
         if (view?.videoEl?.ended || track?.readyState === "ended") return 1;
-        if (!track?.muted || view !== activeViewRef) mutedSince = 0;
-        else if (!mutedSince) mutedSince = now;
-        return mutedSince && now - mutedSince >= 3000 ? 1 : 0;
+        const packets = sampleView === view ? (mediaStats?.previous?.packetsReceived ?? -1) : -1;
+        if (!track?.muted || view !== activeViewRef) {
+          mutedSince = 0;
+          mutedPackets = -1;
+        } else if (pc?.iceConnectionState === "connected" && track?.readyState !== "ended"
+            && packets >= 0 && mutedPackets >= 0 && packets > mutedPackets) {
+          mutedSince = now;
+          mutedPackets = packets;
+        } else if (!mutedSince) {
+          mutedSince = now;
+          mutedPackets = packets;
+        }
+        return mutedSince && now - mutedSince >= 10000 ? 1 : 0;
       }
       mutedSince = 0;
+      mutedPackets = -1;
       if ((view?._everConnected || connectedView === view)
           && transport?.dataChannels?.video?.readyState === "closed") {
         return 1;
@@ -2443,10 +2647,12 @@
         && (view !== ignoredView || (!reconnect && startedViewEpoch === launchEpoch))
         && (!reconnect || (attemptCurrent(attempt) && attempt.launched && viewAttempts.get(view) === attempt.id))
         && !app._relaunching;
+      const wasLive = hasLiveFrame;
       hasLiveFrame = hasRenderedFrame(eligible ? view : null);
       refreshStreamStatusBadge(app);
       settleApply(app, view);
       if (hasLiveFrame) {
+        if (!wasLive) focusMacKeyField();
         if (reconnect) finishReconnect();
         if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
         void syncMicCapture(app, view);

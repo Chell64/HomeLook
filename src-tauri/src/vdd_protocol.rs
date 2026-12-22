@@ -7,6 +7,7 @@ use std::fmt::Write;
 pub const VDD_SERVICE_NAME: &str = "HomeLookVddService";
 pub const VDD_PIPE_NAME: &str = r"\\.\pipe\HomeLookVddService";
 pub const VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+pub const VDD_CCD_BACKUP_PATH: &str = r"C:\VirtualDisplayDriver\.homelook_ccd_backup.json";
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 25;
 
 pub const VDD_DISABLE_WAIT_SECS: u64 = 6;
@@ -96,6 +97,10 @@ pub enum VddRequest {
     Release {
         lease_id: String,
     },
+    SetPhysicalExcluded {
+        lease_id: String,
+        excluded: bool,
+    },
     CleanupOrphaned,
     Shutdown,
 }
@@ -110,6 +115,8 @@ pub struct VddStatus {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
+    #[serde(default)]
+    pub physical_excluded: bool,
     pub last_error: Option<String>,
 }
 
@@ -199,6 +206,8 @@ mod tests {
                 "width": 1920, "height": 1080, "refresh_hz": 60, "ttl_secs": 25}),
             json!({"op": "heartbeat", "lease_id": "demo", "owner_pid": 42, "ttl_secs": 25}),
             json!({"op": "release", "lease_id": "demo"}),
+            json!({"op": "set_physical_excluded", "lease_id": "demo", "excluded": true}),
+            json!({"op": "set_physical_excluded", "lease_id": "demo", "excluded": false}),
             json!({"op": "cleanup_orphaned"}),
             json!({"op": "shutdown"}),
         ];
@@ -221,6 +230,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
+                physical_excluded: true,
                 last_error: None,
             },
             error: None,
@@ -231,5 +241,13 @@ mod tests {
             serde_json::from_str::<VddResponse>(&line).unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn status_defaults_physical_excluded_when_absent_from_legacy_wire() {
+        let raw = r#"{"service_running":true,"mttvdd_installed":true,"virtual_active":true,"active_lease_id":"demo","owner_pid":42,"width":1920,"height":1080,"refresh_hz":60,"last_error":null}"#;
+        let status: VddStatus = serde_json::from_str(raw).unwrap();
+        assert!(!status.physical_excluded);
+        assert!(status.virtual_active);
     }
 }

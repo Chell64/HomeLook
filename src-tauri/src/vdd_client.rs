@@ -7,7 +7,7 @@ pub fn is_supported() -> bool {
 
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use self::windows::{acquire, heartbeat, release, status};
+pub use self::windows::{acquire, heartbeat, release, set_physical_excluded, status};
 #[cfg(windows)]
 pub use self::windows::{
     ensure_moonlight_worker_started, ensure_service_started, stop_moonlight_worker_service,
@@ -62,6 +62,11 @@ pub fn heartbeat(_lease_id: String, _owner_pid: u32, _ttl_secs: u64) -> Result<V
 #[cfg(not(windows))]
 pub fn release(_lease_id: String) -> Result<VddStatus, String> {
     Ok(VddStatus::default())
+}
+
+#[cfg(not(windows))]
+pub fn set_physical_excluded(_lease_id: String, _excluded: bool) -> Result<VddStatus, String> {
+    Err("不支持虚拟显示器服务".into())
 }
 
 #[cfg(windows)]
@@ -318,6 +323,13 @@ mod windows {
 
     pub fn release(lease_id: String) -> Result<VddStatus, String> {
         rpc(VddRequest::Release { lease_id }, RELEASE_TIMEOUT)
+    }
+
+    pub fn set_physical_excluded(lease_id: String, excluded: bool) -> Result<VddStatus, String> {
+        rpc(
+            VddRequest::SetPhysicalExcluded { lease_id, excluded },
+            RELEASE_TIMEOUT,
+        )
     }
 
     fn rpc(request: VddRequest, timeout: Duration) -> Result<VddStatus, String> {

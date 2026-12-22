@@ -1986,20 +1986,27 @@ mod windows {
         mode.width = width;
         mode.height = height;
         mode.frequency = refresh_hz;
-        let code = unsafe {
-            ChangeDisplaySettingsExW(
-                name.as_ptr(),
-                &mut mode,
-                null_mut(),
-                CDS_UPDATEREGISTRY,
-                null_mut(),
-            )
-        };
+        // Prefer dynamic mode change (flags=0) without writing permanent registry state,
+        // and retry briefly if DWM is still completing MTT1337 arrival.
+        let mut code = -1;
+        for attempt in 0..3 {
+            code = unsafe {
+                ChangeDisplaySettingsExW(name.as_ptr(), &mut mode, null_mut(), 0, null_mut())
+            };
+            if code == 0 {
+                return (DISPLAY_ACTIVE, String::new());
+            }
+            if attempt < 2 && code == -1 {
+                thread::sleep(Duration::from_millis(250));
+            } else {
+                break;
+            }
+        }
         match code {
             0 => (DISPLAY_ACTIVE, String::new()),
-            DISP_CHANGE_BADMODE => (
+            DISP_CHANGE_BADMODE | -1 => (
                 DISPLAY_ACTIVE,
-                format!("mode {width}x{height}@{refresh_hz} unsupported (DISP_CHANGE_BADMODE), keeping active virtual display mode"),
+                format!("mode {width}x{height}@{refresh_hz} returned {code}, keeping active virtual display mode"),
             ),
             1 => (10, String::new()),
             -6..=-1 => ((11 - code) as u32, String::new()),

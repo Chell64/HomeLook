@@ -153,6 +153,12 @@ ${Using:StrFunc} UnStrStr
   Pop $1
   Pop $0
 
+  ; Pre-provision MttVDD config directory, VDDPATH registry value, and LOCAL SERVICE ACL under the single installer UAC
+  CreateDirectory "C:\VirtualDisplayDriver"
+  WriteRegStr HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver" "VDDPATH" "C:\VirtualDisplayDriver"
+  nsExec::Exec 'icacls "C:\VirtualDisplayDriver" /grant "*S-1-5-19:(OI)(CI)M"'
+  Pop $0
+
   ; Install MoonlightWeb silently to register signed virtual display & HID drivers under one UAC prompt
   IfFileExists "$INSTDIR\resources\bin\moonlightweb\MoonlightWeb-installer.exe" 0 hl_post_mw_done
     ExecWait '"$INSTDIR\resources\bin\moonlightweb\MoonlightWeb-installer.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART'

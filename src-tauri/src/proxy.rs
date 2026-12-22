@@ -1039,6 +1039,8 @@ pub async fn connect_to_remote(
                 return Err(error);
             }
         };
+        #[cfg(windows)]
+        attach_windows_remote_menu(app, &win);
         let session_ref = Arc::clone(session_state);
         let device_ref = device_id.to_string();
         win.on_window_event(move |event| {
@@ -1804,6 +1806,56 @@ fn encode_uri_component(value: &str) -> String {
     encoded
 }
 
+#[cfg(windows)]
+fn attach_windows_remote_menu(app: &AppHandle, win: &WebviewWindow) {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    let Ok(remote_menu) = SubmenuBuilder::new(app, "远控")
+        .text("win_remote_stream_settings", "串流设置…")
+        .text("win_remote_keys", "快捷组合键…")
+        .text("win_remote_ime", "本地输入法栏")
+        .text("win_remote_stats", "性能统计")
+        .separator()
+        .text("win_remote_disconnect", "断开远控")
+        .build()
+    else {
+        return;
+    };
+    let Ok(display_menu) = SubmenuBuilder::new(app, "画面")
+        .text("win_remote_privacy", "隐私屏")
+        .text("win_remote_vdd", "虚拟屏")
+        .separator()
+        .text("win_remote_fullscreen", "切换全屏")
+        .text("win_remote_mini", "切换小窗")
+        .text("win_remote_toggle_bar", "显示/隐藏工具栏")
+        .build()
+    else {
+        return;
+    };
+    if let Ok(menu) = MenuBuilder::new(app)
+        .items(&[&remote_menu, &display_menu])
+        .build()
+    {
+        let _ = win.set_menu(menu);
+        let target = win.clone();
+        win.on_menu_event(move |_window, event| {
+            let action = match event.id().as_ref() {
+                "win_remote_toggle_bar" => "toggle_bar",
+                "win_remote_stream_settings" => "stream_settings",
+                "win_remote_keys" => "keys",
+                "win_remote_privacy" => "privacy",
+                "win_remote_vdd" => "vdd",
+                "win_remote_fullscreen" => "fullscreen",
+                "win_remote_mini" => "mini",
+                "win_remote_ime" => "ime",
+                "win_remote_stats" => "stats",
+                "win_remote_disconnect" => "disconnect",
+                _ => return,
+            };
+            let _ = target.eval(&format!("window.__HOMELOOK_MENU_ACTION__?.({action:?});"));
+        });
+    }
+}
+
 fn open_split_window(
     app: &AppHandle,
     meta: &SessionProxyMeta,
@@ -1824,6 +1876,8 @@ fn open_split_window(
         .initialization_script(&meta.init_script(&label, settings))
         .build()
         .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    attach_windows_remote_menu(app, &win);
     let state = Arc::downgrade(&meta.session_state);
     let generation = meta.generation;
     let device_id = meta.device_id.clone();

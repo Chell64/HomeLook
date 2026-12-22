@@ -2029,6 +2029,22 @@
     miniButton.onclick = () => toggleWindowMode("toggle_mini");
     fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
 
+    if (ctx.controllerOs === "windows") {
+      window.addEventListener("keydown", event => {
+        if (!event.ctrlKey || !event.altKey || !event.shiftKey || event.metaKey) return;
+        const code = event.code;
+        if (code === "KeyF") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          void toggleWindowMode("toggle_fullscreen");
+        } else if (code === "KeyM") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          window.__HOMELOOK_MENU_ACTION__?.("toggle_bar");
+        }
+      }, true);
+    }
+
     window.__HOMELOOK_MENU_ACTION__ = action => {
       switch (action) {
         case "toggle_bar":

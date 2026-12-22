@@ -148,7 +148,8 @@ html, body, #app, #main-content {
 .hl-capsule-handle:hover {
   background: rgba(255, 255, 255, 0.62);
 }
-body.hl-os-macos .hl-capsule-handle {
+body.hl-os-macos .hl-capsule-handle,
+body.hl-os-windows .hl-capsule-handle {
   display: none !important;
 }
 #homelook-capsule {

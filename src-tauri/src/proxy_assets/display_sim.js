@@ -1280,7 +1280,7 @@ async function checkStreamInput() {
   await el("hl-cap-lock").onclick();
   assert.deepEqual(sim.actions.at(-1), "lock_remote");
 
-  // Click-only capsule handle toggle + outside pointerdown closes + macOS menu action dispatch.
+  // Sticky toolbar toggle: outside pointerdown closes sub-popovers ONLY, never auto-hides the open toolbar.
   const zoneEl = el("homelook-capsule-zone");
   const handleEl = el("hl-cap-handle");
   assert.equal(zoneEl.classList.contains("is-open"), false);
@@ -1288,14 +1288,14 @@ async function checkStreamInput() {
   assert.equal(zoneEl.classList.contains("is-open"), true);
   assert.equal(handleEl.attributes.get("aria-expanded"), "true");
   sim.emit("pointerdown", { target: {} });
-  assert.equal(zoneEl.classList.contains("is-open"), false);
-  sim.window.__HOMELOOK_MENU_ACTION__("toggle_bar");
   assert.equal(zoneEl.classList.contains("is-open"), true);
   sim.window.__HOMELOOK_MENU_ACTION__("stream_settings");
   assert.equal(el("hl-stream-popover").hidden, false);
   assert.equal(zoneEl.classList.contains("is-pinned"), true);
   sim.emit("pointerdown", { target: {} });
   assert.equal(el("hl-stream-popover").hidden, true);
+  assert.equal(zoneEl.classList.contains("is-open"), true);
+  sim.window.__HOMELOOK_MENU_ACTION__("toggle_bar");
   assert.equal(zoneEl.classList.contains("is-open"), false);
 
   // Controller local IME on _keyField: swallow composing/229 keys and forward compositionend + IME punctuation via _sendTextInput.
@@ -2453,12 +2453,22 @@ async function checkLanIceMacImeAndHdrHint() {
   macImeView.handleKeyUp({ target: {}, key: "n", code: "KeyN", keyCode: 78, isComposing: false });
   assert.equal(macKeyFieldFocused, true);
   assert.deepEqual(macImeKeys, []);
-  // During active composition, Space/Backspace/Enter must stay local to macOS candidate bar.
-  macImeListeners.get("compositionstart")({});
+  // During active composition, Space/Backspace/Enter must stay local to macOS candidate bar
+  // and #hl-ime-preedit displays the live pinyin composition text until compositionend/blur.
+  const preeditEl = lanSim.elements.get("hl-ime-preedit");
+  assert.equal(preeditEl.hidden, true);
+  macImeListeners.get("compositionstart")({ data: "n" });
+  assert.equal(preeditEl.hidden, false);
+  assert.equal(preeditEl.textContent, "n");
+  macImeListeners.get("compositionupdate")({ data: "ni'hao" });
+  assert.equal(preeditEl.hidden, false);
+  assert.equal(preeditEl.textContent, "ni'hao");
   macImeView.handleKeyDown({ target: macKeyField, key: "Backspace", code: "Backspace", keyCode: 8 });
   macImeView.handleKeyDown({ target: macKeyField, key: " ", code: "Space", keyCode: 32 });
   assert.deepEqual(macImeKeys, []);
   macImeListeners.get("compositionend")({ data: "你好", stopImmediatePropagation() {} });
+  assert.equal(preeditEl.hidden, true);
+  assert.equal(preeditEl.textContent, "");
   assert.deepEqual(macImeTexts, ["你好"]);
   // Unmodified English letter 'a' arrives via insertText without raw keydown/keyup.
   macImeView.handleKeyDown({ target: macKeyField, key: "a", code: "KeyA", keyCode: 65 });
@@ -2471,6 +2481,69 @@ async function checkLanIceMacImeAndHdrHint() {
   macImeView.handleKeyDown({ target: macKeyField, key: " ", code: "Space", keyCode: 32 });
   macImeView.handleKeyDown({ target: macKeyField, key: "c", code: "KeyC", keyCode: 67, metaKey: true });
   assert.deepEqual(macImeKeys, [["down", "Enter"], ["down", " "], ["down", "c"]]);
+
+  // 7. MoonlightWeb 0.5+ owned virtual display (id 1000 with device.gpu populated once MTT1337 is active)
+  //    auto-upgrades active privacy curtain to hardware CCD exclusion (excludePhysical: true)
+  //    and restores physical displays (excludePhysical: false) before switching back on VDD exit.
+  const inactiveOwned = {
+    id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true,
+    device: { display: "virtual", key: "moonlightweb-virtual-display", model: "MoonlightWeb Virtual Display", owned: true }
+  };
+  const activeOwned = {
+    id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true,
+    device: { display: "virtual", gpu: "NVIDIA GeForce RTX 5070 Ti Laptop GPU", key: "moonlightweb-virtual-display", model: "MoonlightWeb Virtual Display", owned: true }
+  };
+  let ownedVddEnabled = false;
+  const ownedSwitches = [];
+  const ownedSim = setup({
+    context: {
+      virtualDisplayReady: true, defaultVirtualDisplay: true, defaultPrivacyMode: true, controllerOs: "macos"
+    },
+    appCards: [physical], hostCards: [physical], apps: [models[1], inactiveOwned],
+    onAction(req) {
+      if (req.action === "set_privacy_curtain") {
+        return { ok: true, enabled: req.enabled, curtainActive: req.enabled, privacyGen: 1, physicalExcluded: Boolean(req.enabled && req.excludePhysical) };
+      }
+      if (req.action.startsWith("vdd_enter:")) {
+        ownedVddEnabled = true;
+        return { ok: true, virtual_active: true };
+      }
+      if (req.action === "vdd_exit") {
+        ownedVddEnabled = false;
+        return { ok: true, virtual_active: false };
+      }
+    },
+    launch(app, id) {
+      app._lastStreamHost = { uuid: "moonlightweb-native-host" };
+      const list = ownedVddEnabled ? [models[1], activeOwned] : [models[1], inactiveOwned];
+      app._lastStreamApp = list.find(m => String(m.id) === id);
+      app._lastStreamingSettings = { stream_fps: 120 };
+      app._startStreamView({ _firstFrameRendered: true });
+    }
+  });
+  ownedSim.app._dualSupported = false;
+  ownedSim.app.hostListView._refreshApps = async uuid => {
+    const refreshed = { apps: ownedVddEnabled ? [models[1], activeOwned] : [models[1], inactiveOwned] };
+    ownedSim.app.hostListView.appsByHost[uuid] = refreshed;
+    return refreshed;
+  };
+  ownedSim.app._relaunchTransport = function() {
+    ownedSwitches.push(this._lastStreamApp.id);
+    this._startStreamView({ _firstFrameRendered: true });
+  };
+  await ownedSim.runTo(2500);
+  assert.deepEqual(ownedSwitches, [1000]);
+  const privacyReqs = ownedSim.requests.filter(r => r.action === "set_privacy_curtain");
+  // First privacy request before VDD is software curtain (excludePhysical: false);
+  // second automatically upgrades to hardware CCD blackout (excludePhysical: true) once VDD activates!
+  assert.equal(privacyReqs[0].excludePhysical, false);
+  assert.equal(privacyReqs.at(-1).excludePhysical, true);
+  // Exiting VDD while hardware privacy blackout is active must downgrade to excludePhysical: false BEFORE switching back to display 1.
+  await ownedSim.elements.get("hl-cap-vdd").onclick();
+  await ownedSim.runTo(4000);
+  assert.deepEqual(ownedSwitches, [1000, 1]);
+  const afterExitPrivacy = ownedSim.requests.filter(r => r.action === "set_privacy_curtain");
+  assert.equal(afterExitPrivacy.at(-1).excludePhysical, false);
 }
 
 let simulationCompleted = false;

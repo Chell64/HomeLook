@@ -2371,7 +2371,6 @@ mod windows {
         pub const REG_MULTI_SZ: u32 = 7;
         pub const DISPLAY_DEVICE_ACTIVE: u32 = 1;
         pub const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
-        pub const CDS_UPDATEREGISTRY: u32 = 1;
         pub const DM_PELSWIDTH: u32 = 0x0008_0000;
         pub const DM_PELSHEIGHT: u32 = 0x0010_0000;
         pub const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;

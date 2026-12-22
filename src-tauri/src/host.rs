@@ -5641,6 +5641,31 @@ async fn serve_host_action(
                         );
                         return Ok(host_action_payload(false, status));
                     }
+                    if physical_excluded {
+                        if let Some(lease_id) = mgr.vdd_lease_id.clone() {
+                            let restored = tokio::task::spawn_blocking(move || {
+                                crate::vdd_client::set_physical_excluded(lease_id, false)
+                            })
+                            .await
+                            .map_err(|error| error.to_string())
+                            .and_then(|res| res);
+                            match restored {
+                                Ok(status) if !status.physical_excluded => {
+                                    crate::native_ui::set_physical_exclusion_state(false, false);
+                                }
+                                Ok(_) => {
+                                    eprintln!("切回物理屏时恢复物理显示器失败: 服务仍报告处于断开状态");
+                                    return Err("503 Service Unavailable");
+                                }
+                                Err(error) => {
+                                    eprintln!("切回物理屏时恢复物理显示器失败: {error}");
+                                    return Err("503 Service Unavailable");
+                                }
+                            }
+                        } else {
+                            crate::native_ui::set_physical_exclusion_state(false, false);
+                        }
+                    }
                 }
                 (false, privacy_action)
             }

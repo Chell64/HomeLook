@@ -170,8 +170,17 @@
   }
 
   function isMttVirtualDisplay(app, card, model = findAppModel(app, card?.id)) {
-    return Boolean(card?.virtual && card.id !== "1000"
-      && vddNamePattern.test(displayNameText(model, card.label)));
+    if (!card?.virtual) return false;
+    if (card.id === "1000") {
+      // MoonlightWeb 0.5+ maps Root\MttVDD exclusively to id 1000 ("moonlightweb-virtual-display")
+      // and populates device.gpu only while MTT1337 is actually active on a GPU.
+      return Boolean(
+        model?.device?.key === "moonlightweb-virtual-display"
+        && typeof model?.device?.gpu === "string"
+        && model.device.gpu.trim()
+      );
+    }
+    return vddNamePattern.test(displayNameText(model, card.label));
   }
 
   function isTransientLaunchFailure(detail) {
@@ -376,6 +385,7 @@
     inputLayer.id = "hl-input-layer";
     inputLayer.innerHTML = `
       <div id="hl-drop" hidden>松开发送到被控端下载目录</div>
+      <div id="hl-ime-preedit" hidden aria-live="polite"></div>
       <div id="hl-ime-bar" hidden>
         <input id="hl-ime" type="text" aria-label="本地输入法" placeholder="本地输入，回车发送" autocomplete="off" spellcheck="false">
         <button type="button" class="hl-cap-btn" id="hl-ime-close" aria-label="关闭输入法栏">×</button>
@@ -490,8 +500,10 @@
       mergeStored(streamKey, { others_off: false });
       if (app?._lastStreamingSettings) app._lastStreamingSettings.others_off = false;
     }
-    function updatePrivacyMode(enabled, privacyGen = 0) {
+    let physicalExcludedActive = false;
+    function updatePrivacyMode(enabled, privacyGen = 0, physicalExcluded = false) {
       privacyModeActive = enabled;
+      physicalExcludedActive = enabled && Boolean(physicalExcluded);
       privacyCoverageUnverified = false;
       nullCurtainPolls = 0;
       activePrivacyGen = enabled ? privacyGen : 0;
@@ -505,11 +517,13 @@
       if (app?._lastStreamApp && isAppModelVirtual(app._lastStreamApp)) return true;
       return false;
     }
-    async function setPrivacyCurtain(app, enabled, current = () => !closingSent) {
+    async function setPrivacyCurtain(app, enabled, current = () => !closingSent, excludeOverride = null) {
       const seq = ++clientPrivacySeq;
       privacyChanging = true;
-      if (enabled) playCrtTransition();
-      const excludePhysical = enabled && isStreamingVirtualDisplay(app);
+      if (enabled && !privacyModeActive) playCrtTransition();
+      const excludePhysical = enabled && (typeof excludeOverride === "boolean"
+        ? excludeOverride
+        : isStreamingVirtualDisplay(app));
       const res = await postWindowAction("set_privacy_curtain", enabled ? {
         enabled: true, excludePhysical
       } : {
@@ -521,7 +535,7 @@
         showToast(enabled ? "无法开启隐私屏" : "无法关闭隐私屏");
         return false;
       }
-      updatePrivacyMode(enabled, res.privacyGen);
+      updatePrivacyMode(enabled, res.privacyGen, res.physicalExcluded === true);
       syncOthersOff(app);
       return true;
     }
@@ -876,6 +890,7 @@
       zone.classList.add("is-pinned");
       keysButton.setAttribute("aria-expanded", "true");
     };
+    const imePreedit = document.getElementById("hl-ime-preedit");
     let lastPointerX = Math.round((window.innerWidth || 1280) / 2);
     let lastPointerY = Math.round((window.innerHeight || 800) / 2);
     function positionKeyField(kf) {
@@ -885,23 +900,41 @@
       kf.style.left = Math.max(8, Math.min(w - 24, Math.round(lastPointerX))) + "px";
       kf.style.top = Math.max(8, Math.min(h - 28, Math.round(lastPointerY))) + "px";
     }
+    function positionImePreedit() {
+      if (!imePreedit?.style) return;
+      const w = window.innerWidth || 1280;
+      const h = window.innerHeight || 800;
+      imePreedit.style.left = Math.max(8, Math.min(w - 180, Math.round(lastPointerX))) + "px";
+      imePreedit.style.top = Math.max(8, Math.min(h - 36, Math.round(lastPointerY) - 34)) + "px";
+    }
+    function updateImePreedit(text) {
+      if (!imePreedit) return;
+      const value = typeof text === "string" ? text : "";
+      if (!value) {
+        imePreedit.textContent = "";
+        imePreedit.hidden = true;
+        return;
+      }
+      positionImePreedit();
+      imePreedit.textContent = value;
+      imePreedit.hidden = false;
+    }
     window.addEventListener("pointerdown", event => {
       if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
         positionKeyField(window.__HOMELOOK_APP__?.streamView?._keyField);
+        if (imePreedit && !imePreedit.hidden) positionImePreedit();
       }
       if (zone.contains?.(event.target)) return;
       if (!keys.hidden || !popover.hidden || !clipPopover.hidden) closePopover();
-      if (zone.classList.contains("is-open")) setBarOpen(false);
     }, true);
     window.addEventListener("keydown", event => {
       if (event.key !== "Escape" || applyButton.disabled) return;
-      if (!popover.hidden || !keys.hidden || !clipPopover.hidden) return;
-      if (zone.classList.contains("is-open")) {
+      if (!popover.hidden || !keys.hidden || !clipPopover.hidden) {
         event.preventDefault?.();
         event.stopPropagation?.();
-        setBarOpen(false);
+        closePopover();
       }
     }, true);
     let hdrProbeSeq = 0;
@@ -1503,6 +1536,7 @@
       if (!needsExit) return;
       vddCleanup = postWindowAction("vdd_exit", {}, true).then(result => {
         if (result?.ok === true) {
+          physicalExcludedActive = false;
           setVddState("off");
         } else {
           setVddState("active");
@@ -1583,9 +1617,23 @@
       if (vddState !== "active" || closingSent) return;
       if (!cachedDisplays[currentDisplayIdx]?.virtual) return releaseVirtualDisplay();
       setVddState("exiting");
-      vddTransition = {};
-      if (!restorePhysicalDisplay(app)) return releaseVirtualDisplay();
-      vddTransition.timeout = setTimeout(releaseVirtualDisplay, connectTimeout);
+      const transition = vddTransition = {};
+      const finishRestore = () => {
+        if (vddTransition !== transition) return;
+        if (!restorePhysicalDisplay(app)) return releaseVirtualDisplay();
+        vddTransition.timeout = setTimeout(releaseVirtualDisplay, connectTimeout);
+      };
+      if (physicalExcludedActive) {
+        return (async () => {
+          if (privacyModeActive && !privacyChanging) {
+            await setPrivacyCurtain(app, true, () => !closingSent && vddTransition === transition, false);
+          }
+          if (vddTransition !== transition) return;
+          try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          finishRestore();
+        })();
+      }
+      return finishRestore();
     }
 
     function disconnectVirtualDisplay() {
@@ -1887,15 +1935,25 @@
       if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
         imeKeyFields.add(keyField);
         positionKeyField(keyField);
-        keyField.addEventListener("compositionstart", () => {
-          if (!view._gamingMode) composingViews.add(view);
+        keyField.addEventListener("compositionstart", event => {
+          if (!view._gamingMode) {
+            composingViews.add(view);
+            if (event?.data) updateImePreedit(event.data);
+          }
+        }, true);
+        keyField.addEventListener("compositionupdate", event => {
+          if (view._gamingMode) return updateImePreedit("");
+          composingViews.add(view);
+          updateImePreedit(event?.data || keyField.value || "");
         }, true);
         keyField.addEventListener("blur", () => {
           composingViews.delete(view);
           swallowedSet(view).clear();
+          updateImePreedit("");
         }, true);
         keyField.addEventListener("compositionend", event => {
           composingViews.delete(view);
+          updateImePreedit("");
           const deadConsumed = deadConsumedViews.get(view) === true;
           deadConsumedViews.delete(view);
           imeKeyPendingViews.delete(view);
@@ -1908,7 +1966,12 @@
           setTimeout(() => { keyField.value = ""; }, 0);
         }, true);
         keyField.addEventListener("input", event => {
-          if (view._gamingMode || event.isComposing || composingViews.has(view) || !event.data) return;
+          if (view._gamingMode) return updateImePreedit("");
+          if (event.isComposing || composingViews.has(view)) {
+            updateImePreedit(keyField.value || event.data || "");
+            return;
+          }
+          if (!event.data) return;
           if (event.inputType !== "insertText" && event.inputType !== "insertFromComposition") return;
           if ((!imeKeyPendingViews.get(view) && !isMac) || imeJustComposedViews.get(view) === event.data) return;
           if (typeof view._sendTextInput !== "function") return;
@@ -2741,6 +2804,9 @@
             clearTimeout(vddTransition.timeout);
             vddTransition = null;
             setVddState("active");
+            if (privacyModeActive && !privacyChanging) {
+              void setPrivacyCurtain(app, true);
+            }
           } else if (vddState === "exiting") {
             void releaseVirtualDisplay();
           }

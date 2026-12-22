@@ -2149,6 +2149,7 @@ async fn handle_window_control_action(
             let mut curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
             let mut curtain_desired = data.as_ref().and_then(|v| v["curtain_desired"].as_bool());
             let mut confirmed_gen = data.as_ref().and_then(|v| v["privacy_gen"].as_u64()).unwrap_or(0);
+            let mut physical_excluded = false;
             let ok = curtain_active == Some(enabled) && (enabled || curtain_desired != Some(true));
             if ok && enabled && exclude_physical && confirmed_gen > 0 {
                 let exclude_action = format!("privacy_exclude_physical:{confirmed_gen}");
@@ -2164,6 +2165,7 @@ async fn handle_window_control_action(
                     if let Some(gen) = ex_data["privacy_gen"].as_u64().filter(|&g| g > 0) {
                         confirmed_gen = gen;
                     }
+                    physical_excluded = ex_data["backup_ready"].as_bool() == Some(true);
                 }
             }
             if ok {
@@ -2181,6 +2183,7 @@ async fn handle_window_control_action(
                 "curtainActive": curtain_active.unwrap_or(false),
                 "curtainDesired": curtain_desired,
                 "privacyGen": confirmed_gen,
+                "physicalExcluded": physical_excluded,
             })
         }
         "save_stream_settings" => {

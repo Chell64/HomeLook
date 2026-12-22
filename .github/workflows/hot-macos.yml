@@ -1,0 +1,143 @@
+name: Hot Update (macOS App Only)
+
+on:
+  workflow_dispatch:
+
+env:
+  EASYTIER_VERSION: v2.6.4
+  MOONLIGHTWEB_VERSION: 0.5.0
+
+jobs:
+  hot-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@2
+
+      - name: Cache upstream macOS binaries
+        id: cache-up-mac
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/bin
+          key: upstream-mac-${{ env.EASYTIER_VERSION }}-${{ env.MOONLIGHTWEB_VERSION }}-v2
+
+      - name: Fetch EasyTier and MoonlightWeb (macOS arm64)
+        if: steps.cache-up-mac.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p src-tauri/resources/bin/easytier src-tauri/resources/bin/moonlightweb
+
+          curl -fsSL --retry 4 "https://github.com/EasyTier/EasyTier/releases/download/${{ env.EASYTIER_VERSION }}/easytier-macos-aarch64-${{ env.EASYTIER_VERSION }}.zip" -o "$RUNNER_TEMP/easytier-mac.zip"
+          mkdir -p "$RUNNER_TEMP/et-mac"
+          unzip -q -o "$RUNNER_TEMP/easytier-mac.zip" -d "$RUNNER_TEMP/et-mac"
+          for binary in easytier-core easytier-cli; do
+            source=$(find "$RUNNER_TEMP/et-mac" -type f -name "$binary" -print)
+            install -m 755 "$source" "src-tauri/resources/bin/easytier/$binary"
+          done
+
+          curl -fsSL --retry 4 "https://github.com/linckosz/moonlight-web/releases/download/v${{ env.MOONLIGHTWEB_VERSION }}/moonlightweb-${{ env.MOONLIGHTWEB_VERSION }}-macos-arm64.pkg" -o "$RUNNER_TEMP/moonlightweb.pkg"
+          rm -rf "$RUNNER_TEMP/mw-pkg"
+          pkgutil --expand-full "$RUNNER_TEMP/moonlightweb.pkg" "$RUNNER_TEMP/mw-pkg"
+          MW_APP=$(find "$RUNNER_TEMP/mw-pkg" -maxdepth 5 -name "MoonlightWeb.app" -type d -prune -print)
+          ditto "$MW_APP" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app"
+          /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/Info.plist"
+          chmod -R +x "src-tauri/resources/bin/moonlightweb/MoonlightWeb.app/Contents/MacOS"
+
+      - name: Build macOS App bundle
+        run: cargo tauri build --target aarch64-apple-darwin --bundles app
+
+      - name: Restore nested app, sign and archive HomeLook.app
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          BUNDLE_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle"
+          APP_PATH="$BUNDLE_DIR/macos/HomeLook.app"
+          BIN_DIR="$APP_PATH/Contents/Resources/resources/bin"
+          MW_SOURCE="src-tauri/resources/bin/moonlightweb/MoonlightWeb.app"
+          MW_DEST="$BIN_DIR/moonlightweb/MoonlightWeb.app"
+
+          rm -rf "$MW_DEST"
+          mkdir -p "$BIN_DIR/moonlightweb"
+          ditto "$MW_SOURCE" "$MW_DEST"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          STAGING_DIR=$(mktemp -d "$RUNNER_TEMP/homelook-hot.XXXXXX")
+          CERT_P12="$STAGING_DIR/cert.p12"
+          cleanup() {
+            if [[ -f "$KEYCHAIN_PATH" ]]; then
+              security delete-keychain "$KEYCHAIN_PATH" || true
+            fi
+            rm -rf "$STAGING_DIR"
+          }
+          trap cleanup EXIT
+
+          SIGN_IDENTITY="-"
+          SIGN_ARGS=(--force)
+          if [[ -n "$MACOS_CERT_P12_BASE64" ]]; then
+            MACOS_CERT_PASSWORD=$(printf '%s' "$MACOS_CERT_PASSWORD" | tr -d '\r\n')
+            (umask 077; CERT_P12="$CERT_P12" python3 -c 'import base64, os, pathlib, re; pathlib.Path(os.environ["CERT_P12"]).write_bytes(base64.b64decode(re.sub(r"\s+", "", os.environ["MACOS_CERT_P12_BASE64"])))')
+            KEYCHAIN_PASSWORD=$(openssl rand -hex 32)
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERT_P12" -k "$KEYCHAIN_PATH" -P "$MACOS_CERT_PASSWORD" -A -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            KEYCHAINS=("$KEYCHAIN_PATH")
+            while IFS= read -r keychain; do
+              KEYCHAINS+=("$keychain")
+            done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"|"$//g')
+            security list-keychains -d user -s "${KEYCHAINS[@]}"
+            SIGN_IDENTITY="HomeLook Self-Signed Code Signing"
+            SIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+          fi
+          SIGN_ARGS+=(--sign "$SIGN_IDENTITY")
+
+          xattr -cr "$APP_PATH"
+          codesign "${SIGN_ARGS[@]}" --deep "$MW_DEST"
+          codesign --verify --deep --strict "$MW_DEST"
+          for binary in easytier-core easytier-cli; do
+            codesign "${SIGN_ARGS[@]}" "$BIN_DIR/easytier/$binary"
+            codesign --verify --deep --strict "$BIN_DIR/easytier/$binary"
+          done
+          codesign "${SIGN_ARGS[@]}" --deep "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+          mkdir -p "$BUNDLE_DIR/hot"
+          tar -czf "$BUNDLE_DIR/hot/HomeLook.app.tar.gz" -C "$BUNDLE_DIR/macos" HomeLook.app
+          ls -lh "$BUNDLE_DIR/hot/HomeLook.app.tar.gz"
+
+      - name: Upload macOS hot-update app archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeLook-macos-hot-app
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/hot/HomeLook.app.tar.gz
+          retention-days: 3
+          if-no-files-found: error

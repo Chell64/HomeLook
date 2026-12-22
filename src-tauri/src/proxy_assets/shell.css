@@ -125,20 +125,31 @@ html, body, #app, #main-content {
   left: 50%;
   transform: translateX(-50%);
   z-index: 2147483647;
-  padding: 0 28px 18px 28px;
+  padding: 0;
+  pointer-events: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 .hl-capsule-handle {
-  width: 68px;
-  height: 5px;
+  width: 56px;
+  height: 6px;
   margin-top: 4px;
+  padding: 0;
+  border: 0;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.34);
   backdrop-filter: blur(8px);
-  transition: opacity 0.2s ease, transform 0.2s ease;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: opacity 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+.hl-capsule-handle:hover {
+  background: rgba(255, 255, 255, 0.62);
+}
+body.hl-os-macos .hl-capsule-handle {
+  display: none !important;
 }
 #homelook-capsule {
   margin-top: 6px;
@@ -156,15 +167,15 @@ html, body, #app, #main-content {
   pointer-events: none;
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
-#homelook-capsule-zone:hover #homelook-capsule,
-#homelook-capsule-zone.is-pinned #homelook-capsule,
-#homelook-capsule-zone:focus-within #homelook-capsule {
+#homelook-capsule-zone.is-open #homelook-capsule,
+#homelook-capsule-zone.is-pinned #homelook-capsule {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
 }
-#homelook-capsule-zone:hover .hl-capsule-handle {
-  opacity: 0.15;
+#homelook-capsule-zone.is-open .hl-capsule-handle,
+#homelook-capsule-zone.is-pinned .hl-capsule-handle {
+  opacity: 0.55;
 }
 #homelook-capsule-zone [hidden], #homelook-veil [hidden], #hl-input-layer [hidden] {
   display: none !important;
@@ -209,6 +220,7 @@ html, body, #app, #main-content {
 }
 #hl-ime-close { font-size: 16px; }
 #hl-stream-popover, #hl-keys {
+  pointer-events: auto;
   box-sizing: border-box;
   width: min(340px, calc(100vw - 24px));
   max-height: calc(100vh - 72px);

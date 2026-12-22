@@ -317,6 +317,8 @@ export default function App() {
   const [targetId, setTargetId] = useState("");
   const [targetPass, setTargetPass] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const connectingRef = useRef(false);
+  const connectSeqRef = useRef(0);
 
   const [customPassInput, setCustomPassInput] = useState("");
   const [peersDraft, setPeersDraft] = useState<string | null>(null);
@@ -489,12 +491,15 @@ export default function App() {
   };
 
   const connectWithCredentials = async (idRaw: string, passRaw: string) => {
+    if (connectingRef.current) return;
     const cleanId = idRaw.replace(/\D/g, "");
     const cleanPass = passRaw.trim().toUpperCase();
     if (cleanId.length !== 9 || cleanPass.length < 4) {
       showToast("请输入 9 位设备码和验证码");
       return;
     }
+    connectingRef.current = true;
+    const seq = ++connectSeqRef.current;
     setConnecting(true);
     try {
       const res = await invoke<ConnectResult>("connect_remote", {
@@ -506,7 +511,10 @@ export default function App() {
     } catch (err) {
       showToast(String(err));
     } finally {
-      setConnecting(false);
+      if (connectSeqRef.current === seq) {
+        connectingRef.current = false;
+        setConnecting(false);
+      }
     }
   };
 
@@ -1014,7 +1022,10 @@ export default function App() {
                             setTargetId(formatDeviceId(peer.device_id));
                             setTargetPass(peer.passcode || "");
                           }}
-                          onDoubleClick={() => void handleConnectPeer(peer)}
+                          onDoubleClick={() => {
+                            if (connecting || connectingRef.current) return;
+                            void handleConnectPeer(peer);
+                          }}
                           className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg text-xs bg-black/[0.045] dark:bg-white/[0.08] hover:bg-sky-500/15 dark:hover:bg-sky-500/20 transition cursor-pointer"
                         >
                           <span className="font-semibold truncate max-w-[90px]">
@@ -1023,12 +1034,14 @@ export default function App() {
                           <WakeButton peer={peer} compact showToast={showToast} />
                           <button
                             type="button"
+                            disabled={connecting}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleConnectPeer(peer);
                             }}
+                            onDoubleClick={(e) => e.stopPropagation()}
                             aria-label="立即连接"
-                            className="w-5 h-5 rounded flex items-center justify-center text-sky-600 dark:text-sky-400 hover:bg-sky-500 hover:text-white transition cursor-pointer"
+                            className="w-5 h-5 rounded flex items-center justify-center text-sky-600 dark:text-sky-400 hover:bg-sky-500 hover:text-white disabled:opacity-50 transition cursor-pointer"
                           >
                             <Play className="w-3 h-3 fill-current" />
                           </button>
@@ -1199,6 +1212,22 @@ export default function App() {
                   ]}
                   onChange={(val) =>
                     void updateStreamSettings({ resolution: val })
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  画面缩放
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.scale_mode === "fill" ? "fill" : "contain"}
+                  options={[
+                    { value: "contain", label: "等比适应" },
+                    { value: "fill", label: "铺满全屏" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings({ scale_mode: val })
                   }
                 />
               </div>

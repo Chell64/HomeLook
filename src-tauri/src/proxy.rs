@@ -353,6 +353,29 @@ impl SessionManager {
         Ok(())
     }
 
+    async fn begin_starting_session(
+        &mut self,
+        device_id: &str,
+        cancel_tx: oneshot::Sender<()>,
+        pending_end_rx: oneshot::Receiver<SessionEndNotification>,
+    ) -> Result<u64, String> {
+        if matches!(
+            self.sessions.get(device_id).map(|session| &session.phase),
+            Some(SessionPhase::Starting(_))
+        ) {
+            return Err("正在连接该设备，请稍候".to_string());
+        }
+        // Allow one session per remote device.
+        self.close_session(device_id).await?;
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        self.sessions.insert(
+            device_id.to_string(),
+            SessionHandle::new(generation, SessionPhase::Starting(cancel_tx), Some(pending_end_rx)),
+        );
+        Ok(generation)
+    }
+
     fn session_mut(&mut self, device_id: &str, generation: u64) -> Option<&mut SessionHandle> {
         self.sessions.get_mut(device_id).filter(|session| session.generation == generation)
     }
@@ -889,15 +912,7 @@ pub async fn connect_to_remote(
     let (pending_end_tx, pending_end_rx) = oneshot::channel();
     let generation = {
         let mut manager = session_state.lock().await;
-        // Allow one session per remote device.
-        manager.close_session(device_id).await?;
-        manager.next_generation += 1;
-        let generation = manager.next_generation;
-        manager.sessions.insert(
-            device_id.to_string(),
-            SessionHandle::new(generation, SessionPhase::Starting(cancel_tx), Some(pending_end_rx)),
-        );
-        generation
+        manager.begin_starting_session(device_id, cancel_tx, pending_end_rx).await?
     };
     tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
 
@@ -1990,6 +2005,7 @@ async fn handle_window_control_action(
             json!({
                 "ok": true,
                 "fullscreen": win.is_fullscreen().unwrap_or(false),
+                "mini": win.is_always_on_top().unwrap_or(false),
                 "controllerMonitors": controller_monitors,
                 "curtainActive": status.as_ref().and_then(|v| v["curtain_active"].as_bool()),
                 "curtainDesired": status.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
@@ -2022,7 +2038,15 @@ async fn handle_window_control_action(
         "toggle_mini" => {
             let next_mini = !win.is_always_on_top().unwrap_or(false);
             if next_mini {
-                let _ = win.set_fullscreen(false);
+                if win.is_fullscreen().unwrap_or(false) {
+                    let _ = win.set_fullscreen(false);
+                    for _ in 0..17 {
+                        if !win.is_fullscreen().unwrap_or(false) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                }
                 let _ = win.set_size(LogicalSize::new(480.0_f64, 270.0_f64));
                 let _ = win.set_always_on_top(true);
             } else {
@@ -2864,6 +2888,34 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
             close.await;
         }).await.unwrap();
         assert!(state.lock().await.sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_starting_session_is_rejected_without_cancelling_inflight_connect() {
+        let state = SessionManager::new();
+        let (cancel_tx_1, mut cancel_rx_1) = oneshot::channel();
+        let (end_tx_1, end_rx_1) = oneshot::channel();
+        let gen1 = state
+            .lock()
+            .await
+            .begin_starting_session("123456789", cancel_tx_1, end_rx_1)
+            .await
+            .unwrap();
+        assert_eq!(gen1, 1);
+
+        let (cancel_tx_2, _cancel_rx_2) = oneshot::channel();
+        let (_end_tx_2, end_rx_2) = oneshot::channel();
+        let dup = state
+            .lock()
+            .await
+            .begin_starting_session("123456789", cancel_tx_2, end_rx_2)
+            .await;
+        assert_eq!(dup.unwrap_err(), "正在连接该设备，请稍候");
+        assert!(matches!(cancel_rx_1.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+        drop(end_tx_1);
+        shutdown_all_sessions(&state).await.unwrap();
+        assert!(cancel_rx_1.await.is_err());
     }
 
     #[tokio::test]

@@ -429,6 +429,14 @@ mod platform {
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const BLACK_BRUSH: i32 = 4;
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const WM_IME_CONTROL: u32 = 0x0283;
+    const IMC_SETOPENSTATUS: usize = 0x0006;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
@@ -612,6 +620,30 @@ mod platform {
             data: isize,
         ) -> i32;
         fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmGetDefaultIMEWnd(hwnd: isize) -> isize;
     }
 
     fn set_dwm_attribute(hwnd: isize, attribute: u32, value: i32) -> i32 {
@@ -858,6 +890,43 @@ mod platform {
             && is_capture_excluded(hwnd)
     }
 
+    fn close_foreground_ime() {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == 0 {
+                return;
+            }
+            let ime_wnd = ImmGetDefaultIMEWnd(fg);
+            if ime_wnd == 0 {
+                return;
+            }
+            let mut result = 0usize;
+            let _ = SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_SETOPENSTATUS,
+                0,
+                SMTO_ABORTIFHUNG,
+                100,
+                &mut result,
+            );
+        }
+    }
+
+    fn reassert_curtain_topmost(hwnd: isize) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
     fn sync_curtain_windows(monitors: &[Rect], start_ms: u64) -> Result<(), &'static str> {
         let mut remaining = {
             let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
@@ -872,6 +941,7 @@ mod platform {
             let hwnd = if let Some(index) = existing {
                 let hwnd = remaining.swap_remove(index);
                 if start_ms == 0 {
+                    reassert_curtain_topmost(hwnd);
                     windows.push(hwnd);
                     continue;
                 }
@@ -888,6 +958,7 @@ mod platform {
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, start_ms as isize);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                reassert_curtain_topmost(hwnd);
                 if start_ms != 0 {
                     SetTimer(hwnd, CRT_TIMER_ID, 16, null());
                 }
@@ -909,10 +980,14 @@ mod platform {
                 destroy_curtain_window(hwnd);
             }
         }
+        let has_windows = !windows.is_empty();
         CURTAIN_STATE
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .windows = windows;
+        if has_windows {
+            close_foreground_ime();
+        }
         result
     }
 

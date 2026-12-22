@@ -1277,7 +1277,100 @@ async function checkStreamInput() {
   ]);
   el("hl-cap-keys").onclick();
   await el("hl-cap-lock").onclick();
-  assert.equal(sim.actions.at(-1), "lock_remote");
+  assert.deepEqual(sim.actions.at(-1), "lock_remote");
+
+  // Click-only capsule handle toggle + outside pointerdown closes + macOS menu action dispatch.
+  const zoneEl = el("homelook-capsule-zone");
+  const handleEl = el("hl-cap-handle");
+  assert.equal(zoneEl.classList.contains("is-open"), false);
+  handleEl.onclick();
+  assert.equal(zoneEl.classList.contains("is-open"), true);
+  assert.equal(handleEl.attributes.get("aria-expanded"), "true");
+  sim.emit("pointerdown", { target: {} });
+  assert.equal(zoneEl.classList.contains("is-open"), false);
+  sim.window.__HOMELOOK_MENU_ACTION__("toggle_bar");
+  assert.equal(zoneEl.classList.contains("is-open"), true);
+  sim.window.__HOMELOOK_MENU_ACTION__("stream_settings");
+  assert.equal(el("hl-stream-popover").hidden, false);
+  assert.equal(zoneEl.classList.contains("is-pinned"), true);
+  sim.emit("pointerdown", { target: {} });
+  assert.equal(el("hl-stream-popover").hidden, true);
+  assert.equal(zoneEl.classList.contains("is-open"), false);
+
+  // Controller local IME on _keyField: swallow composing/229 keys and forward compositionend via _sendTextInput.
+  const imeListeners = new Map();
+  const keyField = {
+    value: "nihao",
+    addEventListener(name, fn) { imeListeners.set(name, fn); }
+  };
+  const imeTexts = [];
+  const imeKeys = [];
+  const imeView = {
+    _firstFrameRendered: true, _gamingMode: false, _keyField: keyField,
+    _sendTextInput: text => imeTexts.push(text),
+    handleKeyDown(e) { if (this._deadPending) this._deadPending = false; imeKeys.push(e.key); },
+    handleKeyUp: e => imeKeys.push(e.key),
+  };
+  sim.app._startStreamView(imeView);
+  await sim.runTo(900);
+  imeView.handleKeyDown({ target: keyField, key: "Process", keyCode: 229, isComposing: true });
+  imeView.handleKeyUp({ target: keyField, key: "Process", keyCode: 229, isComposing: true });
+  assert.deepEqual(imeKeys, []);
+  let stoppedProp = false;
+  imeListeners.get("compositionend")({ data: "你好", stopImmediatePropagation() { stoppedProp = true; } });
+  assert.deepEqual(imeTexts, ["你好"]);
+  assert.equal(stoppedProp, true);
+  await sim.runTo(910);
+  assert.equal(keyField.value, "");
+  // Dead-key accent consumed in handleKeyDown must not be double-sent on compositionend.
+  imeView._deadPending = true;
+  imeView.handleKeyDown({ target: keyField, key: "n", keyCode: 229, isComposing: true });
+  assert.equal(imeView._deadPending, false);
+  imeListeners.get("compositionend")({ data: "ñ", stopImmediatePropagation() {} });
+  assert.deepEqual(imeTexts, ["你好"]);
+  sim.app._startStreamView(view);
+  await sim.runTo(1000);
+
+  // Switching resolution from device (3024:1964) to 1080p resets stale stream_aspect.
+  const resSim = setup({
+    context: {
+      rawStreamSettings: { resolution: "device", quality_preset: "original", fps: 60, scale_mode: "contain", video_codec: "hevc" }
+    },
+    onAction({ action, settings }) {
+      if (action === "save_stream_settings") {
+        return {
+          ok: true,
+          streamSettings: { ...settings, resolution: "1080p", fps: 60, quality_preset: "original", bitrate_mbps: 60, scale_mode: "contain", video_codec: "hevc" },
+          moonlight: { stream_resolution: "fixed", stream_height: 1080, stream_fps: 60, stream_bitrate: 60000 }
+        };
+      }
+    }
+  });
+  resSim.window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = () => ({ height: 1080, aspect: null, followsScreen: false });
+  resSim.app._capToDecoder = (size, limit) => {
+    assert.equal(typeof size.height, "number");
+    assert.equal(limit, null);
+    return size;
+  };
+  resSim.app._applyResolvedSize = (settings, size) => {
+    settings.stream_height = size.height;
+    if (size.aspect) settings.stream_aspect = size.aspect;
+  };
+  await resSim.runTo(300);
+  resSim.app._startStreamView({ _firstFrameRendered: true, _frameSize: { width: 1920, height: 1080 } });
+  resSim.app._lastStreamingSettings = {
+    stream_resolution: "device", stream_aspect: "3024:1964", stream_fit_box: true, stream_match_display: true
+  };
+  resSim.app._relaunchTransport = () => {};
+  await resSim.runTo(600);
+  resSim.elements.get("hl-cap-host").onclick();
+  resSim.elements.get("hl-sp-resolution").value = "1080p";
+  await resSim.elements.get("hl-sp-apply").onclick();
+  assert.equal(resSim.app._lastStreamingSettings.stream_height, 1080);
+  assert.equal(resSim.app._lastStreamingSettings.stream_aspect, "1920:1080");
+  assert.equal(resSim.app._lastStreamingSettings.stream_fit_box, false);
+  assert.equal(resSim.app._lastStreamingSettings.stream_match_display, false);
+  assert.equal(resSim.app._aspectAuto, true);
 
   const bar = el("hl-ime-bar"), ime = el("hl-ime");
   el("hl-cap-ime").onclick();

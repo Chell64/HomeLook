@@ -271,7 +271,7 @@
     const zone = document.createElement("div");
     zone.id = "homelook-capsule-zone";
     zone.innerHTML = `
-      <div class="hl-capsule-handle"></div>
+      <button type="button" class="hl-capsule-handle" id="hl-cap-handle" title="点击展开工具栏" aria-label="展开工具栏" aria-expanded="false"></button>
       <div id="homelook-capsule">
         <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
         <span class="hl-cap-status" id="hl-cap-status"></span>
@@ -736,11 +736,15 @@
       displayScale = mode === "fill" ? "fill" : "contain";
       try { localStorage.setItem("mw-hl-display-scale", displayScale); } catch (_) {}
       document.body.classList.toggle("hl-scale-fill", displayScale === "fill");
-      window.__HOMELOOK_APP__?.streamView?._invalidateMediaRect?.();
+      const sv = window.__HOMELOOK_APP__?.streamView;
+      sv?._invalidateMediaRect?.();
+      sv?._applyHostCursor?.();
+      sv?._placeClientCursor?.();
     }
     applyDisplayScale(draftStreamSettings.scale_mode);
     refreshStreamStatusBadge();
 
+    const handleButton = document.getElementById("hl-cap-handle");
     function refreshBitrateField() {
       document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
     }
@@ -753,6 +757,17 @@
       keysButton.setAttribute("aria-expanded", "false");
       window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
     }
+    function setBarOpen(open) {
+      zone.classList.toggle("is-open", open);
+      handleButton?.setAttribute("aria-expanded", String(open));
+      if (!open) closePopover();
+    }
+    if (handleButton) {
+      handleButton.onclick = () => {
+        if (applyButton.disabled) return;
+        setBarOpen(!zone.classList.contains("is-open"));
+      };
+    }
     keysButton.onclick = () => {
       if (applyButton.disabled) return;
       const open = keys.hidden;
@@ -763,7 +778,18 @@
       keysButton.setAttribute("aria-expanded", "true");
     };
     window.addEventListener("pointerdown", event => {
-      if (!keys.hidden && !zone.contains(event.target)) closePopover();
+      if (zone.contains?.(event.target)) return;
+      if (!keys.hidden || !popover.hidden) closePopover();
+      if (zone.classList.contains("is-open")) setBarOpen(false);
+    }, true);
+    window.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || applyButton.disabled) return;
+      if (!popover.hidden || !keys.hidden) return;
+      if (zone.classList.contains("is-open")) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        setBarOpen(false);
+      }
     }, true);
     hostButton.onclick = () => {
       if (applyButton.disabled) return;
@@ -858,14 +884,37 @@
       }, {
         nativeHost: true,
         virtualDisplay: app._lastStreamApp?.isMadeForStream === true,
+        autoMaxHeight: app._autoMaxHeight,
       });
+      const fixedOrAuto = settings.stream_resolution === "fixed" || settings.stream_resolution === "auto";
+      const frame = app.streamView?._frameSize;
+      const frameW = frame?.width || frame?.w || 0;
+      const frameH = frame?.height || frame?.h || 0;
       if (size) {
-        const bounded = app._applyPixelBudget?.(settings, size, settings.stream_resolution, app._fpsAuto) || size;
+        const budgeted = app._applyPixelBudget?.(settings, size, settings.stream_resolution, app._fpsAuto) || size;
+        const bounded = app._capToDecoder?.(budgeted, null) || budgeted;
         app._applyResolvedSize?.(settings, bounded);
+        if (fixedOrAuto && size.aspect == null) {
+          if (frameW > 0 && frameH > 0) settings.stream_aspect = `${frameW}:${frameH}`;
+          else delete settings.stream_aspect;
+          settings.stream_fit_box = false;
+          settings.stream_match_display = false;
+          app._aspectAuto = true;
+        }
         app._sizeFollowsScreen = size.followsScreen && app._lastStreamApp?.isGamescope !== true;
+      } else if (fixedOrAuto) {
+        if (frameW > 0 && frameH > 0) settings.stream_aspect = `${frameW}:${frameH}`;
+        else delete settings.stream_aspect;
+        settings.stream_fit_box = false;
+        settings.stream_match_display = false;
+        app._aspectAuto = true;
       }
-      if (app._lastStreamingSettings) Object.assign(app._lastStreamingSettings, settings);
-      else app._lastStreamingSettings = settings;
+      if (app._lastStreamingSettings) {
+        Object.assign(app._lastStreamingSettings, settings);
+        if (!Object.hasOwn(settings, "stream_aspect")) delete app._lastStreamingSettings.stream_aspect;
+      } else {
+        app._lastStreamingSettings = settings;
+      }
       if (!settings.stream_fps_max) delete app._lastStreamingSettings.stream_fps_max;
       app._degradeOverrides = null;
       refreshStreamStatusBadge(app);
@@ -1598,20 +1647,49 @@
       else view?._holdPads?.("homelook");
     }
     const inputViews = new WeakSet();
+    const imeKeyFields = new WeakSet();
+    const deadConsumedViews = new WeakMap();
     function bindStreamInput(view) {
-      if (inputViews.has(view)) return;
-      inputViews.add(view);
-      if (!inputPrefs.gamepad) syncGamepad(view);
-      for (const method of ["handleKeyDown", "handleKeyUp"]) {
-        const handle = view[method];
-        if (typeof handle !== "function") continue;
-        view[method] = function(event) {
-          if (!inputPrefs.swap || event.isComposing || event.target === ime) return handle.call(this, event);
-          if (this._appleKeyboard && method === "handleKeyUp" && event.key === "Meta") {
-            this._releaseKeysHeldUnderMeta?.();
-          }
-          return handle.call(this, mappedKey(event));
-        };
+      if (!inputViews.has(view)) {
+        inputViews.add(view);
+        if (!inputPrefs.gamepad) syncGamepad(view);
+        for (const method of ["handleKeyDown", "handleKeyUp"]) {
+          const handle = view[method];
+          if (typeof handle !== "function") continue;
+          view[method] = function(event) {
+            if (!this._gamingMode && this._keyField && event.target === this._keyField
+                && (event.isComposing || event.keyCode === 229)
+                && !this._deadPending) {
+              return;
+            }
+            const hadDead = method === "handleKeyDown" && this._deadPending === true;
+            const forwarded = (!inputPrefs.swap || event.isComposing || event.target === ime)
+              ? event
+              : mappedKey(event);
+            if (forwarded !== event && this._appleKeyboard && method === "handleKeyUp" && event.key === "Meta") {
+              this._releaseKeysHeldUnderMeta?.();
+            }
+            const res = handle.call(this, forwarded);
+            if (hadDead && !this._deadPending) {
+              deadConsumedViews.set(this, true);
+              setTimeout(() => deadConsumedViews.delete(this), 0);
+            }
+            return res;
+          };
+        }
+      }
+      const keyField = view._keyField;
+      if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
+        imeKeyFields.add(keyField);
+        keyField.addEventListener("compositionend", event => {
+          const deadConsumed = deadConsumedViews.get(view) === true;
+          deadConsumedViews.delete(view);
+          if (view._gamingMode || !event.data || typeof view._sendTextInput !== "function") return;
+          if ((deadConsumed || view._deadPending) && event.data.length === 1) return;
+          event.stopImmediatePropagation?.();
+          view._sendTextInput(event.data);
+          setTimeout(() => { keyField.value = ""; }, 0);
+        }, true);
       }
     }
 
@@ -1836,9 +1914,27 @@
     let windowStateRequest = 0;
     let resizeTimer;
     let viewportTimers = [];
+    function syncCanvasBacking(sv) {
+      const rect = sv?.canvasArea?.getBoundingClientRect?.();
+      if (!rect) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.round(rect.width * dpr);
+      const h = Math.round(rect.height * dpr);
+      if (w > 0 && h > 0 && (sv._outW !== w || sv._outH !== h)) {
+        sv._outW = w;
+        sv._outH = h;
+        sv._applyOutputSize?.();
+      }
+    }
     function refreshViewport() {
       const app = window.__HOMELOOK_APP__;
-      app?.streamView?._invalidateMediaRect?.();
+      const sv = app?.streamView;
+      if (sv) {
+        syncCanvasBacking(sv);
+        sv._invalidateMediaRect?.();
+        sv._applyHostCursor?.();
+        sv._placeClientCursor?.();
+      }
       if (vddState !== "off") {
         lastViewportSize = null;
         return;
@@ -1907,10 +2003,11 @@
     function onViewportResize() {
       if (closingSent) return;
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
+      resizeTimer = setTimeout(async () => {
+        await syncWindowState();
+        if (closingSent) return;
         if (ctx.controllerOs === "macos" && (window.__HOMELOOK_APP__?.state === "streaming"
             || globalThis.__HOMELOOK_FULLSCREEN__)) refreshViewport();
-        void syncWindowState();
       }, 100);
     }
     window.addEventListener("resize", onViewportResize);
@@ -1931,6 +2028,47 @@
     }
     miniButton.onclick = () => toggleWindowMode("toggle_mini");
     fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
+
+    window.__HOMELOOK_MENU_ACTION__ = action => {
+      switch (action) {
+        case "toggle_bar":
+          if (!applyButton.disabled) setBarOpen(!zone.classList.contains("is-open"));
+          break;
+        case "stream_settings":
+          if (!applyButton.disabled) {
+            setBarOpen(true);
+            if (popover.hidden) hostButton.onclick?.();
+          }
+          break;
+        case "keys":
+          if (!applyButton.disabled) {
+            setBarOpen(true);
+            if (keys.hidden) keysButton.onclick?.();
+          }
+          break;
+        case "privacy":
+          if (!privacyButton.hidden) privacyButton.onclick?.();
+          break;
+        case "vdd":
+          if (vddButton.style.display !== "none" && !vddButton.disabled) vddButton.onclick?.();
+          break;
+        case "fullscreen":
+          fullscreenButton.onclick?.();
+          break;
+        case "mini":
+          miniButton.onclick?.();
+          break;
+        case "ime":
+          imeButton.onclick?.();
+          break;
+        case "stats":
+          document.getElementById("hl-cap-stats")?.onclick?.();
+          break;
+        case "disconnect":
+          document.getElementById("hl-cap-quit")?.onclick?.();
+          break;
+      }
+    };
 
     function cancelLaunchWork() {
       switchingScreen = false;
@@ -2230,7 +2368,7 @@
         const computeRect = view._computeMediaRect;
         view._computeMediaRect = function(el, ...args) {
           if (displayScale === "fill") {
-            const rect = (el || this.videoEl || this.canvas)?.getBoundingClientRect?.();
+            const rect = (el || this._displayEl?.() || this.canvas || this.videoEl)?.getBoundingClientRect?.();
             if (rect) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
           }
           return computeRect.call(this, el, ...args);

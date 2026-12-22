@@ -243,6 +243,93 @@ async fn connect_remote(
         .await
 }
 
+#[cfg(target_os = "macos")]
+fn dispatch_macos_remote_menu(handle: &AppHandle, action: &str) {
+    let windows = handle.webview_windows();
+    let target = windows
+        .iter()
+        .find(|(label, win)| {
+            label.starts_with("session-") && win.is_focused().unwrap_or(false)
+        })
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|(label, _)| label.starts_with("session-") && !label.contains("-split-"))
+        })
+        .or_else(|| windows.iter().find(|(label, _)| label.starts_with("session-")));
+    if let Some((_, win)) = target {
+        if let Ok(arg) = serde_json::to_string(action) {
+            let _ = win.eval(&format!("window.__HOMELOOK_MENU_ACTION__?.({arg});"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+
+    let app_menu = SubmenuBuilder::new(app, "HomeLook")
+        .about(None)
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let remote_menu = SubmenuBuilder::new(app, "远控")
+        .text("remote_toggle_bar", "显示/隐藏工具栏")
+        .text("remote_stream_settings", "串流设置…")
+        .text("remote_keys", "快捷组合键…")
+        .separator()
+        .text("remote_privacy", "隐私屏")
+        .text("remote_vdd", "虚拟屏")
+        .text("remote_ime", "本地输入法栏")
+        .text("remote_stats", "性能统计")
+        .separator()
+        .text("remote_fullscreen", "切换全屏")
+        .text("remote_mini", "切换小窗")
+        .separator()
+        .text("remote_disconnect", "断开远控")
+        .build()?;
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .minimize()
+        .maximize()
+        .close_window()
+        .build()?;
+
+    let menu = MenuBuilder::new(app)
+        .items(&[&app_menu, &edit_menu, &remote_menu, &window_menu])
+        .build()?;
+    app.set_menu(menu)?;
+    app.on_menu_event(|handle, event| {
+        let action = match event.id().as_ref() {
+            "remote_toggle_bar" => "toggle_bar",
+            "remote_stream_settings" => "stream_settings",
+            "remote_keys" => "keys",
+            "remote_privacy" => "privacy",
+            "remote_vdd" => "vdd",
+            "remote_ime" => "ime",
+            "remote_stats" => "stats",
+            "remote_fullscreen" => "fullscreen",
+            "remote_mini" => "mini",
+            "remote_disconnect" => "disconnect",
+            _ => return,
+        };
+        dispatch_macos_remote_menu(handle, action);
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _primary_lock = match try_acquire_primary_or_focus_existing() {
@@ -286,6 +373,8 @@ pub fn run() {
             app.manage(shared.clone());
 
             tray::setup_tray(&handle)?;
+            #[cfg(target_os = "macos")]
+            setup_macos_menu(app)?;
             native_ui::init_main_window_effects(&handle, true);
 
             if let Some(main_win) = app.get_webview_window("main") {

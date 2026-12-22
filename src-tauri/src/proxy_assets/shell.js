@@ -160,6 +160,19 @@
       || hostModel;
   }
 
+  function isMttVirtualDisplay(app, card, model = findAppModel(app, card?.id)) {
+    return Boolean(card?.virtual && card.id !== "1000"
+      && vddNamePattern.test(displayNameText(model, card.label)));
+  }
+
+  function isTransientLaunchFailure(detail) {
+    if (!detail) return false;
+    if (detail.status === 502 || detail.httpStatus === 502) return true;
+    const text = [detail.message, detail.error, typeof detail === "string" ? detail : ""]
+      .filter(Boolean).join(" ");
+    return /\b502\b|0x80070005|could not start desktop duplication/i.test(text);
+  }
+
   window.__HOMELOOK_CONFIGURE_BACKEND__ = backend => {
     const launch = backend?.launchApp;
     if (typeof launch !== "function") return;
@@ -171,7 +184,17 @@
       settings = prepared.settings;
       const start = async options => {
         if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
-        const result = await launch.call(this, host, id, options);
+        let result;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            result = await launch.call(this, host, id, options);
+            if (attempt > 0 || !isTransientLaunchFailure(result)) break;
+          } catch (err) {
+            if (attempt > 0 || !isTransientLaunchFailure(err)) throw err;
+          }
+          await new Promise(resolve => setTimeout(resolve, 600));
+          if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
+        }
         if (result && typeof result === "object") {
           viewAttempts.set(result, attemptId);
           if (options.stream_bitrate > 0) {
@@ -496,6 +519,8 @@
     let previousPhysicalDisplayId = null;
     let vddTransition = null;
     let vddCleanup = null;
+    let vddListRefreshing = false;
+    let nextVddListRefresh = 0;
     const guardedApps = new WeakSet();
     const scaledViews = new WeakSet();
     const presetBitrates = { smooth: 20, hd: 40, original: 60 };
@@ -1304,8 +1329,8 @@
           const models = new Map((entry?.fromCache === true ? [] : entry?.apps ?? [])
             .map(model => [String(model.id), model]));
           // The built-in virtual display card can be present before the VDD lease starts.
-          const display = cards.find(card => card.virtual && card.id !== "1000" && models.has(card.id)
-            && vddNamePattern.test(displayNameText(models.get(card.id), card.label)));
+          const display = cards.find(card => models.has(card.id)
+            && isMttVirtualDisplay(app, card, models.get(card.id)));
           if (display && canSwitch(app)) {
             const current = cachedDisplays[currentDisplayIdx];
             previousPhysicalDisplayId = current && !current.virtual ? current.id : physicalDisplaysOf(cards)[0]?.id;
@@ -2274,11 +2299,27 @@
         const elapsed = now - displayListEnteredAt;
         const cards = queryDisplayCards(app);
         const physicals = physicalDisplaysOf(cards);
-        const display = isSplitWindow ? physicals.find(card => card.id === targetDisplayId)
-          : vddState === "active" ? cards.find(card => card.virtual && card.id !== "1000"
-              && vddNamePattern.test(displayNameText(findAppModel(app, card.id), card.label)))
-            || cards.find(card => card.virtual && card.id !== "1000")
-          : physicals[0] || (!defaultPrivacyMode && cards[0]);
+        let display;
+        if (isSplitWindow) {
+          display = physicals.find(card => card.id === targetDisplayId);
+        } else if (vddState === "active") {
+          display = cards.find(card => isMttVirtualDisplay(app, card));
+          if (!display && elapsed < 6000) {
+            if (!vddListRefreshing && now >= nextVddListRefresh && typeof app.hostListView?._refreshApps === "function") {
+              vddListRefreshing = true;
+              nextVddListRefresh = now + 500;
+              Promise.resolve(app.hostListView._refreshApps(nativeHostUuid))
+                .catch(() => {})
+                .finally(() => { vddListRefreshing = false; });
+            }
+            return;
+          }
+          if (!display) {
+            display = cards.find(card => card.virtual && card.id !== "1000") || physicals[0];
+          }
+        } else {
+          display = physicals[0] || (!defaultPrivacyMode && cards[0]);
+        }
         if (display && defaultPrivacyMode && !privacyModeActive) {
           if (!privacyChanging) {
             void setPrivacyCurtain(app, true).then(ok => {

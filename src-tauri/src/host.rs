@@ -474,10 +474,10 @@ pub struct MobileWebAccess {
     pub release_id: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PinUse {
     Mobile(u32),
-    Desktop(Instant),
+    Desktop(Instant, Option<String>),
 }
 
 fn default_true() -> bool {
@@ -913,7 +913,9 @@ impl HostManager {
 
     #[cfg(any(windows, test))]
     fn headless_vdd_mode(&self, physical_displays: usize) -> Option<(u32, u32, u32)> {
-        (self.virtual_display_ready() && self.vdd_lease_id.is_none() && physical_displays == 0)
+        (self.virtual_display_ready()
+            && self.vdd_lease_id.is_none()
+            && (physical_displays == 0 || self.config.default_virtual_display))
             .then(|| {
                 let settings = &self.config.stream_settings;
                 let (width, height) = settings.display_size();
@@ -1106,7 +1108,7 @@ impl HostManager {
 
     fn show_mobile_pin(&mut self, pin: &str, release_id: u32) {
         // Displaying the same PIN must neither extend nor release a desktop handshake.
-        if self.access_pin == pin && matches!(self.pin_use, Some(PinUse::Desktop(_))) {
+        if self.access_pin == pin && matches!(self.pin_use, Some(PinUse::Desktop(..))) {
             return;
         }
         pin.clone_into(&mut self.access_pin);
@@ -1328,6 +1330,61 @@ fn socket_peer(url: &url::Url) -> bool {
     matches!(url.scheme(), "tcp" | "udp" | "quic" | "wg" | "faketcp")
 }
 
+fn select_probe_public_addrs(ips: Vec<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    let mut unique = HashSet::new();
+    let ips: Vec<_> = ips
+        .into_iter()
+        .filter(|ip| is_usable_public_ip(*ip) && unique.insert(*ip))
+        .collect();
+    let v4 = ips.iter().filter(|ip| ip.is_ipv4()).take(2);
+    let v6 = ips.iter().filter(|ip| ip.is_ipv6()).take(1);
+    v4.chain(v6).map(|ip| SocketAddr::new(*ip, port)).collect()
+}
+
+async fn resolve_probe_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_fake_ip(ip) {
+            return Err("拒绝代理虚假 IP".into());
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let cached = {
+        let cache = bootstrap_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cached_ips(&cache, host, Instant::now())
+    };
+    let cached_addrs = select_probe_public_addrs(cached, port);
+    if !cached_addrs.is_empty() {
+        return Ok(cached_addrs);
+    }
+    if let Ok(client) = build_direct_http_client(Duration::from_millis(2500)) {
+        let (v4, v6) = tokio::join!(doh_family(&client, host, 1), doh_family(&client, host, 28));
+        if v4.is_some() || v6.is_some() {
+            let resolved = {
+                let mut cache = bootstrap_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                cache.retain(|_, (expiry, _)| *expiry > now);
+                update_bootstrap_cache(&mut cache, host, v4, v6, now);
+                cached_ips(&cache, host, now)
+            };
+            let addrs = select_probe_public_addrs(resolved, port);
+            if !addrs.is_empty() {
+                return Ok(addrs);
+            }
+        }
+    }
+    // Fallback for private/LAN domains when public DoH is unreachable, while still blocking Fake-IP.
+    let mut unique = HashSet::new();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|addr| !is_fake_ip(addr.ip()) && unique.insert(*addr))
+        .collect();
+    if addrs.is_empty() {
+        return Err("域名解析被代理劫持或无可用地址".into());
+    }
+    Ok(addrs)
+}
+
 async fn probe_bootstrap_peer(peer: &str) -> Result<u64, String> {
     let url = url::Url::parse(peer.trim()).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "tcp" | "ws" | "wss" | "http" | "https") {
@@ -1338,9 +1395,11 @@ async fn probe_bootstrap_peer(peer: &str) -> Result<u64, String> {
     }
     let host = url.host_str().ok_or("缺少中继主机名")?.trim_matches(['[', ']']);
     let port = url.port_or_known_default().filter(|p| *p != 0).ok_or("中继端口无效")?;
-    // Include DNS resolution in the TCP connect deadline.
+    let addrs = timeout(Duration::from_millis(2500), resolve_probe_addrs(host, port))
+        .await
+        .map_err(|_| "域名解析超时")??;
     let start = Instant::now();
-    timeout(Duration::from_millis(2500), TcpStream::connect((host, port)))
+    timeout(Duration::from_millis(2500), TcpStream::connect(addrs.as_slice()))
         .await
         .map_err(|_| "连接超时")?
         .map_err(|e| match e.kind() {
@@ -4854,7 +4913,7 @@ async fn serve_host_action(
     let (locked, privacy_action, session_end, pending_owner) = {
         let mut mgr = state.lock().await;
         if !mgr.config.host_enabled || mgr.shutting_down
-            || !verify_host_action_request(&mgr.config.passcode, action, ts, sig, unix_now())
+            || !crate::protocol::verify_host_action_signature(&mgr.config.passcode, action, ts, sig, unix_now())
         {
             return Err("401 Unauthorized");
         }
@@ -5020,9 +5079,36 @@ async fn serve_host_action(
     outcome.map(|outcome| host_action_payload(locked, outcome))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopPinAction {
+    Reuse,
+    Protect,
+    IssueFresh,
+}
+
+fn decide_desktop_pin(
+    prior: &str,
+    elapsed: Duration,
+    owner_session: Option<&str>,
+    req_session: Option<&str>,
+    status: Option<&Value>,
+) -> DesktopPinAction {
+    if !issued_pin_is_protected(prior, elapsed, status) {
+        return DesktopPinAction::IssueFresh;
+    }
+    if req_session.is_some()
+        && owner_session == req_session
+        && status.and_then(unconsumed_pin) == Some(prior)
+    {
+        return DesktopPinAction::Reuse;
+    }
+    DesktopPinAction::Protect
+}
+
 async fn issue_handshake_pin(
     previous: Option<PinUse>,
     current_pin: String,
+    req_session: Option<String>,
 ) -> Option<String> {
     let api = MoonlightApi::local(MOONLIGHT_HTTPS_PORT).await?;
     match previous {
@@ -5033,10 +5119,18 @@ async fn issue_handshake_pin(
                 return Some(current_pin);
             }
         }
-        Some(PinUse::Desktop(issued)) if issued.elapsed() < ISSUED_PIN_TTL => {
+        Some(PinUse::Desktop(issued, owner_session)) if issued.elapsed() < ISSUED_PIN_TTL => {
             let status = api.get("/api/auth/status").await;
-            if issued_pin_is_protected(&current_pin, issued.elapsed(), status.as_ref()) {
-                return None;
+            match decide_desktop_pin(
+                &current_pin,
+                issued.elapsed(),
+                owner_session.as_deref(),
+                req_session.as_deref(),
+                status.as_ref(),
+            ) {
+                DesktopPinAction::Reuse => return Some(current_pin),
+                DesktopPinAction::Protect => return None,
+                DesktopPinAction::IssueFresh => {}
             }
         }
         _ => {}
@@ -5063,7 +5157,7 @@ fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
 async fn serve_handshake<F>(
     state: &Arc<Mutex<HostManager>>,
     query: &str,
-    issue_pin: impl FnOnce(Option<PinUse>, String) -> F,
+    issue_pin: impl FnOnce(Option<PinUse>, String, Option<String>) -> F,
 ) -> Result<HandshakeResponse, &'static str>
 where
     F: std::future::Future<Output = Option<String>>,
@@ -5097,7 +5191,7 @@ where
             return Err(UNAVAILABLE);
         }
         let response = build_handshake_response(&mgr);
-        (response, mgr.pin_use, mgr.access_pin.clone(), mgr.lifecycle_generation)
+        (response, mgr.pin_use.clone(), mgr.access_pin.clone(), mgr.lifecycle_generation)
     };
     // Keep the PIN deadline separate. Cancelling a blocking VDD acquire would lose its lease ID.
     timeout(Duration::from_millis(3750), async {
@@ -5108,7 +5202,9 @@ where
                 return Err(UNAVAILABLE);
             }
         }
-        response.access_pin = issue_pin(previous, current_pin).await.ok_or(UNAVAILABLE)?;
+        response.access_pin = issue_pin(previous, current_pin, req_session.map(str::to_owned))
+            .await
+            .ok_or(UNAVAILABLE)?;
         Ok(())
     }).await.map_err(|_| UNAVAILABLE)??;
 
@@ -5119,7 +5215,9 @@ where
                 .await
                 .map_err(|_| UNAVAILABLE)
         };
-        if response.virtual_display_ready && physical_displays().await? == 0 {
+        if response.virtual_display_ready
+            && (response.default_virtual_display || physical_displays().await? == 0)
+        {
             // Recheck after waiting for any topology changes and hold through registration.
             let lock = state.lock().await.curtain_action_lock.clone();
             let guard = lock.lock_owned().await;
@@ -5137,22 +5235,34 @@ where
         return Err(UNAVAILABLE);
     }
     #[cfg(windows)]
-    if let Some((width, height, refresh_hz)) =
-        display.as_ref().and_then(|(_, n)| mgr.headless_vdd_mode(*n))
+    if let Some((physical_count, (width, height, refresh_hz))) = display
+        .as_ref()
+        .and_then(|(_, n)| mgr.headless_vdd_mode(*n).map(|mode| (*n, mode)))
     {
         drop(mgr);
-        acquire_vdd_lease(state, generation, req_session.map(str::to_owned), width, height, refresh_hz)
-            .await.map_err(|error| {
+        if let Err(error) = acquire_vdd_lease(
+            state,
+            generation,
+            req_session.map(str::to_owned),
+            width,
+            height,
+            refresh_hz,
+        )
+        .await
+        {
+            if physical_count == 0 {
                 eprintln!("无实体显示器，预启动虚拟显示器失败: {error}");
-                UNAVAILABLE
-            })?;
+                return Err(UNAVAILABLE);
+            }
+            eprintln!("默认虚拟屏预启动失败，将回退至实体显示器: {error}");
+        }
         mgr = state.lock().await;
         if !valid_session(&mgr) {
             mgr.cancel_active_vdd_lease();
             return Err(UNAVAILABLE);
         }
     }
-    mgr.pin_use = Some(PinUse::Desktop(Instant::now()));
+    mgr.pin_use = Some(PinUse::Desktop(Instant::now(), req_session.map(str::to_owned)));
     mgr.access_pin.clone_from(&response.access_pin);
     mgr.cert_sha256.clone_from(&response.cert_sha256);
     mgr.record_session_handshake(req_session);
@@ -5613,14 +5723,14 @@ mod tests {
         let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
         let state = Arc::new(Mutex::new(mgr));
         let query = format!("ts={ts}&sig={sig}&session=A");
-        let response = serve_handshake(&state, &query, |previous, pin| async move {
+        let response = serve_handshake(&state, &query, |previous, pin, _| async move {
             assert_eq!(previous, Some(PinUse::Mobile(1)));
             Some(pin)
         }).await.unwrap();
         assert_eq!(response.access_pin, "123456");
         let mut mgr = state.lock().await;
-        let issued = mgr.pin_use;
-        assert!(matches!(issued, Some(PinUse::Desktop(_))));
+        let issued = mgr.pin_use.clone();
+        assert!(matches!(issued, Some(PinUse::Desktop(_, _))));
         mgr.release_mobile_web_pin(1);
         mgr.show_mobile_pin("123456", 2);
         mgr.release_mobile_web_pin(2);
@@ -5701,6 +5811,9 @@ mod tests {
         assert_eq!(mgr.headless_vdd_mode(1), None);
         assert_eq!(mgr.headless_vdd_mode(2), None);
         assert_eq!(mgr.headless_vdd_mode(0), Some((1920, 1080, 60)));
+        mgr.config.default_virtual_display = true;
+        assert_eq!(mgr.headless_vdd_mode(1), Some((1920, 1080, 60)));
+        mgr.config.default_virtual_display = false;
         mgr.config.stream_settings.resolution = "1440p".into();
         for (fps, hz) in [(0, 60), (15, 30), (144, 144), (240, 240), (360, 240)] {
             mgr.config.stream_settings.fps = fps;
@@ -5708,6 +5821,8 @@ mod tests {
         }
         mgr.vdd_lease_id = Some("existing".into());
         assert_eq!(mgr.headless_vdd_mode(0), None);
+        mgr.config.default_virtual_display = true;
+        assert_eq!(mgr.headless_vdd_mode(1), None);
     }
 
     #[test]
@@ -6383,7 +6498,7 @@ mod tests {
         let query = |sid: &str| format!("ts={ts}&sig={sig}&session={sid}");
 
         // Simulate a lease acquired after the initial handshake snapshot.
-        let response = serve_handshake(&state, &query("A"), |_, _| async {
+        let response = serve_handshake(&state, &query("A"), |_, _, _| async {
             let mut mgr = state.lock().await;
             mgr.vdd_lease_id = Some("lease".into());
             mgr.vdd_lease_owner_session = Some("A".into());
@@ -6391,12 +6506,12 @@ mod tests {
         }).await.unwrap();
         assert!(response.virtual_display_active);
         for (sid, active) in [("B", false), ("A", true)] {
-            let response = serve_handshake(&state, &query(sid), |_, _| async { Some("123456".into()) })
+            let response = serve_handshake(&state, &query(sid), |_, _, _| async { Some("123456".into()) })
                 .await.unwrap();
             assert_eq!(response.virtual_display_active, active);
         }
         state.lock().await.cancel_active_vdd_lease();
-        let response = serve_handshake(&state, &query("A"), |_, _| async { Some("123456".into()) })
+        let response = serve_handshake(&state, &query("A"), |_, _, _| async { Some("123456".into()) })
             .await.unwrap();
         assert!(!response.virtual_display_active);
     }
@@ -6422,7 +6537,7 @@ mod tests {
         let sig = crate::protocol::sign_handshake(&mgr.config.passcode, ts);
         let state = Arc::new(Mutex::new(mgr));
         let ended_query = format!("ts={ts}&sig={sig}&session=A");
-        let result = serve_handshake(&state, &ended_query, |_, _| async {
+        let result = serve_handshake(&state, &ended_query, |_, _, _| async {
             panic!("ended sessions must be rejected before PIN issuance");
         })
         .await;
@@ -6434,7 +6549,7 @@ mod tests {
         }
 
         let fresh_query = format!("ts={ts}&sig={sig}&session=B");
-        let result = serve_handshake(&state, &fresh_query, |_, _| async { Some("123456".into()) })
+        let result = serve_handshake(&state, &fresh_query, |_, _, _| async { Some("123456".into()) })
             .await
             .unwrap();
         assert_eq!(result.access_pin, "123456");
@@ -6455,7 +6570,7 @@ mod tests {
         let query = format!("ts={ts}&sig={sig}&session=A");
         let state = Arc::new(Mutex::new(mgr));
 
-        let result = serve_handshake(&state, &query, |_, _| async {
+        let result = serve_handshake(&state, &query, |_, _, _| async {
             let mut mgr = state.lock().await;
             let action = HostAction::SessionEndGen(None);
             assert!(mgr.accept_action_session(&action, Some("A"), Instant::now()));
@@ -6806,6 +6921,57 @@ mod tests {
         assert!(!issued_pin_is_protected("123456", Duration::from_secs(1), Some(&consumed)));
         assert!(!issued_pin_is_protected("123456", elapsed, Some(&replaced)));
         assert!(!issued_pin_is_protected("123456", Duration::from_secs(30), Some(&pending)));
+
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(5), Some("A"), Some("A"), Some(&pending)),
+            DesktopPinAction::Reuse
+        );
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(5), Some("A"), Some("B"), Some(&pending)),
+            DesktopPinAction::Protect
+        );
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(5), Some("A"), None, Some(&pending)),
+            DesktopPinAction::Protect
+        );
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(5), Some("A"), Some("A"), None),
+            DesktopPinAction::Protect
+        );
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(5), Some("A"), Some("A"), Some(&consumed)),
+            DesktopPinAction::IssueFresh
+        );
+        assert_eq!(
+            decide_desktop_pin("123456", Duration::from_secs(30), Some("A"), Some("A"), Some(&pending)),
+            DesktopPinAction::IssueFresh
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_bootstrap_peer_rejects_fake_ip_and_filters_public_addrs() {
+        assert_eq!(
+            probe_bootstrap_peer("tcp://198.18.1.44:11010").await,
+            Err("拒绝代理虚假 IP".to_string())
+        );
+        let filtered = select_probe_public_addrs(
+            vec![
+                "198.18.1.44".parse().unwrap(),
+                "198.19.0.1".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+                "10.0.0.1".parse().unwrap(),
+                "183.230.36.171".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ],
+            11010,
+        );
+        assert_eq!(
+            filtered,
+            vec![
+                "183.230.36.171:11010".parse().unwrap(),
+                "[2001:db8::1]:11010".parse().unwrap(),
+            ]
+        );
     }
 
     #[test]

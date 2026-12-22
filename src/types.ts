@@ -45,6 +45,7 @@ export interface MobileWebAccess {
   url: string;
   pin: string;
   qr_svg: string;
+  release_id: number;
 }
 
 export interface UiState {

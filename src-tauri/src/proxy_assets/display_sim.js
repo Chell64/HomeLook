@@ -704,6 +704,58 @@ async function checkVirtualDisplay() {
   headless.emit("pagehide");
   assert.deepEqual(vddActions(headless), ["vdd_exit"]);
 
+  // Pre-acquired default VDD with physical monitors present must refresh and launch MTT directly.
+  let preAcquiredRefreshes = 0;
+  const preAcquiredWithPhysical = setup({
+    context: { virtualDisplayReady: true, virtualDisplayActive: true, defaultVirtualDisplay: true },
+    appCards: [physical, secondPhysical], hostCards: [physical, secondPhysical],
+    apps: [models[1], models[3], builtIn, gameViewer],
+    launch: app => app._startStreamView({ _firstFrameRendered: true })
+  });
+  preAcquiredWithPhysical.app._selectedHost = { uuid: nativeHost };
+  preAcquiredWithPhysical.app.hostListView._refreshApps = async uuid => {
+    assert.equal(uuid, nativeHost);
+    const refreshed = { apps: ++preAcquiredRefreshes >= 2 ? [models[1], models[3], builtIn, gameViewer, mtt] : [models[1], models[3], builtIn, gameViewer] };
+    preAcquiredWithPhysical.app.hostListView.appsByHost[uuid] = refreshed;
+    return refreshed;
+  };
+  await preAcquiredWithPhysical.runTo(1500);
+  assert.deepEqual(preAcquiredWithPhysical.launches, ["7"]);
+  assert.deepEqual(vddActions(preAcquiredWithPhysical), []);
+
+  // Transient 502 / DXGI 0x80070005 on backend.launchApp retries once after 600ms.
+  const retrySim = setup({ state: "streaming" });
+  let transientCalls = 0;
+  const retryBackend = {
+    launchApp: async () => {
+      transientCalls++;
+      if (transientCalls === 1) throw new Error("HTTP 502: could not start Desktop Duplication (0x80070005)");
+      return { status: "streaming" };
+    }
+  };
+  retrySim.configure(retryBackend);
+  const retryPromise = retryBackend.launchApp("native", "1", {});
+  await new Promise(setImmediate);
+  await retrySim.runTo(600);
+  assert.equal(transientCalls, 1);
+  await retrySim.runTo(601);
+  assert.deepEqual(await retryPromise, { status: "streaming" });
+  assert.equal(transientCalls, 2);
+
+  let persistentCalls = 0;
+  const failBackend = {
+    launchApp: async () => {
+      persistentCalls++;
+      throw Object.assign(new Error("Bad Gateway"), { status: 502 });
+    }
+  };
+  retrySim.configure(failBackend);
+  const failPromise = failBackend.launchApp("native", "1", {}).then(() => "ok", err => err.message);
+  await new Promise(setImmediate);
+  await retrySim.runTo(1300);
+  assert.equal(await failPromise, "Bad Gateway");
+  assert.equal(persistentCalls, 2);
+
   const exitReply = deferred();
   let exitAttempts = 0;
   const mac = streaming({

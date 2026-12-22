@@ -249,14 +249,25 @@ pub fn sign_host_action(passcode: &str, action: &str, ts: u64) -> String {
     hex::encode(host_action_mac(passcode, action, ts).finalize().into_bytes())
 }
 
-pub fn verify_host_action(passcode: &str, action: &str, ts: u64, sig_hex: &str, now_unix: u64) -> bool {
-    if now_unix.abs_diff(ts) > 120 || parse_host_action(action).is_err() {
+pub(crate) fn verify_host_action_signature(
+    passcode: &str,
+    action: &str,
+    ts: u64,
+    sig_hex: &str,
+    now_unix: u64,
+) -> bool {
+    if now_unix.abs_diff(ts) > 120 {
         return false;
     }
     let Ok(sig_bytes) = hex::decode(sig_hex.trim()) else {
         return false;
     };
     host_action_mac(passcode, action, ts).verify_slice(&sig_bytes).is_ok()
+}
+
+pub fn verify_host_action(passcode: &str, action: &str, ts: u64, sig_hex: &str, now_unix: u64) -> bool {
+    parse_host_action(action).is_ok()
+        && verify_host_action_signature(passcode, action, ts, sig_hex, now_unix)
 }
 
 #[allow(dead_code)]
@@ -357,6 +368,9 @@ mod tests {
         for action in ["", "lock:screen", "lock screen", "锁屏", "privacy_off:+1", "session_end:1:2"] {
             let sig = sign_host_action("K9M4PQ", action, ts);
             assert!(!verify_host_action("K9M4PQ", action, ts, &sig, ts));
+            assert!(verify_host_action_signature("K9M4PQ", action, ts, &sig, ts));
+            assert!(!verify_host_action_signature("WRONG1", action, ts, &sig, ts));
+            assert!(!verify_host_action_signature("K9M4PQ", action, ts, &sig, ts + 121));
         }
     }
 

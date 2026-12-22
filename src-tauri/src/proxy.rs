@@ -397,8 +397,8 @@ async fn send_session_end(
         send_host_action_status_json(port, passcode, session_id, &action, SESSION_END_TIMEOUT).await;
     if body.is_none() {
         let retry_action = match status {
-            Some(400) if allow_legacy_fallback => "session_end",
-            Some(400) => return,
+            Some(400 | 401) if allow_legacy_fallback => "session_end",
+            Some(400 | 401) => return,
             _ => &action,
         };
         let _ = send_host_action_json(port, passcode, session_id, retry_action, SESSION_END_TIMEOUT).await;
@@ -661,7 +661,7 @@ fn safe_pin(pin: &str) -> &str {
 }
 
 async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
-    let Ok(client) = build_direct_http_client(Duration::from_secs(4)) else {
+    let Ok(client) = build_direct_http_client(Duration::from_secs(26)) else {
         return json!({ "ok": false });
     };
     let url = handshake_url(meta.fwd_hs, &meta.passcode, &meta.session_id);
@@ -689,7 +689,7 @@ async fn wait_for_remote_handshake(
     session_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<HandshakeResponse, String> {
-    let http_client = build_direct_http_client(Duration::from_secs(10))?;
+    let http_client = build_direct_http_client(Duration::from_secs(26))?;
     let handshake_attempted = Arc::new(AtomicBool::new(false));
     let handshake = async {
         let mut failed_attempts = 0;
@@ -726,7 +726,7 @@ async fn wait_for_remote_handshake(
         biased;
         _ = cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
         error = check_child => error,
-        result = tokio::time::timeout(Duration::from_secs(25), handshake) => {
+        result = tokio::time::timeout(Duration::from_secs(35), handshake) => {
             result.unwrap_or_else(|_| Err("P2P 握手超时，请确认对方在线且验证码正确".to_string()))
         }
     };
@@ -1913,7 +1913,7 @@ async fn handle_window_control_action(
             };
             let (status, mut data) =
                 send_host_action_status_json(meta.fwd_hs, &meta.passcode, &meta.session_id, action, timeout).await;
-            if let (Some(400), Some(fallback)) = (status, fallback) {
+            if let (Some(400 | 401), Some(fallback)) = (status, fallback) {
                 data = send_host_action_json(meta.fwd_hs, &meta.passcode, &meta.session_id, fallback, timeout).await;
             }
             let curtain_active = data.as_ref().and_then(|v| v["curtain_active"].as_bool());
@@ -2554,6 +2554,51 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
         let script = rewrite_moonlight_asset("/js/util/pairingCrypto.js", PAIRING_CRYPTO_FIXTURE.as_bytes()).unwrap();
         let script = serde_json::to_string(std::str::from_utf8(&script).unwrap()).unwrap();
         run_node(&format!("const pairingScript = {script};\n{PAIRING_CRYPTO_SIMULATION}"));
+    }
+
+    #[tokio::test]
+    async fn session_end_falls_back_to_legacy_action_on_400_and_401() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for status_line in ["400 Bad Request", "401 Unauthorized"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let host = async {
+                for (expected_action, response) in [
+                    (
+                        "session_end:7",
+                        format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    ),
+                    (
+                        "session_end",
+                        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".into(),
+                    ),
+                ] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut request = String::new();
+                    stream.read_line(&mut request).await.unwrap();
+                    assert!(
+                        request.starts_with(&format!("GET /api/host-action?action={expected_action}&")),
+                        "unexpected request: {request}"
+                    );
+                    loop {
+                        request.clear();
+                        assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+                        if request == "\r\n" {
+                            break;
+                        }
+                    }
+                    stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    send_session_end(port, "passcode", "test-session", 7, true),
+                    host,
+                );
+            }).await.unwrap();
+        }
     }
 
     #[tokio::test]

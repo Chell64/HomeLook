@@ -538,10 +538,14 @@ pub struct HostManager {
     retry_after: Option<Instant>,
     #[cfg(windows)]
     recovery: windows_process::Recovery,
-    #[cfg(windows)]
+    #[cfg(unix)]
+    unix_recovery: unix_process::Recovery,
+    #[cfg(any(windows, unix))]
     recover_on_shutdown: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     sweep_when_disabled: bool,
+    #[cfg(any(windows, unix))]
+    sweep_client_orphans_on_startup: bool,
 }
 
 impl HostManager {
@@ -565,6 +569,12 @@ impl HostManager {
 
         #[cfg(windows)]
         let recovery = windows_process::Recovery::new(_app, &base_dir, &config.device_id);
+        #[cfg(unix)]
+        let unix_recovery = {
+            let recovery = unix_process::Recovery::new(&base_dir, &config.device_id);
+            let _ = UNIX_RECOVERY_FALLBACK.set(recovery.clone());
+            recovery
+        };
         let mgr = Self::new(
             base_dir,
             config_path,
@@ -573,6 +583,8 @@ impl HostManager {
             handshake_bound,
             #[cfg(windows)]
             recovery,
+            #[cfg(unix)]
+            unix_recovery,
         );
         mgr.save_best_effort();
         Arc::new(Mutex::new(mgr))
@@ -585,6 +597,7 @@ impl HostManager {
         focus_token: String,
         handshake_bound: bool,
         #[cfg(windows)] recovery: windows_process::Recovery,
+        #[cfg(unix)] unix_recovery: unix_process::Recovery,
     ) -> Self {
         Self {
             hostname: local_hostname(),
@@ -593,10 +606,14 @@ impl HostManager {
             config_path,
             #[cfg(windows)]
             recovery,
-            #[cfg(windows)]
+            #[cfg(unix)]
+            unix_recovery,
+            #[cfg(any(windows, unix))]
             recover_on_shutdown: true,
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             sweep_when_disabled: false,
+            #[cfg(any(windows, unix))]
+            sweep_client_orphans_on_startup: true,
             app_data_dir: base_dir,
             easytier_child: None,
             moonlight_child: None,
@@ -1183,6 +1200,8 @@ impl HostManager {
             }
         }
         if stopped {
+            #[cfg(any(windows, unix))]
+            let _ = save_process_records(self);
             self.easytier_ports = None;
             self.reset_status("stopped");
         }
@@ -1556,6 +1575,8 @@ fn spawn_moonlight_process(mw_bin: &Path, mw_cfg: &Path, mw_log: &Path) -> Resul
     let mut cmd = Command::new(mw_bin);
     configure_hidden_command(&mut cmd);
     cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     // MW_SERVICE=1 suppresses MoonlightWeb's own TrayManager, desktop shortcuts & browser auto-open
     // while keeping native capture/encode active in the current desktop session.
     cmd.env("MW_SERVICE", "1");
@@ -2096,7 +2117,7 @@ mod windows_process {
         job: Option<OwnedHandle>,
     }
 
-    fn assign_kill_job(pid: u32) -> Option<OwnedHandle> {
+    pub(super) fn assign_kill_job(pid: u32) -> Option<OwnedHandle> {
         unsafe {
             let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if raw_job.is_null() {
@@ -2123,6 +2144,12 @@ mod windows_process {
                 return None;
             }
             Some(job)
+        }
+    }
+
+    pub(super) fn terminate_kill_job(job: &OwnedHandle) {
+        unsafe {
+            let _ = TerminateJobObject(job.as_raw_handle(), 1);
         }
     }
 
@@ -2219,6 +2246,20 @@ mod windows_process {
 
     fn is_worker_service_args(args: &[String]) -> bool {
         args.iter().any(|arg| arg == "--worker-service")
+    }
+
+    fn is_client_easytier_args(args: &[String]) -> bool {
+        args.windows(2).any(|pair| {
+            pair[0] == "--instance-name"
+                && pair[1]
+                    .strip_prefix("homelook-client-")
+                    .is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    })
+        })
     }
 
     fn marker_matches(args: &[String], marker: &(String, String)) -> bool {
@@ -2574,6 +2615,41 @@ mod windows_process {
             Ok(())
         }
 
+        pub(super) fn recover_client_orphans(&self) -> io::Result<()> {
+            let Some(exe) = self.easytier.as_deref() else {
+                return Ok(());
+            };
+            let (entries, _) = snapshot()?;
+            let name = exe.rsplit('\\').next().unwrap_or_default();
+            for entry in entries.into_iter().filter(|entry| exe_name(entry) == name) {
+                let root = match open(entry.pid, QUERY | SYNCHRONIZE) {
+                    Ok(root) => root,
+                    Err(error) if error.raw_os_error() == Some(87) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(error) => return Err(error),
+                };
+                if exited(&root, 0)? {
+                    continue;
+                }
+                let matched = image(&root).is_ok_and(|img| img == exe)
+                    && command_line(&root).is_ok_and(|args| is_client_easytier_args(&args));
+                if !matched {
+                    continue;
+                }
+                let record = Record {
+                    root: root.identity,
+                    exe: exe.to_string(),
+                    marker: ("--instance-name".into(), "homelook-client-".into()),
+                    fixed_ports: Vec::new(),
+                };
+                kill_verified(
+                    &mut TrackedProcess { root, record, descendants: HashMap::new(), job: None },
+                    STOP_TIMEOUT,
+                )?;
+            }
+            Ok(())
+        }
+
         pub(super) fn recover(&self, moonlight: bool, easytier: bool) -> io::Result<()> {
             let records = self.read()?;
             if !records.is_empty() {
@@ -2622,6 +2698,353 @@ mod windows_process {
             .map(String::from);
         assert!(is_worker_service_args(&worker));
         assert!(!is_worker_service_args(&headless));
+        let client = ["easytier-core.exe", "--instance-name", "homelook-client-123456789"].map(String::from);
+        let host = ["easytier-core.exe", "--instance-name", "homelook-host-123456789"].map(String::from);
+        assert!(is_client_easytier_args(&client));
+        assert!(!is_client_easytier_args(&host));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn assign_windows_kill_job(pid: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    windows_process::assign_kill_job(pid)
+}
+
+#[cfg(windows)]
+pub(crate) fn terminate_windows_kill_job(job: &std::os::windows::io::OwnedHandle) {
+    windows_process::terminate_kill_job(job);
+}
+
+#[cfg(unix)]
+pub(crate) mod unix_signal {
+    use std::io;
+
+    pub(crate) const SIGTERM: i32 = 15;
+    pub(crate) const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn getpgrp() -> i32;
+    }
+
+    pub(crate) fn kill_pgid(pgid: u32, sig: i32) -> io::Result<()> {
+        let Ok(pgid) = i32::try_from(pgid) else {
+            return Ok(());
+        };
+        if pgid <= 1 || pgid == unsafe { getpgrp() } {
+            return Ok(());
+        }
+        let rc = unsafe { kill(-pgid, sig) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // ESRCH is 3 on macOS and Linux.
+        if err.raw_os_error() == Some(3) {
+            return Ok(());
+        }
+        Err(err)
+    }
+}
+
+#[cfg(any(unix, test))]
+mod unix_orphan {
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashSet;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct PidRecord {
+        pub pid: u32,
+        pub pgid: u32,
+        pub role: String,
+        pub marker: String,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct PsEntry {
+        pub pid: u32,
+        pub pgid: u32,
+        pub command: String,
+    }
+
+    pub(super) fn parse_ps_output(stdout: &str) -> Vec<PsEntry> {
+        let mut entries = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some((pgid_str, cmd)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let cmd = cmd.trim();
+            if cmd.is_empty() {
+                continue;
+            }
+            if let (Ok(pid), Ok(pgid)) = (pid_str.parse::<u32>(), pgid_str.parse::<u32>()) {
+                entries.push(PsEntry { pid, pgid, command: cmd.to_string() });
+            }
+        }
+        entries
+    }
+
+    fn command_exe_basename(command: &str) -> &str {
+        let head = command.split(" --").next().unwrap_or(command).trim();
+        let path_part = head.rsplit('/').next().unwrap_or(head);
+        path_part.split_whitespace().next().unwrap_or(path_part)
+    }
+
+    fn has_exact_flag(command: &str, flag: &str) -> bool {
+        let needle = format!(" {flag}");
+        let mut rest = command;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.is_empty() || after.starts_with(' ') {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+        false
+    }
+
+    fn has_flag_value(command: &str, flag: &str, value: &str) -> bool {
+        if value.is_empty() {
+            return false;
+        }
+        let needle = format!(" {flag} {value}");
+        let mut rest = command;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            if after.is_empty() || after.starts_with(' ') {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+        false
+    }
+
+    fn has_flag_prefix(command: &str, flag: &str, prefix: &str) -> bool {
+        let needle = format!(" {flag} {prefix}");
+        let mut rest = command;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            let suffix = after.split(' ').next().unwrap_or("");
+            if !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return true;
+            }
+            rest = &rest[pos + 1..];
+        }
+        false
+    }
+
+    fn is_moonlight_group_member(command: &str) -> bool {
+        if has_exact_flag(command, "--worker-service") {
+            return false;
+        }
+        let head = command.split(" --").next().unwrap_or(command).to_ascii_lowercase();
+        let basename = head.rsplit('/').next().unwrap_or(&head);
+        basename.starts_with("streamworker") || basename.starts_with("moonlightweb")
+    }
+
+    pub(super) fn matches_owned_process(
+        command: &str,
+        mw_cfg: &str,
+        host_instance: &str,
+        moonlight: bool,
+        easytier_host: bool,
+        easytier_client: bool,
+    ) -> bool {
+        let exe = command_exe_basename(command).to_ascii_lowercase();
+        if moonlight && exe == "moonlightweb" {
+            return !has_exact_flag(command, "--worker-service")
+                && has_flag_value(command, "--config", mw_cfg);
+        }
+        if exe == "easytier-core" {
+            if easytier_host
+                && (has_flag_value(command, "--instance-name", host_instance)
+                    || has_flag_value(command, "--instance-name", "homelook-host"))
+            {
+                return true;
+            }
+            if easytier_client && has_flag_prefix(command, "--instance-name", "homelook-client-") {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn select_target_pgids(
+        entries: &[PsEntry],
+        records: &[PidRecord],
+        self_pid: u32,
+        mw_cfg: &str,
+        host_instance: &str,
+        moonlight: bool,
+        easytier_host: bool,
+        easytier_client: bool,
+    ) -> Vec<u32> {
+        let self_pgid = entries.iter().find(|e| e.pid == self_pid).map(|e| e.pgid);
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for entry in entries {
+            if entry.pid == self_pid || entry.pgid <= 1 || Some(entry.pgid) == self_pgid {
+                continue;
+            }
+            let direct = matches_owned_process(
+                &entry.command,
+                mw_cfg,
+                host_instance,
+                moonlight,
+                easytier_host,
+                easytier_client,
+            );
+            let group_descendant = moonlight
+                && records.iter().any(|rec| {
+                    rec.role == "moonlight"
+                        && rec.marker == mw_cfg
+                        && rec.pid > 1
+                        && rec.pgid > 1
+                        && (rec.pgid == entry.pgid || rec.pid == entry.pid)
+                        && is_moonlight_group_member(&entry.command)
+                });
+            if (direct || group_descendant) && seen.insert(entry.pgid) {
+                targets.push(entry.pgid);
+            }
+        }
+        targets
+    }
+}
+
+#[cfg(unix)]
+mod unix_process {
+    use super::unix_orphan::{parse_ps_output, select_target_pgids, PidRecord, PsEntry};
+    use super::unix_signal::{kill_pgid, SIGKILL, SIGTERM};
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    #[cfg_attr(test, derive(Default))]
+    pub(super) struct Recovery {
+        records: PathBuf,
+        mw_cfg: String,
+        host_instance: String,
+    }
+
+    impl Recovery {
+        pub(super) fn new(base: &Path, device_id: &str) -> Self {
+            let moonlight_config = base.join("moonlightweb").join("settings.json");
+            Self {
+                records: base.join("host.pids"),
+                mw_cfg: moonlight_config.to_string_lossy().into_owned(),
+                host_instance: format!("homelook-host-{device_id}"),
+            }
+        }
+
+        pub(super) fn save(&self, records: &[PidRecord]) -> io::Result<()> {
+            if records.is_empty() {
+                return match fs::remove_file(&self.records) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    result => result,
+                };
+            }
+            let temp = self.records.with_extension("pids.tmp");
+            fs::write(&temp, serde_json::to_vec(records)?)?;
+            fs::rename(temp, &self.records)
+        }
+
+        fn read(&self) -> io::Result<Vec<PidRecord>> {
+            match fs::read(&self.records) {
+                Ok(raw) => match serde_json::from_slice(&raw) {
+                    Ok(records) => Ok(records),
+                    Err(_) => {
+                        self.save(&[])?;
+                        Ok(Vec::new())
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn snapshot() -> io::Result<Vec<PsEntry>> {
+            let output = std::process::Command::new("ps")
+                .args(["-axww", "-o", "pid=,pgid=,command="])
+                .output()?;
+            if !output.status.success() {
+                return Err(io::Error::other(format!("ps 执行失败 ({})", output.status)));
+            }
+            Ok(parse_ps_output(&String::from_utf8_lossy(&output.stdout)))
+        }
+
+        pub(super) fn recover(
+            &self,
+            moonlight: bool,
+            easytier_host: bool,
+            easytier_client: bool,
+        ) -> io::Result<()> {
+            let records = self.read()?;
+            let self_pid = std::process::id();
+            let find_targets = || -> io::Result<Vec<u32>> {
+                let entries = Self::snapshot()?;
+                Ok(select_target_pgids(
+                    &entries,
+                    &records,
+                    self_pid,
+                    &self.mw_cfg,
+                    &self.host_instance,
+                    moonlight,
+                    easytier_host,
+                    easytier_client,
+                ))
+            };
+            let targets = find_targets()?;
+            if targets.is_empty() {
+                if moonlight && easytier_host {
+                    self.save(&[])?;
+                }
+                return Ok(());
+            }
+            for &pgid in &targets {
+                let _ = kill_pgid(pgid, SIGTERM);
+            }
+            let grace_deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < grace_deadline {
+                if find_targets()?.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Always follow up with SIGKILL to each process group so lingering workers cannot survive.
+            for &pgid in &targets {
+                let _ = kill_pgid(pgid, SIGKILL);
+            }
+            let kill_deadline = Instant::now() + Duration::from_millis(1500);
+            loop {
+                if find_targets()?.is_empty() {
+                    if moonlight && easytier_host {
+                        self.save(&[])?;
+                    }
+                    return Ok(());
+                }
+                if Instant::now() >= kill_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "仍有残留的 HomeLook 子进程未退出",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -2727,6 +3150,8 @@ fn pick_dual_stack_listen_ports() -> io::Result<EasyTierPorts> {
 struct ManagedChild {
     #[cfg(windows)]
     record: Option<windows_process::Record>,
+    #[cfg(unix)]
+    unix_record: Option<unix_orphan::PidRecord>,
     child: Mutex<HostChild>,
 }
 
@@ -2734,6 +3159,8 @@ struct HostChild {
     process: Child,
     #[cfg(windows)]
     tree: Option<Arc<std::sync::Mutex<windows_process::TrackedProcess>>>,
+    #[cfg(unix)]
+    pgid: Option<u32>,
 }
 
 impl ManagedChild {
@@ -2744,15 +3171,30 @@ impl ManagedChild {
                 eprintln!("记录子进程身份失败 ({pid}): {error}");
             }).ok()
         });
+        #[cfg(unix)]
+        let pgid = process.id();
+        #[cfg(unix)]
+        let unix_record = pgid.map(|pid| unix_orphan::PidRecord {
+            pid,
+            pgid: pid,
+            role: if flag == "--config" { "moonlight" } else { "easytier" }.to_string(),
+            marker: marker.to_string(),
+        });
         #[cfg(not(windows))]
-        let _ = (exe, flag, marker, ports);
+        let _ = (exe, ports);
+        #[cfg(not(any(windows, unix)))]
+        let _ = (flag, marker);
         Arc::new(Self {
             #[cfg(windows)]
             record: tracked.as_ref().map(windows_process::TrackedProcess::record),
+            #[cfg(unix)]
+            unix_record,
             child: Mutex::new(HostChild {
                 process,
                 #[cfg(windows)]
                 tree: tracked.map(|tree| Arc::new(std::sync::Mutex::new(tree))),
+                #[cfg(unix)]
+                pgid,
             }),
         })
     }
@@ -2785,6 +3227,24 @@ impl HostChild {
                 }
             }
         }
+        #[cfg(unix)]
+        let mut reaped = false;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            if running {
+                let _ = unix_signal::kill_pgid(pgid, unix_signal::SIGTERM);
+                if matches!(timeout(Duration::from_millis(1500), self.process.wait()).await, Ok(Ok(_))) {
+                    reaped = true;
+                }
+            }
+            // Always follow up with SIGKILL to the process group even if the leader exited,
+            // so any lingering StreamWorker or helper in the group cannot survive.
+            let _ = unix_signal::kill_pgid(pgid, unix_signal::SIGKILL);
+        }
+        #[cfg(unix)]
+        if reaped {
+            return Ok(());
+        }
         if running && self.running().map_err(|e| e.to_string())? {
             self.process.start_kill().map_err(|e| e.to_string())?;
         }
@@ -2810,6 +3270,17 @@ impl HostChild {
                 }
             }
         }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            if running {
+                let _ = unix_signal::kill_pgid(pgid, unix_signal::SIGTERM);
+                let grace = Instant::now() + Duration::from_millis(250);
+                while self.running()? && Instant::now() < grace {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let _ = unix_signal::kill_pgid(pgid, unix_signal::SIGKILL);
+        }
         if running && self.running()? {
             self.process.start_kill()?;
         }
@@ -2831,6 +3302,15 @@ fn save_process_records(mgr: &HostManager) -> Result<(), String> {
         .filter_map(|child| child.record.clone())
         .collect();
     mgr.recovery.save(&records).map_err(|e| format!("保存 host.pids 失败: {e}"))
+}
+
+#[cfg(unix)]
+fn save_process_records(mgr: &HostManager) -> Result<(), String> {
+    let records: Vec<_> = [&mgr.moonlight_child, &mgr.easytier_child]
+        .into_iter().flatten()
+        .filter_map(|child| child.unix_record.clone())
+        .collect();
+    mgr.unix_recovery.save(&records).map_err(|e| format!("保存 host.pids 失败: {e}"))
 }
 
 async fn child_running(child: &Option<Arc<ManagedChild>>) -> bool {
@@ -2900,6 +3380,8 @@ fn spawn_easytier_host(
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
     cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args([
         "--instance-name", instance,
         "--rpc-portal", &format!("127.0.0.1:{}", ports.rpc),
@@ -3066,7 +3548,7 @@ pub async fn update_host(
         update(&mut mgr)?;
         mgr.invalidate_startup();
         let enabled = mgr.config.host_enabled;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if sweep_disabled && !enabled {
             mgr.sweep_when_disabled = true;
         }
@@ -3151,12 +3633,19 @@ async fn restart_processes(
     #[cfg(windows)]
     if cfg.host_enabled || sweep_disabled || state.lock().await.sweep_when_disabled {
         let recover_easytier = !moonlight_only;
-        let recovery = {
+        let (recovery, sweep_clients) = {
             let mut mgr = state.lock().await;
             mgr.recover_on_shutdown = true;
-            mgr.recovery.clone()
+            let sweep_clients = std::mem::replace(&mut mgr.sweep_client_orphans_on_startup, false);
+            (mgr.recovery.clone(), sweep_clients)
         };
-        tokio::task::spawn_blocking(move || recovery.recover(true, recover_easytier))
+        tokio::task::spawn_blocking(move || {
+            recovery.recover(true, recover_easytier)?;
+            if sweep_clients {
+                recovery.recover_client_orphans()?;
+            }
+            Ok::<(), io::Error>(())
+        })
             .await.map_err(|e| e.to_string())?
             .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
         let mut mgr = state.lock().await;
@@ -3166,7 +3655,26 @@ async fn restart_processes(
             mgr.sweep_when_disabled = false;
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    if cfg.host_enabled || sweep_disabled || state.lock().await.sweep_when_disabled {
+        let recover_easytier = !moonlight_only;
+        let (recovery, sweep_clients) = {
+            let mut mgr = state.lock().await;
+            mgr.recover_on_shutdown = true;
+            let sweep_clients = std::mem::replace(&mut mgr.sweep_client_orphans_on_startup, false);
+            (mgr.unix_recovery.clone(), sweep_clients)
+        };
+        tokio::task::spawn_blocking(move || recovery.recover(true, recover_easytier, sweep_clients))
+            .await.map_err(|e| e.to_string())?
+            .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+        let mut mgr = state.lock().await;
+        save_process_records(&mgr)?;
+        mgr.recover_on_shutdown = cfg.host_enabled;
+        if mgr.lifecycle_generation == generation {
+            mgr.sweep_when_disabled = false;
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     let _ = sweep_disabled;
 
     if !cfg.host_enabled || *changes.borrow_and_update() != generation {
@@ -3250,7 +3758,7 @@ async fn start_children(
             child, &mw_bin, "--config", &mw_cfg.to_string_lossy(), MOONLIGHT_PORTS.to_vec(),
         ));
         mgr.pending_settings = true;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         save_process_records(&mgr)?;
 
         if let Some((et_bin, creds, peers)) = easytier {
@@ -3263,7 +3771,7 @@ async fn start_children(
             let fixed = Vec::new();
             mgr.easytier_child = Some(ManagedChild::new(child, &et_bin, "--instance-name", &instance, fixed));
             mgr.easytier_ports = Some(ports);
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             save_process_records(&mgr)?;
         }
         (mgr.moonlight_child.clone(), mgr.easytier_child.clone(), mgr.easytier_ports)
@@ -3503,8 +4011,20 @@ pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String
                     .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
             }
         }
+        #[cfg(unix)]
+        {
+            let recovery = {
+                let mgr = state.lock().await;
+                mgr.recover_on_shutdown.then(|| mgr.unix_recovery.clone())
+            };
+            if let Some(recovery) = recovery {
+                tokio::task::spawn_blocking(move || recovery.recover(true, true, false))
+                    .await.map_err(|e| e.to_string())?
+                    .map_err(|e| format!("清理旧的被控进程失败: {e}"))?;
+            }
+        }
         let mut mgr = state.lock().await;
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         {
             save_process_records(&mgr)?;
             mgr.recover_on_shutdown = false;
@@ -3516,6 +4036,43 @@ pub async fn shutdown_host(state: &Arc<Mutex<HostManager>>) -> Result<(), String
     .await;
     let services = stop_host_services(state, display).await;
     children.and(services)
+}
+
+#[cfg(unix)]
+static UNIX_RECOVERY_FALLBACK: std::sync::OnceLock<unix_process::Recovery> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn sweep_all_unix_orphans_sync() {
+    #[cfg(unix)]
+    if let Some(recovery) = UNIX_RECOVERY_FALLBACK.get() {
+        if let Err(error) = recovery.recover(true, true, true) {
+            eprintln!("[HomeLook] 同步清理残留子进程失败: {error}");
+        }
+    }
+}
+
+pub(crate) async fn sweep_client_orphans(state: &Arc<Mutex<HostManager>>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let recovery = state.lock().await.recovery.clone();
+        tokio::task::spawn_blocking(move || recovery.recover_client_orphans())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("清理残留客户端 EasyTier 失败: {e}"))
+    }
+    #[cfg(unix)]
+    {
+        let recovery = state.lock().await.unix_recovery.clone();
+        tokio::task::spawn_blocking(move || recovery.recover(false, false, true))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("清理残留客户端 EasyTier 失败: {e}"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = state;
+        Ok(())
+    }
 }
 
 async fn stop_host_services(
@@ -5794,6 +6351,8 @@ mod tests {
             true,
             #[cfg(windows)]
             windows_process::Recovery::default(),
+            #[cfg(unix)]
+            unix_process::Recovery::default(),
         )
     }
 
@@ -7102,5 +7661,78 @@ mod tests {
             ),
             (false, true, true)
         );
+    }
+
+    #[test]
+    fn unix_orphan_matching_verifies_argv_and_protects_unrelated_processes() {
+        let mw_cfg = "/Users/alice/Library/Application Support/com.homelook.app/moonlightweb/settings.json";
+        let host_instance = "homelook-host-123456789";
+        let ps_output = format!(
+            "\
+  100   100 /Applications/HomeLook.app/Contents/MacOS/homelook
+  201   201 /Applications/HomeLook.app/Contents/Resources/bin/moonlightweb/MoonlightWeb --autostart --https-port 48443 --config {mw_cfg} --log /tmp/server.log
+  202   201 /Applications/HomeLook.app/Contents/Resources/bin/moonlightweb/StreamWorker --port 48443
+  203   203 /Applications/HomeLook.app/Contents/Resources/bin/moonlightweb/MoonlightWeb --worker-service --config {mw_cfg}
+  204   204 /Applications/OtherApp/MoonlightWeb --autostart --config /Users/alice/other/settings.json
+  301   301 /Applications/HomeLook.app/Contents/Resources/bin/easytier/easytier-core --instance-name {host_instance} --no-tun
+  302   302 /Applications/HomeLook.app/Contents/Resources/bin/easytier/easytier-core --instance-name homelook-host --no-tun
+  303   303 /Applications/HomeLook.app/Contents/Resources/bin/easytier/easytier-core --instance-name homelook-client-987654321 --no-tun
+  304   304 /usr/local/bin/easytier-core --instance-name other-mesh --no-tun
+  305   100 /Applications/HomeLook.app/Contents/Resources/bin/easytier/easytier-core --instance-name {host_instance} --no-tun
+  306     1 /Applications/HomeLook.app/Contents/Resources/bin/easytier/easytier-core --instance-name {host_instance} --no-tun
+  401   400 /Applications/HomeLook.app/Contents/Resources/bin/moonlightweb/StreamWorker 48443
+  402   400 /usr/bin/python3 unrelated.py
+"
+        );
+        let entries = unix_orphan::parse_ps_output(&ps_output);
+        assert_eq!(entries.len(), 13);
+
+        // Host-only sweep (moonlight + easytier_host, no client):
+        let records = vec![unix_orphan::PidRecord {
+            pid: 400,
+            pgid: 400,
+            role: "moonlight".into(),
+            marker: mw_cfg.into(),
+        }];
+        let host_targets = unix_orphan::select_target_pgids(
+            &entries,
+            &records,
+            100,
+            mw_cfg,
+            host_instance,
+            true,
+            true,
+            false,
+        );
+        // Must include 201 (MoonlightWeb), 301 (host), 302 (legacy host), 400 (orphaned StreamWorker
+        // whose recorded MoonlightWeb leader exited). Must EXCLUDE 100 (self pgid), 1 (pgid <= 1),
+        // 203 (--worker-service), 204 (other config), 303 (client), 304 (other easytier).
+        assert_eq!(host_targets, vec![201, 301, 302, 400]);
+
+        // Client-only sweep:
+        let client_targets = unix_orphan::select_target_pgids(
+            &entries,
+            &records,
+            100,
+            mw_cfg,
+            host_instance,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(client_targets, vec![303]);
+
+        // Startup full sweep (host + client):
+        let all_targets = unix_orphan::select_target_pgids(
+            &entries,
+            &records,
+            100,
+            mw_cfg,
+            host_instance,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(all_targets, vec![201, 301, 302, 303, 400]);
     }
 }

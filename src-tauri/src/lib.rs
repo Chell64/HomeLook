@@ -299,6 +299,37 @@ pub fn run() {
 
             start_focus_server(handle.clone(), host.clone(), focus);
             start_handshake_server(handle.clone(), host.clone(), handshake);
+            #[cfg(unix)]
+            {
+                let signal_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let mut sigint = signal(SignalKind::interrupt()).ok();
+                    match (sigterm.as_mut(), sigint.as_mut()) {
+                        (Some(term), Some(int)) => {
+                            tokio::select! {
+                                _ = term.recv() => eprintln!("[HomeLook] 收到 SIGTERM，正在优雅退出"),
+                                _ = int.recv() => eprintln!("[HomeLook] 收到 SIGINT，正在优雅退出"),
+                            }
+                            tray::request_exit(&signal_handle);
+                        }
+                        (Some(term), None) => {
+                            if term.recv().await.is_some() {
+                                eprintln!("[HomeLook] 收到 SIGTERM，正在优雅退出");
+                                tray::request_exit(&signal_handle);
+                            }
+                        }
+                        (None, Some(int)) => {
+                            if int.recv().await.is_some() {
+                                eprintln!("[HomeLook] 收到 SIGINT，正在优雅退出");
+                                tray::request_exit(&signal_handle);
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                });
+            }
             tauri::async_runtime::spawn(async move {
                 if vdd_client::is_supported() {
                     let _vdd = shared.vdd_lifecycle.lock().await;
@@ -378,10 +409,10 @@ pub fn run() {
         RunEvent::Exit => {
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
-                    shared.exit.phase.store(CLEANING_UP, Ordering::SeqCst);
-                    if let Ok(mut host) = shared.host.try_lock() {
-                        host.request_shutdown();
-                    }
+                    native_ui::clear_privacy_curtain_sync();
+                    tray::stop_all_sync(&shared);
+                    #[cfg(target_os = "macos")]
+                    shared.exit.phase.store(EXIT_APPROVED, Ordering::SeqCst);
                 }
             }
         }
@@ -390,9 +421,22 @@ pub fn run() {
     if let Some(shared) = shared_slot.get().cloned()
         .or_else(|| handle.try_state::<AppShared>().map(|state| state.inner().clone()))
     {
-        if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
-            if let Err(error) = tauri::async_runtime::block_on(tray::cleanup_for_exit(&shared)) {
+        let phase = shared.exit.phase.load(Ordering::SeqCst);
+        if phase == CLEANING_UP {
+            // tray::request_exit is already running (may hold vdd_lifecycle or close windows);
+            // avoid re-entering block_on(cleanup_for_exit) on the main thread.
+            eprintln!("[HomeLook] 退出清理进行中，执行有界同步进程停止以防死锁");
+            tray::stop_all_sync(&shared);
+        } else if phase != EXIT_APPROVED {
+            shared.exit.phase.store(CLEANING_UP, Ordering::SeqCst);
+            let cleanup = tauri::async_runtime::block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                tray::cleanup_for_exit(&shared),
+            ))
+            .unwrap_or_else(|_| Err("退出清理超时".to_string()));
+            if let Err(error) = cleanup {
                 eprintln!("HomeLook 退出清理失败: {error}");
+                tray::stop_all_sync(&shared);
                 exit_code = exit_code.max(1);
             }
         }

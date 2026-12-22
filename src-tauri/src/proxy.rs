@@ -120,12 +120,50 @@ impl SessionEndNotification {
 struct SessionHandle {
     generation: u64,
     easytier_child: Option<Child>,
+    #[cfg(unix)]
+    easytier_pgid: Option<u32>,
+    #[cfg(windows)]
+    easytier_job: Option<std::os::windows::io::OwnedHandle>,
     kill_requested: bool,
     phase: SessionPhase,
     pending_end: Option<oneshot::Receiver<SessionEndNotification>>,
 }
 
 impl SessionHandle {
+    fn new(
+        generation: u64,
+        phase: SessionPhase,
+        pending_end: Option<oneshot::Receiver<SessionEndNotification>>,
+    ) -> Self {
+        Self {
+            generation,
+            easytier_child: None,
+            #[cfg(unix)]
+            easytier_pgid: None,
+            #[cfg(windows)]
+            easytier_job: None,
+            kill_requested: false,
+            phase,
+            pending_end,
+        }
+    }
+
+    fn attach_easytier_child(&mut self, child: Child) {
+        let pid = child.id();
+        self.easytier_child = Some(child);
+        self.kill_requested = false;
+        #[cfg(unix)]
+        {
+            self.easytier_pgid = pid;
+        }
+        #[cfg(windows)]
+        {
+            self.easytier_job = pid.and_then(crate::host::assign_windows_kill_job);
+        }
+        #[cfg(not(any(windows, unix)))]
+        let _ = pid;
+    }
+
     fn begin_stopping(&mut self) -> Option<SessionEndNotification> {
         if matches!(self.phase, SessionPhase::Stopping(_)) {
             return None;
@@ -167,8 +205,41 @@ impl SessionHandle {
         }
     }
 
+    fn begin_stopping_without_windows(&mut self) {
+        if matches!(self.phase, SessionPhase::Stopping(_)) {
+            return;
+        }
+        match std::mem::replace(&mut self.phase, SessionPhase::Stopping(None)) {
+            SessionPhase::Active { proxy_task, .. } => {
+                proxy_task.abort();
+                self.phase = SessionPhase::Stopping(Some(proxy_task));
+            }
+            SessionPhase::Starting(_) | SessionPhase::Stopping(_) => {}
+        }
+    }
+
     fn start_kill(&mut self) -> io::Result<()> {
         if self.kill_requested {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.easytier_job.take() {
+            crate::host::terminate_windows_kill_job(&job);
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.easytier_pgid {
+            let running = match &mut self.easytier_child {
+                Some(child) => child.try_wait()?.is_none(),
+                None => false,
+            };
+            if running {
+                let _ = crate::host::unix_signal::kill_pgid(pgid, crate::host::unix_signal::SIGTERM);
+            } else {
+                // Leader already exited; still SIGKILL the group to reap any stragglers.
+                let _ = crate::host::unix_signal::kill_pgid(pgid, crate::host::unix_signal::SIGKILL);
+                self.easytier_pgid = None;
+            }
+            self.kill_requested = true;
             return Ok(());
         }
         if let Some(child) = &mut self.easytier_child {
@@ -180,15 +251,54 @@ impl SessionHandle {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn force_kill_pgid(&mut self) {
+        if let Some(pgid) = self.easytier_pgid.take() {
+            let _ = crate::host::unix_signal::kill_pgid(pgid, crate::host::unix_signal::SIGKILL);
+        }
+        if let Some(child) = &mut self.easytier_child {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
     async fn wait_for_terminated_child(
         &mut self,
         deadline: tokio::time::Instant,
         kill_error: Option<io::Error>,
     ) -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(pgid) = self.easytier_pgid.take() {
+            let mut reaped = false;
+            if let Some(child) = &mut self.easytier_child {
+                let grace = deadline.min(tokio::time::Instant::now() + Duration::from_millis(1500));
+                if matches!(tokio::time::timeout_at(grace, child.wait()).await, Ok(Ok(_))) {
+                    self.easytier_child = None;
+                    reaped = true;
+                }
+            }
+            // Always follow up with SIGKILL to the process group even if the leader exited.
+            let _ = crate::host::unix_signal::kill_pgid(pgid, crate::host::unix_signal::SIGKILL);
+            if reaped {
+                return Ok(());
+            }
+            if let Some(child) = &mut self.easytier_child {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.start_kill();
+                }
+            }
+        }
         if let Some(child) = &mut self.easytier_child {
             // On Windows the process may exit before the kill request reaches it.
             match tokio::time::timeout_at(deadline, child.wait()).await {
-                Ok(Ok(_)) => self.easytier_child = None,
+                Ok(Ok(_)) => {
+                    self.easytier_child = None;
+                    #[cfg(windows)]
+                    {
+                        self.easytier_job = None;
+                    }
+                }
                 Ok(Err(error)) => return Err(format!("等待 EasyTier 退出失败: {error}")),
                 Err(_) => {
                     return Err(match kill_error {
@@ -247,11 +357,29 @@ impl SessionManager {
         self.sessions.get_mut(device_id).filter(|session| session.generation == generation)
     }
 
-    #[cfg(test)]
-    fn close_all_sync(&mut self) {
+    pub(crate) fn close_all_sync(&mut self) {
         for session in self.sessions.values_mut() {
-            let _ = session.begin_stopping();
+            session.begin_stopping_without_windows();
             let _ = session.start_kill();
+        }
+        #[cfg(unix)]
+        {
+            let grace = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < grace {
+                let any_running = self.sessions.values_mut().any(|session| {
+                    session
+                        .easytier_child
+                        .as_mut()
+                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+                });
+                if !any_running {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for session in self.sessions.values_mut() {
+                session.force_kill_pgid();
+            }
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         loop {
@@ -259,6 +387,10 @@ impl SessionManager {
                 if let Some(child) = &mut session.easytier_child {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         session.easytier_child = None;
+                        #[cfg(windows)]
+                        {
+                            session.easytier_job = None;
+                        }
                     }
                 }
                 let proxy_running = matches!(&session.phase,
@@ -619,6 +751,8 @@ fn spawn_easytier_client(
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
     cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args([
         "--instance-name", instance_name,
         "--rpc-portal", &format!("127.0.0.1:{rpc}"),
@@ -759,13 +893,10 @@ pub async fn connect_to_remote(
         manager.close_session(device_id).await?;
         manager.next_generation += 1;
         let generation = manager.next_generation;
-        manager.sessions.insert(device_id.to_string(), SessionHandle {
-            generation,
-            easytier_child: None,
-            kill_requested: false,
-            phase: SessionPhase::Starting(cancel_tx),
-            pending_end: Some(pending_end_rx),
-        });
+        manager.sessions.insert(
+            device_id.to_string(),
+            SessionHandle::new(generation, SessionPhase::Starting(cancel_tx), Some(pending_end_rx)),
+        );
         generation
     };
     tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
@@ -794,7 +925,7 @@ pub async fn connect_to_remote(
             &creds.network_secret,
             &resolved_peers,
         )?;
-        session.easytier_child = Some(child);
+        session.attach_easytier_child(child);
         Ok(tunnel)
     };
 
@@ -1738,6 +1869,11 @@ async fn handle_window_control_action(
                 primary_window, split_windows, failed_split_window, first_frame, tunnel_command, ..
             },
             easytier_child,
+            #[cfg(unix)]
+            easytier_pgid,
+            #[cfg(windows)]
+            easytier_job,
+            kill_requested,
             ..
         }) = manager.session_mut(&meta.device_id, meta.generation) else {
             return json!({ "ok": false });
@@ -1808,7 +1944,19 @@ async fn handle_window_control_action(
             let Ok(child) = tunnel_command.spawn() else {
                 return json!({ "ok": false });
             };
+            let pid = child.id();
             *easytier_child = Some(child);
+            *kill_requested = false;
+            #[cfg(unix)]
+            {
+                *easytier_pgid = pid;
+            }
+            #[cfg(windows)]
+            {
+                *easytier_job = pid.and_then(crate::host::assign_windows_kill_job);
+            }
+            #[cfg(not(any(windows, unix)))]
+            let _ = pid;
         }
         // Record the lease request before close_session can tear down the proxy.
         if vdd_enter {
@@ -2665,13 +2813,10 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (pending_end_tx, pending_end_rx) = oneshot::channel();
         let state = SessionManager::new();
-        state.lock().await.sessions.insert("target".into(), SessionHandle {
-            generation: 1,
-            easytier_child: None,
-            kill_requested: false,
-            phase: SessionPhase::Starting(cancel_tx),
-            pending_end: Some(pending_end_rx),
-        });
+        state.lock().await.sessions.insert(
+            "target".into(),
+            SessionHandle::new(1, SessionPhase::Starting(cancel_tx), Some(pending_end_rx)),
+        );
 
         let host = async {
             assert!(cancel_rx.await.is_err());
@@ -2726,13 +2871,10 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
         let state = SessionManager::new();
         for synchronous in [false, true] {
             let (cancel_tx, cancel_rx) = oneshot::channel();
-            state.lock().await.sessions.insert("target".into(), SessionHandle {
-                generation: 1,
-                easytier_child: None,
-                kill_requested: false,
-                phase: SessionPhase::Starting(cancel_tx),
-                pending_end: None,
-            });
+            state.lock().await.sessions.insert(
+                "target".into(),
+                SessionHandle::new(1, SessionPhase::Starting(cancel_tx), None),
+            );
             if synchronous {
                 state.lock().await.close_all_sync();
             } else {

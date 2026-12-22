@@ -1,4 +1,6 @@
-use crate::host::{resume_host_after_failed_shutdown, shutdown_host, update_host};
+use crate::host::{
+    resume_host_after_failed_shutdown, shutdown_host, sweep_client_orphans, update_host,
+};
 use crate::proxy::shutdown_all_sessions;
 use crate::{AppShared, CLEANING_UP, EXIT_APPROVED, RUNNING};
 use std::sync::atomic::Ordering;
@@ -79,6 +81,7 @@ pub(crate) fn request_exit(app: &AppHandle) {
             Ok(()) => app.exit(0),
             Err(error) => {
                 let message = format!("退出清理失败: {error}");
+                eprintln!("[HomeLook] {message}");
                 resume_host_after_failed_shutdown(&shared.host, &message).await;
                 let ui = shared.host.lock().await.ui_state();
                 let _ = app.emit("homelook://state", ui);
@@ -86,7 +89,6 @@ pub(crate) fn request_exit(app: &AppHandle) {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
-                eprintln!("{message}");
                 shared.exit.phase.store(RUNNING, Ordering::SeqCst);
             }
         }
@@ -115,6 +117,11 @@ pub(crate) async fn cleanup_for_exit(shared: &AppShared) -> Result<(), String> {
         shutdown_host(&shared.host),
         cleanup_sessions_for_exit(shared)
     );
+    if sessions.is_ok() {
+        if let Err(error) = sweep_client_orphans(&shared.host).await {
+            eprintln!("[HomeLook] 清理残留客户端隧道失败: {error}");
+        }
+    }
     if let Err(error) = &mut host {
         // Reap remaining children without retrying service shutdown or losing its error.
         let mut state = shared.host.clone().lock_owned().await;
@@ -137,4 +144,29 @@ pub(crate) async fn cleanup_for_exit(shared: &AppShared) -> Result<(), String> {
         (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
         (Err(host), Err(sessions)) => Err(format!("{host}；{sessions}")),
     }
+}
+
+pub(crate) fn stop_all_sync(shared: &AppShared) {
+    let host_deadline = std::time::Instant::now() + Duration::from_millis(400);
+    let mut host_stopped = false;
+    while std::time::Instant::now() < host_deadline {
+        if let Ok(mut mgr) = shared.host.try_lock() {
+            mgr.stop_children_sync();
+            host_stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !host_stopped {
+        eprintln!("[HomeLook] 同步退出清理未能获取主机锁，继续停止客户端隧道");
+    }
+    let session_deadline = std::time::Instant::now() + Duration::from_millis(400);
+    while std::time::Instant::now() < session_deadline {
+        if let Ok(mut sessions) = shared.sessions.try_lock() {
+            sessions.close_all_sync();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    crate::host::sweep_all_unix_orphans_sync();
 }

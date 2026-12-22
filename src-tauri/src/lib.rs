@@ -9,6 +9,7 @@ mod tray;
 mod updater;
 mod vdd_client;
 mod vdd_protocol;
+mod virtual_mic;
 mod wol;
 
 use crate::host::{
@@ -225,6 +226,17 @@ async fn get_mobile_web_access(shared: State<'_, AppShared>) -> Result<MobileWeb
 async fn release_mobile_web_pin(shared: State<'_, AppShared>, release_id: u32) -> Result<(), String> {
     shared.host.lock().await.release_mobile_web_pin(release_id);
     Ok(())
+}
+
+#[tauri::command]
+async fn install_virtual_mic(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+) -> Result<UiState, String> {
+    crate::virtual_mic::install_virtual_mic().await?;
+    let ui = shared.host.lock().await.ui_state();
+    let _ = app.emit("homelook://state", ui.clone());
+    Ok(ui)
 }
 
 #[tauri::command]
@@ -476,6 +488,7 @@ pub fn run() {
             probe_bootstrap_peers,
             get_mobile_web_access,
             release_mobile_web_pin,
+            install_virtual_mic,
             connect_remote
         ])
         .build(context)

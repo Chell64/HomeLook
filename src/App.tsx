@@ -303,6 +303,7 @@ export default function App() {
     "starting" | "stopping" | null
   >(null);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [installingVirtualMic, setInstallingVirtualMic] = useState(false);
   const writesInFlightRef = useRef(0);
   const stateSeqRef = useRef(0);
   const pendingStreamRef = useRef<StreamSettingsPatch | null>(null);
@@ -336,6 +337,26 @@ export default function App() {
     }
     return "system";
   });
+
+  const handleInstallVirtualMic = async () => {
+    if (installingVirtualMic) return;
+    setInstallingVirtualMic(true);
+    try {
+      const next = await invoke<UiState>("install_virtual_mic");
+      setState(next);
+      if (next.virtual_mic_installed && !next.virtual_mic_needs_reboot) {
+        showToast("虚拟麦克风声卡已就绪");
+      } else if (next.virtual_mic_installed && next.virtual_mic_needs_reboot) {
+        showToast("安装完成，重启电脑后生效");
+      } else {
+        showToast("安装完成，请稍后刷新查看状态");
+      }
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setInstallingVirtualMic(false);
+    }
+  };
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -1419,6 +1440,41 @@ export default function App() {
                   ariaLabel="连接时默认开启虚拟屏"
                 />
               </div>
+              {state?.virtual_mic_supported && (
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    远程麦克风声卡
+                  </span>
+                  {state.virtual_mic_installed && !state.virtual_mic_needs_reboot ? (
+                    <span
+                      title={state.virtual_mic_device || "VB-CABLE"}
+                      className="inline-flex items-center rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400"
+                    >
+                      已就绪
+                    </span>
+                  ) : state.virtual_mic_installed && state.virtual_mic_needs_reboot ? (
+                    <span
+                      title={state.virtual_mic_device || "VB-CABLE"}
+                      className="inline-flex items-center rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400"
+                    >
+                      重启生效
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={installingVirtualMic}
+                      title="从 VB-Audio 官网 (vb-cable.com) 按需下载并静默安装免费虚拟声卡"
+                      onClick={() => void handleInstallVirtualMic()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-600 hover:bg-sky-500/20 dark:text-sky-400 transition cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                    >
+                      {installingVirtualMic && (
+                        <LoaderCircle className="size-3.5 animate-spin" />
+                      )}
+                      {installingVirtualMic ? "安装中…" : "安装 VB-CABLE"}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">

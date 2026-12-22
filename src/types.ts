@@ -69,6 +69,10 @@ export interface UiState {
   accessibility_ok: boolean;
   virtual_display_supported: boolean;
   virtual_display_installed: boolean;
+  virtual_mic_supported?: boolean;
+  virtual_mic_installed?: boolean;
+  virtual_mic_device?: string | null;
+  virtual_mic_needs_reboot?: boolean;
   tun_mode: "tun" | "no-tun" | string;
   host_ip: string;
   p2p_active: boolean;

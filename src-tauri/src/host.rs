@@ -455,6 +455,10 @@ pub struct UiState {
     pub accessibility_ok: bool,
     pub virtual_display_supported: bool,
     pub virtual_display_installed: bool,
+    pub virtual_mic_supported: bool,
+    pub virtual_mic_installed: bool,
+    pub virtual_mic_device: Option<String>,
+    pub virtual_mic_needs_reboot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -900,6 +904,7 @@ impl HostManager {
         let host_ip = derive_mesh_credentials(&self.config.device_id, &self.config.passcode)
             .map(|c| c.host_ip)
             .unwrap_or_else(|_| "--".to_string());
+        let virtual_mic = crate::virtual_mic::detect_virtual_mic();
         UiState {
             hostname: self.hostname.clone(),
             os: std::env::consts::OS.to_string(),
@@ -925,6 +930,10 @@ impl HostManager {
             accessibility_ok: self.accessibility_ok,
             virtual_display_supported: self.virtual_display_supported,
             virtual_display_installed: self.virtual_display_installed,
+            virtual_mic_supported: virtual_mic.supported,
+            virtual_mic_installed: virtual_mic.installed,
+            virtual_mic_device: virtual_mic.device_name,
+            virtual_mic_needs_reboot: virtual_mic.needs_reboot,
         }
     }
 

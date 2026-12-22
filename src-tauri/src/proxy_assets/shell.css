@@ -24,6 +24,11 @@ html, body, #app, #main-content {
 .hl-scale-fill .stream-canvas, .hl-scale-fill .stream-video {
   object-fit: fill !important;
 }
+.stream-kbd-capture {
+  z-index: 10 !important;
+  width: 2px !important;
+  height: 18px !important;
+}
 #hl-crt-fx {
   position: fixed;
   inset: 0;

@@ -985,7 +985,9 @@ mod platform {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .windows = windows;
-        if has_windows {
+        // Only switch host IME to alphanumeric once when the privacy curtain turns on;
+        // never override the user's host IME periodically on GUARD_TIMER_ID ticks (start_ms == 0).
+        if has_windows && start_ms != 0 {
             close_foreground_ime();
         }
         result

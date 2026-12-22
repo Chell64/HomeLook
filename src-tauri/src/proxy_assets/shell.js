@@ -777,7 +777,21 @@
       zone.classList.add("is-pinned");
       keysButton.setAttribute("aria-expanded", "true");
     };
+    let lastPointerX = Math.round((window.innerWidth || 1280) / 2);
+    let lastPointerY = Math.round((window.innerHeight || 800) / 2);
+    function positionKeyField(kf) {
+      if (!kf?.style) return;
+      const w = window.innerWidth || 1280;
+      const h = window.innerHeight || 800;
+      kf.style.left = Math.max(8, Math.min(w - 24, Math.round(lastPointerX))) + "px";
+      kf.style.top = Math.max(8, Math.min(h - 28, Math.round(lastPointerY))) + "px";
+    }
     window.addEventListener("pointerdown", event => {
+      if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        positionKeyField(window.__HOMELOOK_APP__?.streamView?._keyField);
+      }
       if (zone.contains?.(event.target)) return;
       if (!keys.hidden || !popover.hidden) closePopover();
       if (zone.classList.contains("is-open")) setBarOpen(false);
@@ -1649,6 +1663,8 @@
     const inputViews = new WeakSet();
     const imeKeyFields = new WeakSet();
     const deadConsumedViews = new WeakMap();
+    const imeKeyPendingViews = new WeakMap();
+    const imeJustComposedViews = new WeakMap();
     function bindStreamInput(view) {
       if (!inputViews.has(view)) {
         inputViews.add(view);
@@ -1657,11 +1673,14 @@
           const handle = view[method];
           if (typeof handle !== "function") continue;
           view[method] = function(event) {
-            if (!this._gamingMode && this._keyField && event.target === this._keyField
-                && (event.isComposing || event.keyCode === 229)
+            const isImeKey = event.isComposing || event.keyCode === 229 || event.key === "Process";
+            if (!this._gamingMode && this._keyField && isImeKey
+                && (event.target === this._keyField || event.target === document.body)
                 && !this._deadPending) {
+              if (method === "handleKeyDown") imeKeyPendingViews.set(this, true);
               return;
             }
+            if (method === "handleKeyDown" && !isImeKey) imeKeyPendingViews.delete(this);
             const hadDead = method === "handleKeyDown" && this._deadPending === true;
             const forwarded = (!inputPrefs.swap || event.isComposing || event.target === ime)
               ? event
@@ -1681,11 +1700,26 @@
       const keyField = view._keyField;
       if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
         imeKeyFields.add(keyField);
+        positionKeyField(keyField);
         keyField.addEventListener("compositionend", event => {
           const deadConsumed = deadConsumedViews.get(view) === true;
           deadConsumedViews.delete(view);
+          imeKeyPendingViews.delete(view);
           if (view._gamingMode || !event.data || typeof view._sendTextInput !== "function") return;
           if ((deadConsumed || view._deadPending) && event.data.length === 1) return;
+          imeJustComposedViews.set(view, true);
+          setTimeout(() => imeJustComposedViews.delete(view), 0);
+          event.stopImmediatePropagation?.();
+          view._sendTextInput(event.data);
+          setTimeout(() => { keyField.value = ""; }, 0);
+        }, true);
+        keyField.addEventListener("input", event => {
+          if (view._gamingMode || event.isComposing || event.inputType !== "insertText" || !event.data) return;
+          if (!imeKeyPendingViews.get(view) || imeJustComposedViews.get(view)) return;
+          if (typeof view._sendTextInput !== "function") return;
+          const deadConsumed = deadConsumedViews.get(view) === true;
+          if ((deadConsumed || view._deadPending) && event.data.length === 1) return;
+          imeKeyPendingViews.delete(view);
           event.stopImmediatePropagation?.();
           view._sendTextInput(event.data);
           setTimeout(() => { keyField.value = ""; }, 0);

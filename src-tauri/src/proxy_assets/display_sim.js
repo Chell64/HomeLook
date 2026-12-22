@@ -1297,10 +1297,11 @@ async function checkStreamInput() {
   assert.equal(el("hl-stream-popover").hidden, true);
   assert.equal(zoneEl.classList.contains("is-open"), false);
 
-  // Controller local IME on _keyField: swallow composing/229 keys and forward compositionend via _sendTextInput.
+  // Controller local IME on _keyField: swallow composing/229 keys and forward compositionend + IME punctuation via _sendTextInput.
   const imeListeners = new Map();
   const keyField = {
     value: "nihao",
+    style: {},
     addEventListener(name, fn) { imeListeners.set(name, fn); }
   };
   const imeTexts = [];
@@ -1313,21 +1314,30 @@ async function checkStreamInput() {
   };
   sim.app._startStreamView(imeView);
   await sim.runTo(900);
+  sim.emit("pointerdown", { target: {}, clientX: 420, clientY: 310 });
+  assert.equal(keyField.style.left, "420px");
+  assert.equal(keyField.style.top, "310px");
   imeView.handleKeyDown({ target: keyField, key: "Process", keyCode: 229, isComposing: true });
   imeView.handleKeyUp({ target: keyField, key: "Process", keyCode: 229, isComposing: true });
   assert.deepEqual(imeKeys, []);
   let stoppedProp = false;
   imeListeners.get("compositionend")({ data: "你好", stopImmediatePropagation() { stoppedProp = true; } });
+  // Trailing input right after compositionend must not double-send.
+  imeListeners.get("input")({ isComposing: false, inputType: "insertText", data: "你好", stopImmediatePropagation() {} });
   assert.deepEqual(imeTexts, ["你好"]);
   assert.equal(stoppedProp, true);
   await sim.runTo(910);
   assert.equal(keyField.value, "");
+  // Direct IME punctuation (e.g. macOS Pinyin "，") emits keyCode 229 + insertText without compositionend.
+  imeView.handleKeyDown({ target: keyField, key: "Process", keyCode: 229, isComposing: false });
+  imeListeners.get("input")({ isComposing: false, inputType: "insertText", data: "，", stopImmediatePropagation() {} });
+  assert.deepEqual(imeTexts, ["你好", "，"]);
   // Dead-key accent consumed in handleKeyDown must not be double-sent on compositionend.
   imeView._deadPending = true;
   imeView.handleKeyDown({ target: keyField, key: "n", keyCode: 229, isComposing: true });
   assert.equal(imeView._deadPending, false);
   imeListeners.get("compositionend")({ data: "ñ", stopImmediatePropagation() {} });
-  assert.deepEqual(imeTexts, ["你好"]);
+  assert.deepEqual(imeTexts, ["你好", "，"]);
   sim.app._startStreamView(view);
   await sim.runTo(1000);
 

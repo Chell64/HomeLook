@@ -4342,6 +4342,9 @@ pub fn spawn_monitor_loop(app: AppHandle, state: Arc<Mutex<HostManager>>) {
                     continue;
                 }
                 mgr.prune_stale_live_sessions(Instant::now());
+                if mgr.has_live_sessions() {
+                    crate::native_ui::pulse_display_keep_awake();
+                }
                 let curtain_active = crate::native_ui::is_privacy_curtain_active();
                 let child_dead = !mw_running || !et_running;
                 let mut restore_display =
@@ -5294,6 +5297,7 @@ async fn acquire_vdd_lease(
     mgr.vdd_lease_id = Some(lease_id.clone());
     mgr.vdd_lease_owner_session = owner_session;
     mgr.vdd_heartbeat_cancel = Some(cancel);
+    crate::native_ui::pulse_display_keep_awake();
     tokio::spawn(heartbeat_vdd(
         Arc::downgrade(state),
         lease_id.clone(),
@@ -5318,100 +5322,16 @@ async fn heartbeat_vdd(
 ) {
     let first_tick = tokio::time::Instant::now() + VDD_HEARTBEAT_INTERVAL;
     let mut ticks = tokio::time::interval_at(first_tick, VDD_HEARTBEAT_INTERVAL);
-    #[cfg(windows)]
-    let mut drift_rx = crate::native_ui::subscribe_physical_exclusion_drift();
-    #[cfg(windows)]
-    let mut last_enforce: Option<Instant> = None;
-    #[cfg(windows)]
-    let mut consecutive_enforce_failures: u32 = 0;
-
-    #[cfg(windows)]
-    async fn maybe_enforce_physical_exclusion(
-        lease_id: &str,
-        last_enforce: &mut Option<Instant>,
-        consecutive_failures: &mut u32,
-    ) {
-        if !crate::native_ui::is_physical_display_excluded() {
-            *consecutive_failures = 0;
-            return;
-        }
-        if *consecutive_failures >= 6 {
-            return;
-        }
-        if last_enforce.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-            return;
-        }
-        let physical_count = tokio::task::spawn_blocking(count_active_physical_displays)
-            .await
-            .unwrap_or(0);
-        if physical_count == 0 {
-            *consecutive_failures = 0;
-            return;
-        }
-        *last_enforce = Some(Instant::now());
-        let id = lease_id.to_owned();
-        match tokio::task::spawn_blocking(move || crate::vdd_client::set_physical_excluded(id, true))
-            .await
-        {
-            Ok(Ok(status)) if status.physical_excluded => {
-                *consecutive_failures = 0;
-            }
-            Ok(Ok(_)) => {
-                *consecutive_failures += 1;
-            }
-            Ok(Err(error)) => {
-                *consecutive_failures += 1;
-                eprintln!("虚拟屏拓扑守护重连隔离物理屏失败 ({consecutive_failures}/6): {error}");
-            }
-            Err(error) => {
-                *consecutive_failures += 1;
-                eprintln!("虚拟屏拓扑守护任务异常: {error}");
-            }
-        }
-    }
 
     loop {
-        #[cfg(windows)]
-        let mut is_drift = false;
-        #[cfg(windows)]
-        {
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => return,
-                changed = drift_rx.changed() => {
-                    if changed.is_ok() {
-                        is_drift = true;
-                    }
-                }
-                _ = ticks.tick() => {}
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => return,
-                _ = ticks.tick() => {}
-            }
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => return,
+            _ = ticks.tick() => {}
         }
 
-        #[cfg(windows)]
-        if is_drift {
-            // Let Windows display/HPD transitions settle briefly before checking CCD.
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => return,
-                _ = sleep(Duration::from_millis(450)) => {}
-            }
-            let _ = drift_rx.borrow_and_update();
-            maybe_enforce_physical_exclusion(
-                &lease_id,
-                &mut last_enforce,
-                &mut consecutive_enforce_failures,
-            )
-            .await;
-            continue;
-        }
+        // Keep attached physical displays out of idle DP Deep Sleep while virtual streaming runs.
+        crate::native_ui::pulse_display_keep_awake();
 
         let heartbeat_lease_id = lease_id.clone();
         let heartbeat = tokio::task::spawn_blocking(move || {
@@ -5426,13 +5346,6 @@ async fn heartbeat_vdd(
             }
         };
         if !vdd_heartbeat_lost_lease(&lease_id, heartbeat) {
-            #[cfg(windows)]
-            maybe_enforce_physical_exclusion(
-                &lease_id,
-                &mut last_enforce,
-                &mut consecutive_enforce_failures,
-            )
-            .await;
             continue;
         }
 
@@ -5849,24 +5762,28 @@ async fn serve_host_action(
                 if let Err(error) = mgr.authorized_vdd_session(req_session) {
                     return Ok(json!({ "ok": false, "physical_excluded": false, "error": error }));
                 }
-                let Some(lease_id) = mgr.vdd_lease_id.clone() else {
+                if mgr.vdd_lease_id.is_none() {
                     return Ok(json!({ "ok": false, "physical_excluded": false, "error": "虚拟显示器未激活" }));
-                };
+                }
                 drop(mgr);
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::vdd_client::set_physical_excluded(lease_id, true)
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|res| res);
+                // Keep physical DP/USB-C displays attached so they never enter No-Signal DP Deep
+                // Sleep and trigger HPD reconnect loops. Instead, ensure MTT1337 is Primary (0,0)
+                // and relocate open windows from physical monitors onto MTT1337.
+                crate::native_ui::set_physical_exclusion_state(false, false);
+                crate::native_ui::pulse_display_keep_awake();
+                let result = tokio::task::spawn_blocking(crate::native_ui::prepare_virtual_workspace)
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|res| res);
                 return Ok(match result {
-                    Ok(status) if status.physical_excluded => {
-                        crate::native_ui::set_physical_exclusion_state(true, true);
-                        json!({ "ok": true, "physical_excluded": true })
-                    }
-                    Ok(_) => json!({ "ok": false, "physical_excluded": false }),
+                    Ok(moved) => json!({
+                        "ok": true,
+                        "physical_excluded": false,
+                        "workspace_focused": true,
+                        "moved_windows": moved,
+                    }),
                     Err(error) => {
-                        eprintln!("虚拟屏独占隔离物理屏失败: {error}");
+                        eprintln!("虚拟屏主屏/窗口迁移失败: {error}");
                         json!({ "ok": false, "physical_excluded": false, "error": error })
                     }
                 });

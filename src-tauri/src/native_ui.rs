@@ -84,16 +84,18 @@ pub(crate) fn set_physical_exclusion_state(excluded: bool, verified: bool) {
     }
 }
 
+#[allow(dead_code)]
 fn physical_exclusion_drift() -> &'static watch::Sender<u64> {
     PHYSICAL_EXCLUSION_DRIFT.get_or_init(|| watch::channel(0).0)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn subscribe_physical_exclusion_drift() -> watch::Receiver<u64> {
     physical_exclusion_drift().subscribe()
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn notify_physical_exclusion_drift() {
     let tx = physical_exclusion_drift();
     let next = tx.borrow().wrapping_add(1);
@@ -139,6 +141,22 @@ pub fn set_remote_dpi_scale(percent: u32) -> Result<u32, String> {
 pub fn restore_remote_dpi_scales() {
     #[cfg(windows)]
     platform::restore_remote_dpi_scales();
+}
+
+pub fn prepare_virtual_workspace() -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        platform::prepare_virtual_workspace()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(0)
+    }
+}
+
+pub fn pulse_display_keep_awake() {
+    #[cfg(windows)]
+    platform::pulse_display_keep_awake();
 }
 
 pub fn set_window_opacity(app: &AppHandle, window: &tauri::WebviewWindow, alpha: f64) -> Result<(), String> {
@@ -208,32 +226,24 @@ pub async fn exclude_privacy_physical_displays(
     }
     #[cfg(windows)]
     {
-        if let Some(lease_id) = vdd_lease_id {
-            match tokio::task::spawn_blocking(move || {
-                crate::vdd_client::set_physical_excluded(lease_id, true)
-            })
-            .await
-            {
-                Ok(Ok(vdd_status)) if vdd_status.physical_excluded => {
-                    set_physical_exclusion_state(true, true);
-                    let mut updated = privacy_curtain_status_detailed();
-                    updated.backup_ready = true;
-                    return Ok(updated);
-                }
+        // Keep physical DP/USB-C monitors attached so they never enter No-Signal DP Deep Sleep
+        // and trigger 13-15s HPD/MUX reconnect storms. Instead, ensure MTT1337 is Windows primary
+        // (0,0), relocate visible user windows onto MTT1337, and cover physical monitors with the
+        // topmost black privacy curtain.
+        set_physical_exclusion_state(false, false);
+        if vdd_lease_id.is_some() {
+            match tokio::task::spawn_blocking(platform::prepare_virtual_workspace).await {
                 Ok(Ok(_)) => {
-                    set_physical_exclusion_state(false, false);
+                    platform::pulse_display_keep_awake();
+                    platform::request_curtain_resync();
                 }
                 Ok(Err(error)) => {
-                    eprintln!("硬件隐私黑屏(断开物理显示器)失败，回退至隐私遮罩: {error}");
-                    set_physical_exclusion_state(false, false);
+                    eprintln!("虚拟屏主屏/窗口迁移失败(保留物理屏隐私遮罩): {error}");
                 }
                 Err(error) => {
-                    eprintln!("硬件隐私黑屏任务异常，回退至隐私遮罩: {error}");
-                    set_physical_exclusion_state(false, false);
+                    eprintln!("虚拟屏主屏/窗口迁移任务异常: {error}");
                 }
             }
-        } else {
-            set_physical_exclusion_state(false, false);
         }
         Ok(privacy_curtain_status_detailed())
     }
@@ -556,13 +566,24 @@ mod platform {
 
     const LWA_ALPHA: u32 = 0x0000_0002;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    const SW_SHOWMAXIMIZED: u32 = 3;
     const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOWMINIMIZED: u32 = 2;
     const BLACK_BRUSH: i32 = 4;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    const DISPLAY_DEVICE_ACTIVE: u32 = 1;
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    const DWMWA_CLOAKED: u32 = 14;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
     const WM_IME_CONTROL: u32 = 0x0283;
     const IMC_SETCONVERSIONMODE: usize = 0x0002;
     const IMC_SETOPENSTATUS: usize = 0x0006;
@@ -576,6 +597,7 @@ mod platform {
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_TIMER: u32 = 0x0113;
     const WM_APP_APPLY: u32 = 0x8001;
+    const WM_APP_RESYNC: u32 = 0x8002;
     const CRT_TIMER_ID: usize = 1;
     const RESYNC_TIMER_ID: usize = 2;
     const GUARD_TIMER_ID: usize = 4;
@@ -623,9 +645,18 @@ mod platform {
         bottom: i32,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ActiveMonitorInfo {
+        hmonitor: isize,
+        rect: Rect,
+        work: Rect,
+        is_primary: bool,
+        is_virtual: bool,
+    }
+
     #[derive(Default)]
     struct MonitorEnumeration {
-        monitors: Vec<Rect>,
+        monitors: Vec<ActiveMonitorInfo>,
         info_failed: bool,
     }
 
@@ -638,6 +669,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Point {
         x: i32,
         y: i32,
@@ -681,17 +713,40 @@ mod platform {
     }
 
     #[repr(C)]
-    struct MonitorInfo {
+    struct MonitorInfoExW {
         size: u32,
         monitor: Rect,
         work: Rect,
         flags: u32,
+        device: [u16; 32],
+    }
+
+    #[repr(C)]
+    struct DisplayDeviceW {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        flags: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WindowPlacement {
+        length: u32,
+        flags: u32,
+        show_cmd: u32,
+        min_position: Point,
+        max_position: Point,
+        normal_position: Rect,
     }
 
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const Margins) -> i32;
         fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const c_void, size: u32) -> i32;
+        fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut c_void, size: u32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -705,6 +760,7 @@ mod platform {
     extern "system" {
         fn GetModuleHandleW(module_name: *const u16) -> isize;
         fn GetTickCount64() -> u64;
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
     }
 
     #[link(name = "user32")]
@@ -754,7 +810,23 @@ mod platform {
             callback: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
             data: isize,
         ) -> i32;
-        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfoExW) -> i32;
+        fn EnumDisplayDevicesW(
+            adapter: *const u16,
+            index: u32,
+            device: *mut DisplayDeviceW,
+            flags: u32,
+        ) -> i32;
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn IsZoomed(hwnd: isize) -> i32;
+        fn GetWindowPlacement(hwnd: isize, placement: *mut WindowPlacement) -> i32;
+        fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetClassNameW(hwnd: isize, class_name: *mut u16, max_count: i32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             insert_after: isize,
@@ -840,6 +912,49 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn wide_slice_to_string(slice: &[u16]) -> String {
+        String::from_utf16_lossy(slice.split(|&c| c == 0).next().unwrap_or_default())
+    }
+
+    fn is_virtual_display_text(id: &str, description: &str) -> bool {
+        let id = id.to_ascii_uppercase();
+        let desc = description.to_ascii_uppercase();
+        id.split(['\\', '#']).any(|part| part == "MTT1337")
+            || id.contains("MTTVDD")
+            || id.contains("RDPIDD")
+            || ["VDD BY MTT", "MOONLIGHTWEB VIRTUAL", "MTTVDD"]
+                .iter()
+                .any(|needle| desc.contains(needle))
+    }
+
+    fn is_virtual_monitor_device(device_name: &[u16; 32]) -> bool {
+        for index in 0..8u32 {
+            let mut dev: DisplayDeviceW = unsafe { std::mem::zeroed() };
+            dev.size = std::mem::size_of::<DisplayDeviceW>() as u32;
+            let ok = unsafe {
+                EnumDisplayDevicesW(
+                    device_name.as_ptr(),
+                    index,
+                    &mut dev,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            };
+            if ok == 0 {
+                break;
+            }
+            if dev.flags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            if is_virtual_display_text(
+                &wide_slice_to_string(&dev.id),
+                &wide_slice_to_string(&dev.description),
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     unsafe extern "system" fn enum_monitor_proc(
         monitor: isize,
         _hdc: isize,
@@ -847,17 +962,24 @@ mod platform {
         data: isize,
     ) -> i32 {
         let enumeration = &mut *(data as *mut MonitorEnumeration);
-        let mut info: MonitorInfo = std::mem::zeroed();
-        info.size = std::mem::size_of::<MonitorInfo>() as u32;
+        let mut info: MonitorInfoExW = std::mem::zeroed();
+        info.size = std::mem::size_of::<MonitorInfoExW>() as u32;
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             enumeration.info_failed = true;
         } else {
-            enumeration.monitors.push(info.monitor);
+            let is_virtual = is_virtual_monitor_device(&info.device);
+            enumeration.monitors.push(ActiveMonitorInfo {
+                hmonitor: monitor,
+                rect: info.monitor,
+                work: info.work,
+                is_primary: (info.flags & MONITORINFOF_PRIMARY) != 0,
+                is_virtual,
+            });
         }
         1
     }
 
-    fn collect_monitors() -> Result<Vec<Rect>, &'static str> {
+    fn collect_active_monitors() -> Result<Vec<ActiveMonitorInfo>, &'static str> {
         let mut enumeration = MonitorEnumeration::default();
         let enumerated = unsafe {
             EnumDisplayMonitors(
@@ -871,6 +993,32 @@ mod platform {
             return Err("could not enumerate active monitors");
         }
         Ok(enumeration.monitors)
+    }
+
+    fn select_privacy_monitor_rects(monitors: &[ActiveMonitorInfo]) -> Vec<Rect> {
+        // Virtual displays (MTT1337) do not exist physically on the desk, so only cover
+        // physical monitors. When physical monitors stay attached alongside a virtual primary
+        // display, covering only physical monitors hides the desk screen completely while
+        // avoiding No-Signal DP Deep Sleep HPD reconnect loops.
+        let has_virtual = monitors.iter().any(|m| m.is_virtual);
+        if has_virtual {
+            monitors
+                .iter()
+                .filter(|m| !m.is_virtual)
+                .map(|m| m.rect)
+                .collect()
+        } else {
+            monitors.iter().map(|m| m.rect).collect()
+        }
+    }
+
+    fn collect_privacy_monitors() -> Result<Vec<Rect>, &'static str> {
+        Ok(select_privacy_monitor_rects(&collect_active_monitors()?))
+    }
+
+    #[cfg(test)]
+    fn collect_monitors() -> Result<Vec<Rect>, &'static str> {
+        collect_privacy_monitors()
     }
 
     fn destroy_curtain_window(hwnd: isize) {
@@ -1043,10 +1191,21 @@ mod platform {
             && is_capture_excluded(hwnd)
     }
 
+    fn foreground_is_on_virtual_monitor(fg: isize) -> bool {
+        let Ok(monitors) = collect_active_monitors() else {
+            return false;
+        };
+        if !monitors.iter().any(|m| m.is_virtual) {
+            return false;
+        }
+        let hmon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
+        monitors.iter().any(|m| m.is_virtual && m.hmonitor == hmon)
+    }
+
     fn close_foreground_ime() {
         unsafe {
             let fg = GetForegroundWindow();
-            if fg == 0 {
+            if fg == 0 || foreground_is_on_virtual_monitor(fg) {
                 return;
             }
             let ime_wnd = ImmGetDefaultIMEWnd(fg);
@@ -1240,7 +1399,7 @@ mod platform {
         {
             return Err("privacy curtain update was superseded");
         }
-        let result = collect_monitors().and_then(|monitors| {
+        let result = collect_privacy_monitors().and_then(|monitors| {
             if unsafe { SetTimer(hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, null()) } == 0 {
                 return Err("could not monitor privacy curtain coverage");
             }
@@ -1281,10 +1440,22 @@ mod platform {
     }
 
     fn resync_curtain() {
-        let covered = collect_monitors()
+        let covered = collect_privacy_monitors()
             .and_then(|monitors| sync_curtain_windows(&monitors, 0))
             .is_ok();
         set_curtain_active(covered);
+    }
+
+    pub(super) fn request_curtain_resync() {
+        let hwnd = CURTAIN_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cmd_hwnd;
+        if hwnd != 0 && curtain_status().curtain_desired {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_RESYNC, 0, 0);
+            }
+        }
     }
 
     fn run_command(hwnd: isize, action: CurtainAction, gen: u64) -> CurtainResult {
@@ -1313,6 +1484,12 @@ mod platform {
                     if let Some(reply) = cmd.reply {
                         let _ = reply.send(result);
                     }
+                }
+                0
+            }
+            WM_APP_RESYNC => {
+                if curtain_status().curtain_desired {
+                    resync_curtain();
                 }
                 0
             }
@@ -1529,6 +1706,9 @@ mod platform {
         const ERROR_SUCCESS: i32 = 0;
         const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
         const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+        const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x0000_0020;
+        const SDC_APPLY: u32 = 0x0000_0080;
+        const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
         const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
         const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: i32 = 2;
         const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
@@ -1582,11 +1762,11 @@ mod platform {
 
         #[repr(C)]
         #[derive(Clone, Copy)]
-        struct DisplayConfigModeInfo {
-            info_type: u32,
+        pub(super) struct DisplayConfigModeInfo {
+            pub(super) info_type: u32,
             id: u32,
             adapter_id: Luid,
-            payload: [u32; 12],
+            pub(super) payload: [u32; 12],
         }
 
         #[repr(C)]
@@ -1644,6 +1824,13 @@ mod platform {
             ) -> i32;
             fn DisplayConfigGetDeviceInfo(request_packet: *mut DisplayConfigDeviceInfoHeader) -> i32;
             fn DisplayConfigSetDeviceInfo(set_packet: *const DisplayConfigDeviceInfoHeader) -> i32;
+            fn SetDisplayConfig(
+                num_path_array_elements: u32,
+                path_array: *const DisplayConfigPathInfo,
+                num_mode_info_array_elements: u32,
+                mode_info_array: *const DisplayConfigModeInfo,
+                flags: u32,
+            ) -> i32;
         }
 
         static SAVED_ORIGINAL_DPI: OnceLock<Mutex<HashMap<(Luid, u32), i32>>> = OnceLock::new();
@@ -1838,6 +2025,61 @@ mod platform {
             }
         }
 
+        pub(super) fn shift_source_positions_for_primary(
+            modes: &mut [DisplayConfigModeInfo],
+            target_mode_idx: usize,
+        ) -> Option<(i32, i32)> {
+            let target = modes.get(target_mode_idx)?;
+            if target.info_type != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                return None;
+            }
+            let dx = target.payload[3] as i32;
+            let dy = target.payload[4] as i32;
+            if dx == 0 && dy == 0 {
+                return Some((0, 0));
+            }
+            for mode in modes.iter_mut() {
+                if mode.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    let x = (mode.payload[3] as i32).wrapping_sub(dx);
+                    let y = (mode.payload[4] as i32).wrapping_sub(dy);
+                    mode.payload[3] = x as u32;
+                    mode.payload[4] = y as u32;
+                }
+            }
+            Some((dx, dy))
+        }
+
+        pub(super) fn ensure_virtual_display_primary() -> Result<bool, String> {
+            let (paths, mut modes) = query_active_paths()?;
+            let Some(vdd_path) = paths.iter().find(|path| is_virtual_target(path)) else {
+                return Ok(false);
+            };
+            let idx = vdd_path.source_info.mode_info_idx as usize;
+            let Some((dx, dy)) = shift_source_positions_for_primary(&mut modes, idx) else {
+                return Ok(false);
+            };
+            if dx == 0 && dy == 0 {
+                // Already primary at (0, 0) — avoid touching SetDisplayConfig unnecessarily.
+                return Ok(false);
+            }
+            // Keep ALL active paths (including physical DP/USB-C monitors) attached so they never
+            // lose signal and enter DP Deep Sleep; never pass SDC_SAVE_TO_DATABASE.
+            let status = unsafe {
+                SetDisplayConfig(
+                    paths.len() as u32,
+                    paths.as_ptr(),
+                    modes.len() as u32,
+                    modes.as_ptr(),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("将虚拟屏设为主显示器失败 ({status})"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            Ok(true)
+        }
+
         #[cfg(test)]
         pub(super) fn assert_layouts() {
             assert_eq!(size_of::<DisplayConfigPathInfo>(), 72);
@@ -1855,6 +2097,198 @@ mod platform {
 
     pub(super) fn restore_remote_dpi_scales() {
         dpi_scale::restore_remote_dpi_scales();
+    }
+
+    pub(super) fn pulse_display_keep_awake() {
+        unsafe {
+            // Non-continuous pulse resets Windows' display idle timeout safely across worker threads.
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+    }
+
+    fn fit_rect_into_work_area(win_rect: Rect, src_work: Rect, dst_work: Rect) -> Rect {
+        let dst_w = (dst_work.right - dst_work.left).max(1);
+        let dst_h = (dst_work.bottom - dst_work.top).max(1);
+        let min_w = 160.min(dst_w);
+        let min_h = 120.min(dst_h);
+        let win_w = (win_rect.right - win_rect.left).clamp(min_w, dst_w);
+        let win_h = (win_rect.bottom - win_rect.top).clamp(min_h, dst_h);
+        let rel_x = win_rect.left.saturating_sub(src_work.left);
+        let rel_y = win_rect.top.saturating_sub(src_work.top);
+        let max_left = (dst_work.right - win_w).max(dst_work.left);
+        let max_top = (dst_work.bottom - win_h).max(dst_work.top);
+        let left = dst_work.left.saturating_add(rel_x).clamp(dst_work.left, max_left);
+        let top = dst_work.top.saturating_add(rel_y).clamp(dst_work.top, max_top);
+        Rect {
+            left,
+            top,
+            right: left + win_w,
+            bottom: top + win_h,
+        }
+    }
+
+    fn should_skip_relocate_class(class_name: &str) -> bool {
+        matches!(
+            class_name,
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Progman"
+                | "WorkerW"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "DV2ControlHost"
+                | "HomeLookPrivacyCurtain"
+                | "HomeLookPrivacyCmd"
+                | "IME"
+                | "MSCTFIME UI"
+                | "MsgrIMEWindowClass"
+                | "EdgeUiInputTopWndClass"
+                | "Windows.UI.Core.CoreWindow"
+        )
+    }
+
+    struct RelocateCtx {
+        monitors: Vec<ActiveMonitorInfo>,
+        vdd: ActiveMonitorInfo,
+        moved: usize,
+    }
+
+    fn rect_center_in(rect: Rect, bounds: Rect) -> bool {
+        let cx = rect.left + (rect.right - rect.left) / 2;
+        let cy = rect.top + (rect.bottom - rect.top) / 2;
+        cx >= bounds.left && cx < bounds.right && cy >= bounds.top && cy < bounds.bottom
+    }
+
+    unsafe extern "system" fn relocate_window_proc(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut RelocateCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if cls_len > 0 {
+            let class_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if should_skip_relocate_class(&class_name) {
+                return 1;
+            }
+        }
+        if IsIconic(hwnd) != 0 {
+            let mut wp: WindowPlacement = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0
+                && wp.normal_position.right > wp.normal_position.left
+                && wp.normal_position.bottom > wp.normal_position.top
+                && !rect_center_in(wp.normal_position, ctx.vdd.rect)
+            {
+                let src_work = ctx
+                    .monitors
+                    .iter()
+                    .find(|m| !m.is_virtual && rect_center_in(wp.normal_position, m.rect))
+                    .map(|m| m.work)
+                    .unwrap_or(wp.normal_position);
+                wp.normal_position =
+                    fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                wp.show_cmd = SW_SHOWMINIMIZED;
+                if SetWindowPlacement(hwnd, &wp) != 0 {
+                    ctx.moved += 1;
+                }
+            }
+            return 1;
+        }
+
+        let mut rect = Rect::default();
+        if GetWindowRect(hwnd, &mut rect) == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return 1;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon == ctx.vdd.hmonitor {
+            return 1;
+        }
+        let src_work = ctx
+            .monitors
+            .iter()
+            .find(|m| m.hmonitor == hmon)
+            .map(|m| m.work)
+            .unwrap_or(rect);
+
+        if IsZoomed(hwnd) != 0 {
+            let mut wp: WindowPlacement = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                wp.normal_position =
+                    fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                wp.show_cmd = SW_SHOWNOACTIVATE as u32;
+                if SetWindowPlacement(hwnd, &wp) != 0 {
+                    wp.show_cmd = SW_SHOWMAXIMIZED;
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                    ctx.moved += 1;
+                }
+            }
+        } else {
+            let target = fit_rect_into_work_area(rect, src_work, ctx.vdd.work);
+            if SetWindowPos(
+                hwnd,
+                0,
+                target.left,
+                target.top,
+                target.right - target.left,
+                target.bottom - target.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            ) != 0
+            {
+                ctx.moved += 1;
+            }
+        }
+        1
+    }
+
+    fn relocate_windows_to_virtual_display() -> Result<usize, String> {
+        let monitors = collect_active_monitors().map_err(str::to_string)?;
+        let Some(&vdd) = monitors.iter().find(|m| m.is_virtual) else {
+            return Ok(0);
+        };
+        if monitors.iter().all(|m| m.is_virtual) {
+            return Ok(0);
+        }
+        let mut ctx = RelocateCtx {
+            monitors,
+            vdd,
+            moved: 0,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                relocate_window_proc,
+                (&mut ctx as *mut RelocateCtx) as isize,
+            );
+        }
+        Ok(ctx.moved)
+    }
+
+    pub(super) fn prepare_virtual_workspace() -> Result<usize, String> {
+        let _ = dpi_scale::ensure_virtual_display_primary()?;
+        let moved = relocate_windows_to_virtual_display()?;
+        if curtain_status().curtain_desired {
+            request_curtain_resync();
+        }
+        Ok(moved)
     }
 
     pub(super) fn set_window_opacity(window: &WebviewWindow, alpha: f64) -> Result<(), String> {
@@ -1884,12 +2318,80 @@ mod platform {
         #[test]
         fn dpi_scale_structs_and_relative_math_are_exact() {
             dpi_scale::assert_layouts();
+            assert_eq!(std::mem::size_of::<MonitorInfoExW>(), 104);
+            assert_eq!(std::mem::size_of::<DisplayDeviceW>(), 840);
+            assert_eq!(std::mem::size_of::<WindowPlacement>(), 44);
             assert_eq!(super::super::compute_dpi_scale_rel(125, -4, 2), (-3, 125));
             assert_eq!(super::super::compute_dpi_scale_rel(100, -4, 2), (-4, 100));
             assert_eq!(super::super::compute_dpi_scale_rel(200, -4, 2), (0, 200));
             assert_eq!(super::super::compute_dpi_scale_rel(0, -4, 2), (0, 200));
             assert_eq!(super::super::compute_dpi_scale_rel(250, 0, 3), (3, 175));
             assert_eq!(super::super::compute_dpi_scale_rel(150, -2, 2), (0, 150));
+        }
+
+        #[test]
+        fn privacy_curtain_covers_only_physical_monitors_when_virtual_display_is_active() {
+            let phys = ActiveMonitorInfo {
+                hmonitor: 1,
+                rect: Rect { left: -3840, top: 0, right: 0, bottom: 2160 },
+                work: Rect { left: -3840, top: 0, right: 0, bottom: 2112 },
+                is_primary: false,
+                is_virtual: false,
+            };
+            let vdd = ActiveMonitorInfo {
+                hmonitor: 2,
+                rect: Rect { left: 0, top: 0, right: 3024, bottom: 1898 },
+                work: Rect { left: 0, top: 0, right: 3024, bottom: 1850 },
+                is_primary: true,
+                is_virtual: true,
+            };
+            assert_eq!(select_privacy_monitor_rects(&[phys, vdd]), vec![phys.rect]);
+            assert_eq!(select_privacy_monitor_rects(&[vdd]), Vec::<Rect>::new());
+            assert_eq!(select_privacy_monitor_rects(&[phys]), vec![phys.rect]);
+        }
+
+        #[test]
+        fn fit_rect_clamps_and_relocates_windows_into_virtual_work_area() {
+            let src_work = Rect { left: -3840, top: 0, right: 0, bottom: 2112 };
+            let dst_work = Rect { left: 0, top: 0, right: 3024, bottom: 1850 };
+            let normal = Rect { left: -3640, top: 100, right: -1640, bottom: 1300 };
+            assert_eq!(
+                fit_rect_into_work_area(normal, src_work, dst_work),
+                Rect { left: 200, top: 100, right: 2200, bottom: 1300 }
+            );
+            let oversized = Rect { left: -3800, top: 20, right: -100, bottom: 2050 };
+            assert_eq!(
+                fit_rect_into_work_area(oversized, src_work, dst_work),
+                Rect { left: 0, top: 0, right: 3024, bottom: 1850 }
+            );
+        }
+
+        #[test]
+        fn shift_source_positions_moves_virtual_display_to_origin() {
+            let mut modes = vec![
+                unsafe { std::mem::zeroed::<dpi_scale::DisplayConfigModeInfo>() },
+                unsafe { std::mem::zeroed::<dpi_scale::DisplayConfigModeInfo>() },
+            ];
+            modes[0].info_type = 1;
+            modes[0].payload[3] = 0;
+            modes[0].payload[4] = 0;
+            modes[1].info_type = 1;
+            modes[1].payload[3] = 3840;
+            modes[1].payload[4] = 120;
+
+            assert_eq!(
+                dpi_scale::shift_source_positions_for_primary(&mut modes, 1),
+                Some((3840, 120))
+            );
+            assert_eq!(modes[1].payload[3] as i32, 0);
+            assert_eq!(modes[1].payload[4] as i32, 0);
+            assert_eq!(modes[0].payload[3] as i32, -3840);
+            assert_eq!(modes[0].payload[4] as i32, -120);
+            // Calling again is a no-op once already at origin.
+            assert_eq!(
+                dpi_scale::shift_source_positions_for_primary(&mut modes, 1),
+                Some((0, 0))
+            );
         }
 
         #[test]

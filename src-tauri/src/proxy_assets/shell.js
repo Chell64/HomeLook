@@ -311,8 +311,8 @@
     zone.innerHTML = `
       <button type="button" class="hl-capsule-handle" id="hl-cap-handle" title="点击展开工具栏" aria-label="展开工具栏" aria-expanded="false"></button>
       <div id="homelook-capsule">
-        <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"></button>
-        <span class="hl-cap-status" id="hl-cap-status"></span>
+        <button type="button" class="hl-cap-btn hl-cap-host" id="hl-cap-host" aria-controls="hl-stream-popover" aria-expanded="false" aria-label="串流设置"><svg class="hl-cap-host-ico" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/></svg><span class="hl-cap-host-name" id="hl-cap-host-name"></span></button>
+        <span class="hl-cap-status" id="hl-cap-status" hidden></span>
         <button type="button" class="hl-cap-btn" id="hl-cap-screen" style="display:none">切屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-split" style="display:none">分屏</button>
         <button type="button" class="hl-cap-btn" id="hl-cap-vdd" style="display:none">虚拟屏</button>
@@ -431,8 +431,10 @@
       </div>`;
     document.body.appendChild(inputLayer);
     const hostButton = document.getElementById("hl-cap-host");
+    const hostNameEl = document.getElementById("hl-cap-host-name");
     const streamStatus = document.getElementById("hl-cap-status");
-    hostButton.textContent = hostName;
+    if (hostNameEl) hostNameEl.textContent = hostName;
+    else hostButton.textContent = hostName;
     if (ctx.controllerOs === "macos" || ctx.controllerOs === "windows") {
       document.body.classList.add("hl-os-" + ctx.controllerOs);
     }

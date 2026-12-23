@@ -523,26 +523,35 @@ body.hl-os-macos #hl-ime-bar {
   overflow-wrap: anywhere;
 }
 .hl-cap-btn.hl-cap-host {
-  display: block;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   font-weight: 600;
-  color: #cbd5e1;
-  padding: 4px 8px;
-  max-width: 150px;
+  color: #f1f5f9;
+  background: rgba(255, 255, 255, .1);
+  padding: 4px 10px;
+  max-width: 168px;
   white-space: nowrap;
+}
+.hl-cap-host-ico {
+  flex: none;
+  opacity: 0.82;
+}
+.hl-cap-host-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.hl-cap-host:hover {
+  background: rgba(255, 255, 255, .18);
+}
 .hl-cap-host[aria-expanded="true"] {
-  background: rgba(255, 255, 255, .13);
+  background: rgba(14, 165, 233, .28);
+  color: #7dd3fc;
 }
 .hl-cap-status {
-  border-radius: 999px;
-  padding: 3px 7px;
-  background: rgba(255, 255, 255, .08);
-  color: #94a3b8;
-  font-size: 11px;
-  white-space: nowrap;
+  display: none !important;
 }
 .hl-cap-btn {
   display: inline-flex;

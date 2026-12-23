@@ -1916,7 +1916,8 @@ async fn handle_window_control_action(
 ) -> Value {
     let action = body["action"].as_str().unwrap_or_default();
     let vdd_enter = valid_vdd_enter_action(action);
-    let vdd_action = vdd_enter || action == "vdd_exit";
+    let vdd_action = vdd_enter
+        || matches!(action, "vdd_exit" | "exclude_physical" | "restore_physical");
     let _vdd_action_guard = if vdd_action {
         Some(meta.vdd_action_lock.lock().await)
     } else {
@@ -2043,7 +2044,7 @@ async fn handle_window_control_action(
             ).await;
             let ok = result.as_ref().and_then(|body| body["ok"].as_bool());
             // An enter failure can leave a lease that still needs to be released.
-            if !vdd_enter && ok == Some(true) {
+            if action == "vdd_exit" && ok == Some(true) {
                 meta.vdd_needs_exit.store(false, Ordering::Release);
             }
             result.unwrap_or(Value::Null)
@@ -2186,6 +2187,25 @@ async fn handle_window_control_action(
                 "physicalExcluded": physical_excluded,
             })
         }
+        "set_dpi_scale" if !is_split => {
+            let percent = body["percent"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            if !crate::protocol::is_valid_remote_dpi_scale(percent) {
+                return json!({ "ok": false, "error": "无效的缩放比例" });
+            }
+            let dpi_action = format!("set_dpi_scale:{percent}");
+            let (_, result) = request_host_action(
+                meta.fwd_hs,
+                &meta.passcode,
+                &meta.session_id,
+                &dpi_action,
+                Duration::from_secs(4),
+            )
+            .await;
+            result.unwrap_or_else(|| json!({ "ok": false }))
+        }
         "save_stream_settings" => {
             let Some(patch) = body["settings"].as_object() else {
                 return json!({ "ok": false, "error": "invalid stream settings object" });
@@ -2223,7 +2243,7 @@ fn valid_vdd_enter_action(action: &str) -> bool {
             (min..=max).contains(&value) && (!even || value % 2 == 0)
         })
     };
-    in_range(width, 1280, 3840, true) && in_range(height, 720, 2400, true) && in_range(fps, 30, 240, false)
+    in_range(width, 640, 4096, true) && in_range(height, 480, 2560, true) && in_range(fps, 30, 240, false)
 }
 
 #[cfg(windows)]
@@ -2470,13 +2490,30 @@ fn rewrite_stream_resolution(text: &str) -> String {
     text.replacen(
         "export function devicePixelSize(win) {",
         r#"export function devicePixelSize(win) {
-    if (globalThis.__HOMELOOK_PROXY__ && globalThis.__HOMELOOK_FULLSCREEN__) {
+    const _hlCap = (sz) => {
+        if (!sz || !globalThis.__HOMELOOK_PROXY__ || globalThis.__HOMELOOK_PERF_MODE__ !== 'latency') return sz;
+        const capH = globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ > 0 ? globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ : 1200;
+        if (!(sz.width > 0 && sz.height > 0) || sz.height <= capH) return sz;
+        const h = capH & ~1;
+        return { width: Math.max(640, Math.round((sz.width * h) / sz.height) & ~1), height: h };
+    };
+    if (globalThis.__HOMELOOK_PROXY__) {
         const w = win || globalThis.window;
-        const iw = w?.innerWidth, ih = w?.innerHeight;
-        if (iw > 0 && ih > 0) {
-            const dpr = w.devicePixelRatio > 0 ? w.devicePixelRatio : 1;
-            const a = Math.round(iw * dpr) & ~1, b = Math.round(ih * dpr) & ~1;
-            if (a > 0 && b > 0) return { width: Math.max(a, b), height: Math.min(a, b) };
+        if (globalThis.__HOMELOOK_FULLSCREEN__) {
+            const iw = w?.innerWidth, ih = w?.innerHeight;
+            if (iw > 0 && ih > 0) {
+                const dpr = w.devicePixelRatio > 0 ? w.devicePixelRatio : 1;
+                const a = Math.round(iw * dpr) & ~1, b = Math.round(ih * dpr) & ~1;
+                if (a > 0 && b > 0) return _hlCap({ width: Math.max(a, b), height: Math.min(a, b) });
+            }
+        }
+        if (globalThis.__HOMELOOK_PERF_MODE__ === 'latency') {
+            const s = w && w.screen;
+            if (s && s.width > 0 && s.height > 0) {
+                const dpr = w.devicePixelRatio > 0 ? w.devicePixelRatio : 1;
+                const a = Math.round(s.width * dpr) & ~1, b = Math.round(s.height * dpr) & ~1;
+                if (a > 0 && b > 0) return _hlCap({ width: Math.max(a, b), height: Math.min(a, b) });
+            }
         }
     }"#,
         1,
@@ -3116,6 +3153,13 @@ assert.deepEqual(devicePixelSize({ innerWidth: 701, innerHeight: 901 }), { width
 assert.deepEqual(devicePixelSize({ innerWidth: 0, screen: window.screen }), window.screen);
 globalThis.__HOMELOOK_FULLSCREEN__ = false;
 assert.deepEqual(devicePixelSize(), window.screen);
+globalThis.__HOMELOOK_PERF_MODE__ = 'latency';
+globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = 1080;
+globalThis.__HOMELOOK_FULLSCREEN__ = true;
+assert.deepEqual(devicePixelSize({ innerWidth: 1512, innerHeight: 949, devicePixelRatio: 2 }), { width: 1720, height: 1080 });
+globalThis.__HOMELOOK_FULLSCREEN__ = false;
+assert.deepEqual(devicePixelSize({ screen: { width: 1512, height: 982 }, devicePixelRatio: 2 }), { width: 1662, height: 1080 });
+globalThis.__HOMELOOK_PERF_MODE__ = 'balanced';
 "#;
         run_node(&format!("{script}\n{test}"));
     }

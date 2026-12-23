@@ -499,7 +499,14 @@ mod windows {
             }
             if excluded {
                 if self.status.physical_excluded {
-                    return Ok(());
+                    // Re-verify live CCD topology instead of trusting cached state: external DP/USB-C
+                    // monitors can bounce HPD after sleep and cause Windows CCD to re-attach them.
+                    return self
+                        .display_raw(
+                            self.session,
+                            DisplayAction::ExcludePhysical(self.ccd_backup.clone()),
+                        )
+                        .map(|_| ());
                 }
                 let (_, snapshot_json) =
                     self.display_raw(self.session, DisplayAction::SnapshotPhysical)?;

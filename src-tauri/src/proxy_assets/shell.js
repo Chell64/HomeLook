@@ -49,6 +49,20 @@
       ...(gamepad === undefined ? {} : { gamepad_enabled: gamepad })
     };
   }
+  function syncPerfModeGlobals(raw) {
+    const mode = raw?.performance_mode === "latency" || raw?.performance_mode === "quality"
+      ? raw.performance_mode : "balanced";
+    const fps = Number(raw?.fps) || 60;
+    globalThis.__HOMELOOK_PERF_MODE__ = mode;
+    globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = fps >= 100 ? 1080 : 1200;
+    try {
+      if (mode === "latency") {
+        localStorage.removeItem("mw_pacing");
+        localStorage.removeItem("mw_jitter_auto");
+      }
+    } catch (_) {}
+  }
+  syncPerfModeGlobals(ctx.rawStreamSettings);
   try {
     localStorage.setItem("mw_self_stream_warn", "off");
     const desired = { ...ctx.moonlightSettings, ...streamInputs(), quality_preset: ctx.rawStreamSettings?.quality_preset };
@@ -324,21 +338,31 @@
       </div>
       <div id="hl-clip-popover" hidden>
         <div class="hl-clip-head">
-          <span class="hl-clip-title">本地剪贴板预览</span>
+          <span class="hl-clip-title">剪贴板</span>
           <span class="hl-clip-meta" id="hl-clip-meta"></span>
+          <span class="hl-clip-spacer"></span>
+          <button type="button" class="hl-cap-btn hl-clip-head-btn" id="hl-clip-clear" hidden>清空</button>
+          <button type="button" class="hl-cap-btn hl-clip-head-btn" id="hl-clip-refresh">刷新</button>
         </div>
-        <textarea id="hl-clip-text" rows="4" placeholder="本地剪贴板为空，也可以直接输入要发送的文本" spellcheck="false"></textarea>
+        <div id="hl-clip-list" role="list"></div>
+        <div class="hl-clip-compose">
+          <input id="hl-clip-text" type="text" placeholder="输入文本，回车发送到远程" autocomplete="off" spellcheck="false">
+          <button type="button" class="hl-cap-btn is-active" id="hl-clip-send">粘贴</button>
+        </div>
         <div class="hl-sp-actions hl-clip-actions">
-          <button type="button" class="hl-cap-btn" id="hl-clip-refresh">刷新</button>
           <button type="button" class="hl-cap-btn" id="hl-clip-img-send" title="本机 → 被控端">发送图片</button>
           <button type="button" class="hl-cap-btn" id="hl-clip-img-read">取回图片</button>
           <span class="hl-clip-spacer"></span>
           <button type="button" class="hl-cap-btn" id="hl-clip-cancel">关闭</button>
-          <button type="button" class="hl-cap-btn is-active" id="hl-clip-send">粘贴到远程</button>
         </div>
       </div>
       <div id="hl-stream-popover" hidden>
         <div class="hl-sp-grid">
+          <label class="hl-sp-full">策略<select id="hl-sp-perf">
+            <option value="latency">性能优先（低延迟）</option>
+            <option value="balanced">均衡</option>
+            <option value="quality">画质优先</option>
+          </select></label>
           <label>画质<select id="hl-sp-quality">
             <option value="smooth">流畅 20M</option><option value="hd">高清 40M</option>
             <option value="original">原画 60M</option><option value="custom">自定义 (CBR)</option>
@@ -347,14 +371,29 @@
           <label>分辨率<select id="hl-sp-resolution">
             <option value="device">匹配窗口</option><option value="source">匹配源画面</option>
             <option value="1080p">1080P</option><option value="1440p">1440P</option><option value="2160p">2160P</option>
+            <option value="custom">自定义</option>
           </select></label>
           <label>帧率<select id="hl-sp-fps">
             <option value="0">自动</option><option value="30">30</option><option value="60">60</option>
             <option value="120">120</option><option value="144">144</option>
             <option value="240">240</option>
           </select></label>
-          <label>画面缩放<select id="hl-sp-scale">
+          <label class="hl-sp-full" id="hl-sp-custom-res-field" hidden>自定义分辨率 (px)
+            <div class="hl-sp-res-pair">
+              <input id="hl-sp-custom-w" type="number" min="640" max="4096" step="2" required>
+              <span class="hl-sp-res-sep">×</span>
+              <input id="hl-sp-custom-h" type="number" min="480" max="2560" step="2" required>
+            </div>
+          </label>
+          <label>本地缩放<select id="hl-sp-scale">
             <option value="contain">等比适应</option><option value="fill">铺满全屏</option>
+            <option value="native">1:1 原尺寸</option><option value="custom">自定义缩放</option>
+          </select></label>
+          <label id="hl-sp-scale-pct-field" hidden>缩放比例 (%)<input id="hl-sp-scale-pct" type="number" min="50" max="200" step="5" required></label>
+          <label id="hl-sp-dpi-field">远程系统缩放<select id="hl-sp-dpi">
+            <option value="0">自动</option><option value="100">100%</option><option value="125">125%</option>
+            <option value="150">150%</option><option value="175">175%</option><option value="200">200%</option>
+            <option value="225">225%</option><option value="250">250%</option><option value="300">300%</option>
           </select></label>
           <label>编码<select id="hl-sp-codec">
             <option value="auto">自动</option><option value="hevc">HEVC</option>
@@ -368,6 +407,7 @@
             <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
             <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
           </div>
+          <label class="hl-sp-mic-dev" id="hl-mic-dev-row">麦克风设备<select id="hl-sp-mic-dev"><option value="">系统默认</option></select></label>
           <div id="hl-hdr-hint" class="hl-hdr-hint" hidden></div>
         </div>
         <div class="hl-sp-actions">
@@ -385,7 +425,6 @@
     inputLayer.id = "hl-input-layer";
     inputLayer.innerHTML = `
       <div id="hl-drop" hidden>松开发送到被控端下载目录</div>
-      <div id="hl-ime-preedit" hidden aria-live="polite"></div>
       <div id="hl-ime-bar" hidden>
         <input id="hl-ime" type="text" aria-label="本地输入法" placeholder="本地输入，回车发送" autocomplete="off" spellcheck="false">
         <button type="button" class="hl-cap-btn" id="hl-ime-close" aria-label="关闭输入法栏">×</button>
@@ -578,51 +617,122 @@
     const guardedApps = new WeakSet();
     const scaledViews = new WeakSet();
     const presetBitrates = { smooth: 20, hd: 40, original: 60 };
+    const allowedDpiScales = [0, 100, 125, 150, 175, 200, 225, 250, 300];
     let draftStreamSettings = normalizeStreamDraft(ctx.rawStreamSettings || {});
+    syncPerfModeGlobals(draftStreamSettings);
     let displayScale;
+    let displayScalePercent = draftStreamSettings.scale_percent;
+    let activeVddMode = null;
+    let initialDpiApplied = false;
+    let pendingVddReexclude = false;
+    let pendingDpiReapply = false;
     const popover = document.getElementById("hl-stream-popover");
     const keys = document.getElementById("hl-keys");
     const keysButton = document.getElementById("hl-cap-keys");
     const clipButton = document.getElementById("hl-cap-clip");
     const clipPopover = document.getElementById("hl-clip-popover");
+    const clipList = document.getElementById("hl-clip-list");
+    const clipClear = document.getElementById("hl-clip-clear");
     const clipText = document.getElementById("hl-clip-text");
     const clipMeta = document.getElementById("hl-clip-meta");
     const hdrHint = document.getElementById("hl-hdr-hint");
     const micField = document.getElementById("hl-sp-mic");
+    const micDevField = document.getElementById("hl-sp-mic-dev");
     const padField = document.getElementById("hl-sp-gamepad");
+    const dpiFieldWrap = document.getElementById("hl-sp-dpi-field");
+    if (dpiFieldWrap && (ctx.remoteOs === "macos" || isSplitWindow)) dpiFieldWrap.hidden = true;
     const applyButton = document.getElementById("hl-sp-apply");
     popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = clipPopover.onkeydown = clipPopover.onkeyup = event => {
       event.stopPropagation();
       if (event.key === "Escape" && !applyButton.disabled) closePopover();
     };
     const fields = Object.fromEntries(Object.entries({
-      quality_preset: "quality", bitrate_mbps: "bitrate", resolution: "resolution",
-      fps: "fps", scale_mode: "scale", video_codec: "codec", chroma_444: "chroma",
+      performance_mode: "perf", quality_preset: "quality", bitrate_mbps: "bitrate",
+      resolution: "resolution", custom_width: "custom-w", custom_height: "custom-h",
+      fps: "fps", scale_mode: "scale", scale_percent: "scale-pct",
+      remote_dpi_scale: "dpi", video_codec: "codec", chroma_444: "chroma",
       hdr: "hdr", video_enhancement: "enhance", mute_host_audio: "mute",
     }).map(([key, id]) => [key, document.getElementById("hl-sp-" + id)]));
     const toggleFields = ["chroma_444", "hdr", "video_enhancement", "mute_host_audio"];
+    if (fields.performance_mode) {
+      fields.performance_mode.onchange = () => {
+        if (fields.performance_mode.value === "latency") {
+          fields.chroma_444.checked = false;
+          fields.hdr.checked = false;
+          fields.video_enhancement.checked = false;
+        }
+      };
+    }
     fields.chroma_444.onchange = () => {
+      if (fields.chroma_444.checked && fields.performance_mode?.value === "latency") {
+        fields.performance_mode.value = "balanced";
+      }
       if (fields.chroma_444.checked && fields.hdr.checked) {
         fields.hdr.checked = false;
         showToast("4:4:4 与 HDR 不能同时开启，已自动取消 HDR");
       }
     };
     fields.hdr.onchange = () => {
+      if (fields.hdr.checked && fields.performance_mode?.value === "latency") {
+        fields.performance_mode.value = "balanced";
+      }
       if (fields.hdr.checked && fields.chroma_444.checked) {
         fields.chroma_444.checked = false;
         showToast("HDR 与 4:4:4 不能同时开启，已自动取消 4:4:4");
+      }
+    };
+    fields.video_enhancement.onchange = () => {
+      if (fields.video_enhancement.checked && fields.performance_mode?.value === "latency") {
+        fields.performance_mode.value = "balanced";
       }
     };
     function clampBitrate(value) {
       const bitrate = Number(value ?? presetBitrates.original);
       return Number.isFinite(bitrate) ? Math.min(120, Math.max(5, Math.round(bitrate))) : presetBitrates.original;
     }
+    function clampCustomWidth(value) {
+      const n = Number(value ?? 1920);
+      return Number.isFinite(n) ? Math.min(4096, Math.max(640, Math.round(n) & ~1)) : 1920;
+    }
+    function clampCustomHeight(value) {
+      const n = Number(value ?? 1080);
+      return Number.isFinite(n) ? Math.min(2560, Math.max(480, Math.round(n) & ~1)) : 1080;
+    }
+    function clampScalePercent(value) {
+      const n = Number(value ?? 100);
+      return Number.isFinite(n) ? Math.min(200, Math.max(50, Math.round(n))) : 100;
+    }
+    function clampDpiScale(value) {
+      const n = Number(value ?? 0);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      let best = 100, diff = Infinity;
+      for (const step of allowedDpiScales) {
+        if (step === 0) continue;
+        const d = Math.abs(step - n);
+        if (d < diff) { diff = d; best = step; }
+      }
+      return best;
+    }
+    function normalizeScaleMode(mode) {
+      return mode === "fill" || mode === "native" || mode === "custom" ? mode : "contain";
+    }
+    function normalizePerfMode(mode) {
+      return mode === "latency" || mode === "quality" ? mode : "balanced";
+    }
     function normalizeStreamDraft(settings) {
       const preset = settings.quality_preset;
+      const perf = normalizePerfMode(settings.performance_mode);
       return {
         ...settings,
+        performance_mode: perf,
         quality_preset: preset === "custom" || Object.hasOwn(presetBitrates, preset) ? preset : "original",
         bitrate_mbps: clampBitrate(settings.bitrate_mbps),
+        custom_width: clampCustomWidth(settings.custom_width),
+        custom_height: clampCustomHeight(settings.custom_height),
+        scale_mode: normalizeScaleMode(settings.scale_mode),
+        scale_percent: clampScalePercent(settings.scale_percent),
+        remote_dpi_scale: clampDpiScale(settings.remote_dpi_scale),
+        ...(perf === "latency" ? { chroma_444: false, hdr: false, video_enhancement: false } : {}),
       };
     }
     let hasLiveFrame = false;
@@ -665,17 +775,31 @@
         settings.stream_match_display = false;
         settings.stream_allow_upscale = false;
       }
-      const wantHdr = Boolean(draftStreamSettings.hdr && !draftStreamSettings.chroma_444);
-      const wantChroma = Boolean(draftStreamSettings.chroma_444 && !draftStreamSettings.hdr);
-      if (wantChroma) {
+      const perf = draftStreamSettings.performance_mode;
+      if (perf === "latency") {
         settings.hdr_enabled = false;
-        if (settings.chroma_444_enabled !== false) settings.chroma_444_enabled = true;
-      } else if (wantHdr) {
         settings.chroma_444_enabled = false;
-        if (settings.hdr_enabled !== false) settings.hdr_enabled = true;
+        settings.video_enhancement = "off";
+        settings.tearing_enabled = true;
+        settings.tearing_default_v2 = true;
+        settings.video_worker = "off";
       } else {
-        settings.hdr_enabled = false;
-        settings.chroma_444_enabled = false;
+        if (perf === "quality") {
+          settings.tearing_enabled = false;
+          settings.tearing_default_v2 = true;
+        }
+        const wantHdr = Boolean(draftStreamSettings.hdr && !draftStreamSettings.chroma_444);
+        const wantChroma = Boolean(draftStreamSettings.chroma_444 && !draftStreamSettings.hdr);
+        if (wantChroma) {
+          settings.hdr_enabled = false;
+          if (settings.chroma_444_enabled !== false) settings.chroma_444_enabled = true;
+        } else if (wantHdr) {
+          settings.chroma_444_enabled = false;
+          if (settings.hdr_enabled !== false) settings.hdr_enabled = true;
+        } else {
+          settings.hdr_enabled = false;
+          settings.chroma_444_enabled = false;
+        }
       }
       const adaptive = adaptiveBitrate(settings);
       const rate = limitedRate(settings.stream_bitrate, adaptive);
@@ -822,23 +946,113 @@
         sample.pending = false;
       }
     }
-    function applyDisplayScale(mode) {
-      displayScale = mode === "fill" ? "fill" : "contain";
+    let mediaBoxW = 0, mediaBoxH = 0, mediaPanX = 0, mediaPanY = 0;
+    function setRootCssVar(name, value) {
+      try {
+        const style = document.documentElement?.style;
+        if (!style) return;
+        if (value == null) style.removeProperty?.(name);
+        else style.setProperty?.(name, value);
+      } catch (_) {}
+    }
+    function updateDisplayPan(clientX, clientY, sv = window.__HOMELOOK_APP__?.streamView) {
+      if (displayScale !== "native" && displayScale !== "custom") return;
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      const maxX = vw > 0 ? Math.max(0, (mediaBoxW - vw) / 2) : 0;
+      const maxY = vh > 0 ? Math.max(0, (mediaBoxH - vh) / 2) : 0;
+      const nx = vw > 0 && Number.isFinite(clientX) ? Math.max(0, Math.min(1, clientX / vw)) : 0.5;
+      const ny = vh > 0 && Number.isFinite(clientY) ? Math.max(0, Math.min(1, clientY / vh)) : 0.5;
+      const nextX = maxX > 0 ? Math.round((0.5 - nx) * 2 * maxX) : 0;
+      const nextY = maxY > 0 ? Math.round((0.5 - ny) * 2 * maxY) : 0;
+      if (nextX === mediaPanX && nextY === mediaPanY) return;
+      mediaPanX = nextX;
+      mediaPanY = nextY;
+      setRootCssVar("--hl-pan-x", mediaPanX + "px");
+      setRootCssVar("--hl-pan-y", mediaPanY + "px");
+      sv?._invalidateMediaRect?.();
+    }
+    function readStreamIntrinsicSize(sv) {
+      if (!sv) return [0, 0];
+      const el = sv._displayEl?.() || sv.canvas || sv.videoEl;
+      if (typeof sv._surfaceIntrinsic === "function" && el) {
+        const pair = sv._surfaceIntrinsic(el);
+        if (Array.isArray(pair) && pair[0] > 0 && pair[1] > 0) return pair;
+      }
+      const w = (el === sv.videoEl ? el?.videoWidth : el?.width) || sv._frameSize?.width || sv._frameSize?.w || 0;
+      const h = (el === sv.videoEl ? el?.videoHeight : el?.height) || sv._frameSize?.height || sv._frameSize?.h || 0;
+      return w > 0 && h > 0 ? [w, h] : [0, 0];
+    }
+    function syncDisplayScaleLayout(sv = window.__HOMELOOK_APP__?.streamView) {
+      const exact = displayScale === "native" || displayScale === "custom";
+      if (!exact) {
+        if (mediaBoxW || mediaBoxH || mediaPanX || mediaPanY) {
+          mediaBoxW = mediaBoxH = mediaPanX = mediaPanY = 0;
+          setRootCssVar("--hl-media-w", null);
+          setRootCssVar("--hl-media-h", null);
+          setRootCssVar("--hl-pan-x", null);
+          setRootCssVar("--hl-pan-y", null);
+        }
+        return;
+      }
+      const [iw, ih] = readStreamIntrinsicSize(sv);
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      let targetW, targetH;
+      if (displayScale === "native") {
+        if (!(iw > 0 && ih > 0)) return;
+        const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+        targetW = Math.max(160, Math.round(iw / dpr));
+        targetH = Math.max(120, Math.round(ih / dpr));
+      } else {
+        const factor = clampScalePercent(displayScalePercent) / 100;
+        if (iw > 0 && ih > 0) {
+          const fit = Math.min(vw / iw, vh / ih);
+          targetW = Math.max(160, Math.round(iw * fit * factor));
+          targetH = Math.max(120, Math.round(ih * fit * factor));
+        } else {
+          targetW = Math.max(160, Math.round(vw * factor));
+          targetH = Math.max(120, Math.round(vh * factor));
+        }
+      }
+      if (targetW !== mediaBoxW || targetH !== mediaBoxH) {
+        mediaBoxW = targetW;
+        mediaBoxH = targetH;
+        setRootCssVar("--hl-media-w", targetW + "px");
+        setRootCssVar("--hl-media-h", targetH + "px");
+        sv?._invalidateMediaRect?.();
+      }
+      updateDisplayPan(lastPointerX, lastPointerY, sv);
+    }
+    function applyDisplayScale(mode, percent = displayScalePercent) {
+      displayScale = normalizeScaleMode(mode);
+      displayScalePercent = clampScalePercent(percent);
       try { localStorage.setItem("mw-hl-display-scale", displayScale); } catch (_) {}
       document.body.classList.toggle("hl-scale-fill", displayScale === "fill");
+      document.body.classList.toggle("hl-scale-exact", displayScale === "native" || displayScale === "custom");
       const sv = window.__HOMELOOK_APP__?.streamView;
+      syncDisplayScaleLayout(sv);
       sv?._invalidateMediaRect?.();
       sv?._applyHostCursor?.();
       sv?._placeClientCursor?.();
     }
-    applyDisplayScale(draftStreamSettings.scale_mode);
+    let lastPointerX = Math.round((window.innerWidth || 1280) / 2);
+    let lastPointerY = Math.round((window.innerHeight || 800) / 2);
+    applyDisplayScale(draftStreamSettings.scale_mode, draftStreamSettings.scale_percent);
     refreshStreamStatusBadge();
 
     const handleButton = document.getElementById("hl-cap-handle");
-    function refreshBitrateField() {
-      document.getElementById("hl-sp-bitrate-field").hidden = fields.quality_preset.value !== "custom";
+    function refreshConditionalFields() {
+      const bitrateWrap = document.getElementById("hl-sp-bitrate-field");
+      if (bitrateWrap) bitrateWrap.hidden = fields.quality_preset.value !== "custom";
+      const customResWrap = document.getElementById("hl-sp-custom-res-field");
+      if (customResWrap) customResWrap.hidden = fields.resolution.value !== "custom";
+      const scalePctWrap = document.getElementById("hl-sp-scale-pct-field");
+      if (scalePctWrap) scalePctWrap.hidden = fields.scale_mode.value !== "custom";
     }
-    fields.quality_preset.onchange = refreshBitrateField;
+    fields.quality_preset.onchange = refreshConditionalFields;
+    fields.resolution.onchange = refreshConditionalFields;
+    fields.scale_mode.onchange = refreshConditionalFields;
     function isLocalFocusTarget(el) {
       if (!el || el === document.body || el === document.documentElement) return false;
       const tag = String(el.tagName || "").toLowerCase();
@@ -855,7 +1069,19 @@
       if (typeof view._focusKeyField === "function") view._focusKeyField();
       else view._keyField.focus?.({ preventScroll: true });
     }
-    window.addEventListener("focus", focusMacKeyField);
+    let lastFocusClipPoll = 0;
+    window.addEventListener("focus", () => {
+      focusMacKeyField();
+      if (!hasLiveFrame || closingSent) return;
+      const now = Date.now();
+      if (now - lastFocusClipPoll < 1500) return;
+      lastFocusClipPoll = now;
+      void postWindowAction("read_clipboard").then(result => {
+        if (result?.ok && typeof result.text === "string" && result.text) {
+          recordClipboardHistory(result.text);
+        }
+      });
+    });
     document.addEventListener?.("visibilitychange", () => {
       if (document.visibilityState !== "hidden") focusMacKeyField();
     });
@@ -890,41 +1116,59 @@
       zone.classList.add("is-pinned");
       keysButton.setAttribute("aria-expanded", "true");
     };
-    const imePreedit = document.getElementById("hl-ime-preedit");
-    let lastPointerX = Math.round((window.innerWidth || 1280) / 2);
-    let lastPointerY = Math.round((window.innerHeight || 800) / 2);
-    function positionKeyField(kf) {
+    let imeMeasureCtx = null;
+    function measureImeTextWidth(text) {
+      if (!text) return 0;
+      try {
+        if (!imeMeasureCtx && typeof document.createElement === "function") {
+          const c = document.createElement("canvas");
+          imeMeasureCtx = c?.getContext?.("2d") || null;
+          if (imeMeasureCtx) {
+            imeMeasureCtx.font = '500 14px -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif';
+          }
+        }
+        if (imeMeasureCtx) return Math.ceil(imeMeasureCtx.measureText(text).width);
+      } catch (_) {}
+      return text.length * 14;
+    }
+    function positionKeyField(kf, widthOverride = 0) {
       if (!kf?.style) return;
       const w = window.innerWidth || 1280;
       const h = window.innerHeight || 800;
-      kf.style.left = Math.max(8, Math.min(w - 24, Math.round(lastPointerX))) + "px";
-      kf.style.top = Math.max(8, Math.min(h - 28, Math.round(lastPointerY))) + "px";
+      const boxW = widthOverride > 0 ? widthOverride : 160;
+      kf.style.left = Math.max(8, Math.min(w - boxW - 8, Math.round(lastPointerX))) + "px";
+      kf.style.top = Math.max(8, Math.min(h - 38, Math.round(lastPointerY))) + "px";
     }
-    function positionImePreedit() {
-      if (!imePreedit?.style) return;
-      const w = window.innerWidth || 1280;
-      const h = window.innerHeight || 800;
-      imePreedit.style.left = Math.max(8, Math.min(w - 180, Math.round(lastPointerX))) + "px";
-      imePreedit.style.top = Math.max(8, Math.min(h - 36, Math.round(lastPointerY) - 34)) + "px";
-    }
-    function updateImePreedit(text) {
-      if (!imePreedit) return;
+    function syncKeyFieldComposition(kf, text) {
+      if (!kf) return;
       const value = typeof text === "string" ? text : "";
       if (!value) {
-        imePreedit.textContent = "";
-        imePreedit.hidden = true;
+        kf.classList?.remove?.("hl-ime-composing");
+        if (kf.style) kf.style.width = "";
+        positionKeyField(kf);
         return;
       }
-      positionImePreedit();
-      imePreedit.textContent = value;
-      imePreedit.hidden = false;
+      const pillW = Math.max(56, Math.min(360, measureImeTextWidth(value) + 26));
+      if (kf.style) kf.style.width = pillW + "px";
+      positionKeyField(kf, pillW);
+      kf.classList?.add?.("hl-ime-composing");
     }
+    window.addEventListener("pointermove", event => {
+      if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        if (mediaBoxW > (window.innerWidth || 0) || mediaBoxH > (window.innerHeight || 0)) {
+          updateDisplayPan(event.clientX, event.clientY);
+        }
+      }
+    }, true);
     window.addEventListener("pointerdown", event => {
       if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
         lastPointerX = event.clientX;
         lastPointerY = event.clientY;
-        positionKeyField(window.__HOMELOOK_APP__?.streamView?._keyField);
-        if (imePreedit && !imePreedit.hidden) positionImePreedit();
+        const kf = window.__HOMELOOK_APP__?.streamView?._keyField;
+        const activeW = kf?.classList?.contains?.("hl-ime-composing") ? parseInt(kf.style?.width || "0", 10) || 0 : 0;
+        positionKeyField(kf, activeW);
       }
       if (zone.contains?.(event.target)) return;
       if (!keys.hidden || !popover.hidden || !clipPopover.hidden) closePopover();
@@ -976,38 +1220,65 @@
       if (!popover.hidden) return closePopover();
       if (!keys.hidden || !clipPopover.hidden) closePopover();
       refreshMicField();
+      void refreshMicDevices();
       void refreshHdrHint();
       padField.checked = inputPrefs.gamepad;
       for (const [key, field] of Object.entries(fields)) {
+        if (!field) continue;
         if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
         else field.value = String(draftStreamSettings[key] ?? "");
       }
       fields.scale_mode.value = displayScale;
-      refreshBitrateField();
+      if (fields.scale_percent) fields.scale_percent.value = String(displayScalePercent);
+      refreshConditionalFields();
       popover.hidden = false;
       zone.classList.add("is-pinned");
       hostButton.setAttribute("aria-expanded", "true");
-      fields.quality_preset.focus();
+      (fields.performance_mode || fields.quality_preset).focus();
     };
     document.getElementById("hl-sp-cancel").onclick = () => {
       if (!applyButton.disabled) closePopover();
     };
+    async function applyRemoteDpiScale(percent, silent = false) {
+      if (isSplitWindow || ctx.remoteOs === "macos" || closingSent) return true;
+      const res = await postWindowAction("set_dpi_scale", { percent: clampDpiScale(percent) });
+      if (res?.ok === true) return true;
+      if (!silent) showToast(res?.error || "设置远程系统缩放失败");
+      return false;
+    }
     applyButton.onclick = async () => {
       if (applyButton.disabled) return;
       const nextSettings = { ...draftStreamSettings };
       for (const [key, field] of Object.entries(fields)) {
+        if (!field) continue;
         nextSettings[key] = toggleFields.includes(key) ? field.checked : field.value;
       }
       nextSettings.fps = Number(nextSettings.fps);
       nextSettings.bitrate_mbps = Number(nextSettings.bitrate_mbps);
+      nextSettings.custom_width = clampCustomWidth(nextSettings.custom_width);
+      nextSettings.custom_height = clampCustomHeight(nextSettings.custom_height);
+      nextSettings.scale_percent = clampScalePercent(nextSettings.scale_percent);
+      nextSettings.remote_dpi_scale = clampDpiScale(nextSettings.remote_dpi_scale);
       if (nextSettings.quality_preset === "custom" && !fields.bitrate_mbps.reportValidity()) return;
+      if (nextSettings.resolution === "custom"
+          && ((fields.custom_width && !fields.custom_width.reportValidity())
+              || (fields.custom_height && !fields.custom_height.reportValidity()))) return;
+      if (nextSettings.scale_mode === "custom" && fields.scale_percent && !fields.scale_percent.reportValidity()) return;
+      const nonCoreKeys = new Set(["scale_mode", "scale_percent", "remote_dpi_scale"]);
       const coreChanged = Object.keys(fields).some(key =>
-        key !== "scale_mode" && nextSettings[key] !== draftStreamSettings[key]);
+        !nonCoreKeys.has(key) && nextSettings[key] !== draftStreamSettings[key]);
       const mic = micField.checked, gamepad = padField.checked;
       const micChanged = mic !== micChecked;
+      const savedMicDev = loadMicDevicePref();
+      const nextMicDevId = micDevField ? String(micDevField.value || "") : (savedMicDev?.id || "");
+      const micDevChanged = Boolean(micDevField) && nextMicDevId !== (savedMicDev?.id || "");
       const padChanged = gamepad !== inputPrefs.gamepad;
-      const scaleChanged = nextSettings.scale_mode !== displayScale;
-      if (!coreChanged && !scaleChanged && !micChanged && !padChanged) return closePopover();
+      const scaleModeChanged = nextSettings.scale_mode !== displayScale;
+      const scalePctChanged = nextSettings.scale_percent !== displayScalePercent;
+      const scaleChanged = scaleModeChanged || scalePctChanged;
+      const dpiChanged = !isSplitWindow && ctx.remoteOs !== "macos"
+        && nextSettings.remote_dpi_scale !== draftStreamSettings.remote_dpi_scale;
+      if (!coreChanged && !scaleChanged && !dpiChanged && !micChanged && !micDevChanged && !padChanged) return closePopover();
       const app = window.__HOMELOOK_APP__;
       if ((coreChanged || micChanged) && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
       if (micChanged && mic && (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)) {
@@ -1016,27 +1287,74 @@
       }
 
       const previousScale = displayScale;
+      const previousScalePct = displayScalePercent;
       applyButton.disabled = true;
-      applyDisplayScale(nextSettings.scale_mode);
+      applyDisplayScale(nextSettings.scale_mode, nextSettings.scale_percent);
       const patch = !coreChanged
-        ? { scale_mode: nextSettings.scale_mode }
+        ? {
+            ...(scaleModeChanged ? { scale_mode: nextSettings.scale_mode } : {}),
+            ...(scalePctChanged ? { scale_percent: nextSettings.scale_percent } : {}),
+            ...(dpiChanged ? { remote_dpi_scale: nextSettings.remote_dpi_scale } : {}),
+          }
         : Object.fromEntries(Object.keys(fields).map(key => [key, nextSettings[key]]));
-      const res = coreChanged || scaleChanged
+      const res = coreChanged || scaleChanged || dpiChanged
         ? await postWindowAction("save_stream_settings", { settings: patch })
         : { ok: true };
       applyButton.disabled = false;
       if (!res?.ok) {
-        applyDisplayScale(previousScale);
-        return showToast(coreChanged ? "保存串流设置失败" : "保存缩放模式失败");
+        applyDisplayScale(previousScale, previousScalePct);
+        return showToast(coreChanged ? "保存串流设置失败" : "保存缩放设置失败");
       }
       draftStreamSettings = normalizeStreamDraft(res.streamSettings || { ...draftStreamSettings, ...patch });
+      syncPerfModeGlobals(draftStreamSettings);
+      applyDisplayScale(draftStreamSettings.scale_mode, draftStreamSettings.scale_percent);
+      if (micDevChanged) {
+        const picked = nextMicDevId
+          ? { id: nextMicDevId, label: micDeviceLabels.get(nextMicDevId) || nextMicDevId }
+          : null;
+        saveMicDevicePref(picked);
+      }
       if (micChanged || padChanged) {
         saveInputPrefs({ ...(micChanged ? { mic } : {}), ...(padChanged ? { gamepad } : {}) });
       }
       closePopover();
       if (!coreChanged && !micChanged) {
-        showToast("已应用");
+        if (dpiChanged) {
+          const ok = await applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, false);
+          if (ok) {
+            showToast(draftStreamSettings.remote_dpi_scale > 0
+              ? "远程缩放已设为 " + draftStreamSettings.remote_dpi_scale + "%"
+              : "远程缩放已恢复自动");
+          }
+          return;
+        }
+        if (micDevChanged && inputPrefs.mic) {
+          await switchLiveMicDevice(app, loadMicDevicePref());
+          showToast("已切换麦克风");
+        } else {
+          showToast("已应用");
+        }
         return;
+      }
+
+      if (vddState === "active") {
+        const nextVddMode = computeVddTargetMode(app);
+        const modeChanged = !activeVddMode
+          || activeVddMode.width !== nextVddMode.width
+          || activeVddMode.height !== nextVddMode.height
+          || activeVddMode.fps !== nextVddMode.fps;
+        if (modeChanged) {
+          const vddRes = await postWindowAction(`vdd_enter:${nextVddMode.width}x${nextVddMode.height}@${nextVddMode.fps}`);
+          if (vddRes?.ok === true) {
+            activeVddMode = nextVddMode;
+            pendingVddReexclude = true;
+            if (draftStreamSettings.remote_dpi_scale > 0) pendingDpiReapply = true;
+            try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          }
+        }
+      }
+      if (dpiChanged && !pendingDpiReapply) {
+        void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
       }
 
       const settings = { ...app._lastStreamingSettings, ...res.moonlight, ...streamInputs(),
@@ -1062,6 +1380,8 @@
       const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({
         mode: settings.stream_resolution,
         height: settings.stream_height,
+        customWidth: settings.stream_custom_width,
+        customHeight: settings.stream_custom_height,
       }, {
         nativeHost: true,
         virtualDisplay: app._lastStreamApp?.isMadeForStream === true,
@@ -1537,6 +1857,9 @@
       vddCleanup = postWindowAction("vdd_exit", {}, true).then(result => {
         if (result?.ok === true) {
           physicalExcludedActive = false;
+          activeVddMode = null;
+          pendingVddReexclude = false;
+          pendingDpiReapply = false;
           setVddState("off");
         } else {
           setVddState("active");
@@ -1571,6 +1894,34 @@
       showToast(rejected ? "无法开启虚拟屏，已保留物理屏" : "虚拟屏启动超时，已保留物理屏");
     }
 
+    function computeVddTargetMode(app) {
+      const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
+      const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
+      const res = draftStreamSettings.resolution;
+      if (res === "custom") {
+        return {
+          width: clampCustomWidth(draftStreamSettings.custom_width),
+          height: clampCustomHeight(draftStreamSettings.custom_height),
+          fps,
+        };
+      }
+      if (res === "1080p") return { width: 1920, height: 1080, fps };
+      if (res === "1440p") return { width: 2560, height: 1440, fps };
+      if (res === "2160p") return { width: 3840, height: 2160, fps };
+      const ratio = window.devicePixelRatio || 1;
+      const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
+      let width = evenClamped(window.innerWidth, 1280, 3840);
+      let height = evenClamped(window.innerHeight, 720, 2400);
+      if (draftStreamSettings.performance_mode === "latency") {
+        const capH = fps >= 100 ? 1080 : 1200;
+        if (height > capH) {
+          width = Math.max(640, Math.round((width * capH) / height) & ~1);
+          height = capH & ~1;
+        }
+      }
+      return { width, height, fps };
+    }
+
     async function enterVirtualDisplay(app) {
       if (!vddAvailable || vddState !== "off" || vddCleanup || openingSplit || !canSwitch(app)) return;
       defaultVddPending = false;
@@ -1579,16 +1930,12 @@
       await new Promise(resolve => setTimeout(resolve, 350));
       if (vddTransition !== transition) return;
       transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), vddDiscoveryTimeout);
-      const ratio = window.devicePixelRatio || 1;
-      const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
-      const width = evenClamped(window.innerWidth, 1280, 3840);
-      const height = evenClamped(window.innerHeight, 720, 2400);
-      const streamFps = Number(app._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
-      const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
+      const { width, height, fps } = computeVddTargetMode(app);
       try {
         transition.requested = true;
         const result = await postWindowAction(`vdd_enter:${width}x${height}@${fps}`);
         if (result?.ok !== true) return failVirtualDisplay(app, transition, result?.ok === false);
+        activeVddMode = { width, height, fps };
         while (vddTransition === transition) {
           const entry = await app.hostListView?._refreshApps?.(nativeHostUuid);
           if (vddTransition !== transition) return;
@@ -1627,6 +1974,11 @@
         return (async () => {
           if (privacyModeActive && !privacyChanging) {
             await setPrivacyCurtain(app, true, () => !closingSent && vddTransition === transition, false);
+          } else {
+            const restored = await postWindowAction("restore_physical");
+            if (restored?.ok === true && restored.physical_excluded === false) {
+              physicalExcludedActive = false;
+            }
           }
           if (vddTransition !== transition) return;
           try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
@@ -1720,9 +2072,94 @@
 
     const swap = document.getElementById("hl-swap");
     const micLabel = document.getElementById("hl-mic-state");
+    const micDeviceStorageKey = "mw-mic-device";
+    const micDeviceLabels = new Map();
     let micCapture = null;
     let micChecked = false;
     let preMicView = null;
+    function loadMicDevicePref() {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(micDeviceStorageKey) || "null");
+        if (parsed && typeof parsed.id === "string" && parsed.id) {
+          return { id: parsed.id, label: typeof parsed.label === "string" ? parsed.label : "" };
+        }
+      } catch (_) {}
+      return null;
+    }
+    function saveMicDevicePref(device) {
+      try {
+        if (device && device.id) {
+          localStorage.setItem(micDeviceStorageKey, JSON.stringify({ id: device.id, label: device.label || "" }));
+        } else {
+          localStorage.removeItem(micDeviceStorageKey);
+        }
+      } catch (_) {}
+    }
+    async function refreshMicDevices() {
+      if (!micDevField) return;
+      const saved = loadMicDevicePref();
+      const selectedId = saved?.id || "";
+      const options = [{ id: "", label: "系统默认" }];
+      micDeviceLabels.clear();
+      const mediaDevices = window.navigator?.mediaDevices || globalThis.navigator?.mediaDevices;
+      const enumFn = mediaDevices?.enumerateDevices;
+      if (typeof enumFn === "function") {
+        try {
+          const raw = await enumFn.call(mediaDevices);
+          const named = (raw || []).filter(d =>
+            d && d.kind === "audioinput" && d.deviceId && d.label
+            && d.deviceId !== "default" && d.deviceId !== "communications"
+          );
+          for (const d of named) {
+            if (!micDeviceLabels.has(d.deviceId)) {
+              micDeviceLabels.set(d.deviceId, d.label);
+              options.push({ id: d.deviceId, label: d.label });
+            }
+          }
+        } catch (_) {}
+      }
+      if (selectedId && !micDeviceLabels.has(selectedId)) {
+        const fallbackLabel = saved?.label || selectedId;
+        micDeviceLabels.set(selectedId, fallbackLabel);
+        options.push({ id: selectedId, label: fallbackLabel });
+      }
+      if (typeof document.createElement === "function") {
+        const nodes = options.map(opt => {
+          const o = document.createElement("option");
+          o.value = opt.id;
+          o.textContent = opt.label;
+          return o;
+        });
+        if (typeof micDevField.replaceChildren === "function") {
+          micDevField.replaceChildren(...nodes);
+        } else {
+          micDevField.innerHTML = "";
+          for (const n of nodes) micDevField.appendChild?.(n);
+        }
+      }
+      micDevField.value = selectedId;
+    }
+    async function switchLiveMicDevice(app, device) {
+      const view = app?.streamView;
+      const mic = micUplink(app, view);
+      if (!mic) return;
+      mic._device = device || null;
+      if (mic.muted || typeof mic.setMuted !== "function") return;
+      try {
+        await mic.setMuted(true);
+        if (closingSent || !inputPrefs.mic || app?.streamView !== view) return;
+        const sending = await mic.setMuted(false);
+        const live = mic.state ? mic.state === "live" : sending === true;
+        if (micCapture && micCapture.mic === mic) {
+          setMicState(micCapture, live ? "live" : mic.state === "denied" ? "denied" : "error");
+        }
+      } catch (_) {
+        if (micCapture && micCapture.mic === mic) setMicState(micCapture, "error");
+      }
+    }
+    (window.navigator?.mediaDevices || globalThis.navigator?.mediaDevices)?.addEventListener?.("devicechange", () => {
+      if (!popover.hidden) void refreshMicDevices();
+    });
     function refreshMicField(keepDraft = false) {
       const state = inputPrefs.mic ? micCapture?.state ?? "waiting" : "off";
       const edited = keepDraft && !popover.hidden && micField.checked !== micChecked;
@@ -1756,6 +2193,7 @@
       capture.observed = capture.mic?.state;
       capture.state = state;
       refreshMicField(true);
+      if (state === "live") void refreshMicDevices();
       if (state === "denied") showToast("麦克风权限被拒绝，请允许访问后重试");
       if (state === "error") {
         showToast(capture.reason
@@ -1934,26 +2372,28 @@
       const keyField = view._keyField;
       if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
         imeKeyFields.add(keyField);
+        keyField.rows = 1;
+        keyField.wrap = "off";
         positionKeyField(keyField);
         keyField.addEventListener("compositionstart", event => {
           if (!view._gamingMode) {
             composingViews.add(view);
-            if (event?.data) updateImePreedit(event.data);
+            syncKeyFieldComposition(keyField, event?.data || keyField.value || "");
           }
         }, true);
         keyField.addEventListener("compositionupdate", event => {
-          if (view._gamingMode) return updateImePreedit("");
+          if (view._gamingMode) return syncKeyFieldComposition(keyField, "");
           composingViews.add(view);
-          updateImePreedit(event?.data || keyField.value || "");
+          syncKeyFieldComposition(keyField, event?.data || keyField.value || "");
         }, true);
         keyField.addEventListener("blur", () => {
           composingViews.delete(view);
           swallowedSet(view).clear();
-          updateImePreedit("");
+          syncKeyFieldComposition(keyField, "");
         }, true);
         keyField.addEventListener("compositionend", event => {
           composingViews.delete(view);
-          updateImePreedit("");
+          syncKeyFieldComposition(keyField, "");
           const deadConsumed = deadConsumedViews.get(view) === true;
           deadConsumedViews.delete(view);
           imeKeyPendingViews.delete(view);
@@ -1966,9 +2406,9 @@
           setTimeout(() => { keyField.value = ""; }, 0);
         }, true);
         keyField.addEventListener("input", event => {
-          if (view._gamingMode) return updateImePreedit("");
+          if (view._gamingMode) return syncKeyFieldComposition(keyField, "");
           if (event.isComposing || composingViews.has(view)) {
-            updateImePreedit(keyField.value || event.data || "");
+            syncKeyFieldComposition(keyField, keyField.value || event.data || "");
             return;
           }
           if (!event.data) return;
@@ -2150,25 +2590,125 @@
     document.getElementById("hl-clip-img-send").onclick = sendClipboardImage;
     document.getElementById("hl-clip-img-read").onclick = readClipboardImage;
 
-    function updateClipMeta() {
-      if (!clipMeta) return;
-      const len = clipText.value.length;
-      clipMeta.textContent = len > 0 ? len + " 字符" : "空";
+    const clipHistoryKey = "homelook_clip_history_v1";
+    const clipHistoryLimit = 20;
+    let clipHistory = (() => {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(clipHistoryKey) || "[]");
+        if (Array.isArray(parsed)) {
+          return parsed.filter(item => typeof item === "string" && item.length > 0).slice(0, clipHistoryLimit);
+        }
+      } catch (_) {}
+      return [];
+    })();
+    function saveClipboardHistory() {
+      try { localStorage.setItem(clipHistoryKey, JSON.stringify(clipHistory)); } catch (_) {}
     }
-    clipText.oninput = updateClipMeta;
+    function updateClipMeta(statusText = "") {
+      if (!clipMeta) return;
+      if (statusText) {
+        clipMeta.textContent = statusText;
+        return;
+      }
+      clipMeta.textContent = clipHistory.length > 0 ? clipHistory.length + " 条" : "空";
+    }
+    function pasteClipboardText(text) {
+      const sv = window.__HOMELOOK_APP__?.streamView;
+      if (!sv?._clipboardEnabled || typeof sv.webrtc?.send !== "function") {
+        return showToast("当前连接未启用剪贴板");
+      }
+      if (!text) return showToast("本地剪贴板没有文本");
+      if (sv !== window.__HOMELOOK_APP__?.streamView) return;
+      recordClipboardHistory(text);
+      sv.webrtc.send({ type: "clipboardpaste", text, injectCtrl: true });
+      closePopover();
+      sv._refocusCapture?.();
+      focusMacKeyField();
+      showToast("已粘贴到远程");
+    }
+    function renderClipboardHistory() {
+      if (clipClear) clipClear.hidden = clipHistory.length === 0;
+      updateClipMeta();
+      if (!clipList || typeof document.createElement !== "function") return;
+      const nodes = [];
+      if (!clipHistory.length) {
+        const empty = document.createElement("div");
+        empty.className = "hl-clip-empty";
+        empty.textContent = "暂无剪贴板记录";
+        nodes.push(empty);
+      } else {
+        for (let idx = 0; idx < clipHistory.length; idx++) {
+          const entry = clipHistory[idx];
+          const row = document.createElement("div");
+          row.className = "hl-clip-item";
+          row.setAttribute?.("role", "listitem");
+          const bodyBtn = document.createElement("button");
+          bodyBtn.type = "button";
+          bodyBtn.className = "hl-clip-item-body";
+          bodyBtn.title = entry.length > 120 ? entry.slice(0, 120) + "…" : entry;
+          const preview = document.createElement("span");
+          preview.className = "hl-clip-item-text";
+          preview.textContent = entry.replace(/\r?\n+/g, " ↵ ");
+          bodyBtn.appendChild?.(preview);
+          bodyBtn.onclick = () => pasteClipboardText(entry);
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "hl-clip-item-del";
+          delBtn.setAttribute?.("aria-label", "删除此条");
+          delBtn.textContent = "×";
+          delBtn.onclick = event => {
+            event?.stopPropagation?.();
+            clipHistory.splice(idx, 1);
+            saveClipboardHistory();
+            renderClipboardHistory();
+          };
+          row.appendChild?.(bodyBtn);
+          row.appendChild?.(delBtn);
+          nodes.push(row);
+        }
+      }
+      if (typeof clipList.replaceChildren === "function") {
+        clipList.replaceChildren(...nodes);
+      } else {
+        clipList.innerHTML = "";
+        for (const n of nodes) clipList.appendChild?.(n);
+      }
+    }
+    function recordClipboardHistory(text) {
+      if (typeof text !== "string" || !text) return;
+      const prevIdx = clipHistory.indexOf(text);
+      if (prevIdx === 0) return;
+      if (prevIdx > 0) clipHistory.splice(prevIdx, 1);
+      clipHistory.unshift(text);
+      if (clipHistory.length > clipHistoryLimit) clipHistory.length = clipHistoryLimit;
+      saveClipboardHistory();
+      renderClipboardHistory();
+    }
+    clipText.onkeydown = event => {
+      event.stopPropagation?.();
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault?.();
+        pasteClipboardText(clipText.value);
+      } else if (event.key === "Escape") {
+        event.preventDefault?.();
+        closePopover();
+      }
+    };
     let clipReadSeq = 0;
     async function refreshClipboardPreview() {
       const seq = ++clipReadSeq;
-      if (clipMeta) clipMeta.textContent = "读取中…";
+      updateClipMeta("读取中…");
       const result = await postWindowAction("read_clipboard");
       if (seq !== clipReadSeq || closingSent) return false;
       if (!result?.ok) {
-        if (clipMeta) clipMeta.textContent = "读取失败";
+        updateClipMeta("读取失败");
         showToast("读取本地剪贴板失败");
         return false;
       }
-      clipText.value = result.text || "";
-      updateClipMeta();
+      const latest = result.text || "";
+      if (latest) recordClipboardHistory(latest);
+      clipText.value = latest;
+      renderClipboardHistory();
       return true;
     }
     async function openClipboardPopover(toggle = false) {
@@ -2178,26 +2718,22 @@
       clipPopover.hidden = false;
       zone.classList.add("is-pinned");
       clipButton.setAttribute("aria-expanded", "true");
-      clipText.focus();
+      renderClipboardHistory();
       await refreshClipboardPreview();
     }
     clipButton.onclick = () => openClipboardPopover(true);
     document.getElementById("hl-clip-refresh").onclick = () => refreshClipboardPreview();
+    if (clipClear) {
+      clipClear.onclick = () => {
+        clipHistory = [];
+        saveClipboardHistory();
+        clipText.value = "";
+        renderClipboardHistory();
+      };
+    }
     document.getElementById("hl-clip-cancel").onclick = () => closePopover();
-    document.getElementById("hl-clip-send").onclick = () => {
-      const sv = window.__HOMELOOK_APP__?.streamView;
-      if (!sv?._clipboardEnabled || typeof sv.webrtc?.send !== "function") {
-        return showToast("当前连接未启用剪贴板");
-      }
-      const text = clipText.value;
-      if (!text) return showToast("本地剪贴板没有文本");
-      if (sv !== window.__HOMELOOK_APP__?.streamView) return;
-      sv.webrtc.send({ type: "clipboardpaste", text, injectCtrl: true });
-      closePopover();
-      sv._refocusCapture?.();
-      focusMacKeyField();
-      showToast("已粘贴到远程");
-    };
+    document.getElementById("hl-clip-send").onclick = () => pasteClipboardText(clipText.value);
+    renderClipboardHistory();
 
     document.getElementById("hl-cap-sound").onclick = () => {
       const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
@@ -2264,6 +2800,7 @@
       const sv = app?.streamView;
       if (sv) {
         syncCanvasBacking(sv);
+        syncDisplayScaleLayout(sv);
         sv._invalidateMediaRect?.();
         sv._applyHostCursor?.();
         sv._placeClientCursor?.();
@@ -2318,7 +2855,8 @@
       if (typeof state.mini === "boolean") miniButton.classList.toggle("is-active", state.mini);
       if (state.streamSettings) {
         draftStreamSettings = normalizeStreamDraft(state.streamSettings);
-        applyDisplayScale(draftStreamSettings.scale_mode);
+        syncPerfModeGlobals(draftStreamSettings);
+        applyDisplayScale(draftStreamSettings.scale_mode, draftStreamSettings.scale_percent);
         refreshStreamStatusBadge();
       }
       if (typeof state.fullscreen === "boolean" && state.fullscreen !== globalThis.__HOMELOOK_FULLSCREEN__) {
@@ -2339,6 +2877,9 @@
       resizeTimer = setTimeout(async () => {
         await syncWindowState();
         if (closingSent) return;
+        if (displayScale === "native" || displayScale === "custom") {
+          syncDisplayScaleLayout(window.__HOMELOOK_APP__?.streamView);
+        }
         if (ctx.controllerOs === "macos" && (window.__HOMELOOK_APP__?.state === "streaming"
             || globalThis.__HOMELOOK_FULLSCREEN__)) refreshViewport();
       }, 100);
@@ -2739,6 +3280,7 @@
         view._hlClipHooked = true;
         const apply = view._applyHostClipboard.bind(view);
         view._applyHostClipboard = text => {
+          if (typeof text === "string" && text) recordClipboardHistory(text);
           void postWindowAction("write_clipboard", { text });
           return apply(text);
         };
@@ -2747,7 +3289,7 @@
         scaledViews.add(view);
         const computeRect = view._computeMediaRect;
         view._computeMediaRect = function(el, ...args) {
-          if (displayScale === "fill") {
+          if (displayScale === "fill" || displayScale === "native" || displayScale === "custom") {
             const rect = (el || this._displayEl?.() || this.canvas || this.videoEl)?.getBoundingClientRect?.();
             if (rect) return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
           }
@@ -2779,6 +3321,27 @@
       settleApply(app, view);
       if (hasLiveFrame) {
         if (!wasLive) focusMacKeyField();
+        if (displayScale === "native" || displayScale === "custom") syncDisplayScaleLayout(view);
+        if (!initialDpiApplied && draftStreamSettings.remote_dpi_scale > 0 && ctx.remoteOs !== "macos" && !isSplitWindow) {
+          initialDpiApplied = true;
+          void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
+        }
+        if (pendingVddReexclude && vddState === "active") {
+          pendingVddReexclude = false;
+          if (privacyModeActive && !privacyChanging) {
+            void setPrivacyCurtain(app, true);
+          } else if (!privacyModeActive) {
+            void postWindowAction("exclude_physical").then(res => {
+              if (res?.ok === true && res.physical_excluded === true) physicalExcludedActive = true;
+            });
+          }
+        }
+        if (pendingDpiReapply) {
+          pendingDpiReapply = false;
+          if (draftStreamSettings.remote_dpi_scale > 0) {
+            void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
+          }
+        }
         if (reconnect) finishReconnect();
         if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
         void syncMicCapture(app, view);
@@ -2804,8 +3367,17 @@
             clearTimeout(vddTransition.timeout);
             vddTransition = null;
             setVddState("active");
+            if (draftStreamSettings.remote_dpi_scale > 0) {
+              void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
+            }
             if (privacyModeActive && !privacyChanging) {
               void setPrivacyCurtain(app, true);
+            } else if (!privacyModeActive) {
+              void postWindowAction("exclude_physical").then(res => {
+                if (res?.ok === true && res.physical_excluded === true) {
+                  physicalExcludedActive = true;
+                }
+              });
             }
           } else if (vddState === "exiting") {
             void releaseVirtualDisplay();

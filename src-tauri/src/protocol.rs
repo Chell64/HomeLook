@@ -214,6 +214,24 @@ pub(crate) enum HostAction {
     Privacy(PrivacyAction),
     VddEnter { width: u32, height: u32, refresh_hz: u32 },
     VddExit,
+    VddExcludePhysical,
+    VddRestorePhysical,
+    SetDpiScale { percent: u32 },
+}
+
+pub(crate) fn is_valid_remote_dpi_scale(percent: u32) -> bool {
+    matches!(percent, 0 | 100 | 125 | 150 | 175 | 200 | 225 | 250 | 300)
+}
+
+pub(crate) fn sanitize_remote_dpi_scale(percent: u32) -> u32 {
+    const ALLOWED: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
+    if percent == 0 {
+        return 0;
+    }
+    ALLOWED
+        .into_iter()
+        .min_by_key(|step| step.abs_diff(percent))
+        .unwrap_or(100)
 }
 
 pub(crate) fn parse_host_action(action: &str) -> Result<HostAction, &'static str> {
@@ -254,6 +272,15 @@ pub(crate) fn parse_host_action(action: &str) -> Result<HostAction, &'static str
             Ok(HostAction::VddEnter { width, height, refresh_hz })
         }
         ("vdd_exit", None) => Ok(HostAction::VddExit),
+        ("exclude_physical", None) => Ok(HostAction::VddExcludePhysical),
+        ("restore_physical", None) => Ok(HostAction::VddRestorePhysical),
+        ("set_dpi_scale", Some(value)) => {
+            let percent = decimal::<u32>(value)?;
+            if !is_valid_remote_dpi_scale(percent) {
+                return Err(BAD_REQUEST);
+            }
+            Ok(HostAction::SetDpiScale { percent })
+        }
         _ => Err(BAD_REQUEST),
     }
 }
@@ -376,6 +403,8 @@ mod tests {
             ("privacy_exclude_physical:42", "privacy_exclude_physical:43"),
             ("session_end:17", "session_end:0"),
             ("vdd_enter:2560x1440@120", "vdd_enter:2561x1440@120"),
+            ("set_dpi_scale:150", "set_dpi_scale:175"),
+            ("set_dpi_scale:0", "set_dpi_scale:100"),
         ] {
             let sig = sign_host_action(" K9M4PQ ", action, ts);
             assert!(verify_host_action("k9m4pq", action, ts, &sig, ts), "{action}");
@@ -386,7 +415,7 @@ mod tests {
     #[test]
     fn test_hmac_host_action_rejects_invalid_actions() {
         let ts = 1_700_000_000;
-        for action in ["", "lock:screen", "lock screen", "锁屏", "privacy_off:+1", "session_end:1:2"] {
+        for action in ["", "lock:screen", "lock screen", "锁屏", "privacy_off:+1", "session_end:1:2", "set_dpi_scale:99", "set_dpi_scale:abc"] {
             let sig = sign_host_action("K9M4PQ", action, ts);
             assert!(!verify_host_action("K9M4PQ", action, ts, &sig, ts));
             assert!(verify_host_action_signature("K9M4PQ", action, ts, &sig, ts));

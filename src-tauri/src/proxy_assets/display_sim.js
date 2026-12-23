@@ -53,7 +53,9 @@ function setup({
   }
   function element() {
     return {
-      style: {}, disabled: false, value: "", innerHTML: "", attributes: new Map(),
+      style: {}, disabled: false, value: "", innerHTML: "", attributes: new Map(), children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...nodes) { this.children = nodes; },
       dispatchEvent() {},
       get max() { return this.attributes.get("max") ?? ""; },
       setAttribute(name, value) { this.attributes.set(name, value); },
@@ -1674,12 +1676,20 @@ async function checkStreamTransfers() {
   await sim.elements.get("hl-cap-clip").onclick();
   assert.equal(sim.elements.get("hl-clip-popover").hidden, false);
   assert.equal(sim.elements.get("hl-clip-text").value, "纯文本");
+  assert.equal(sim.elements.get("hl-clip-list").children.length, 1);
   assert.equal(sent.length, sentBeforeClip);
   sim.elements.get("hl-clip-send").onclick();
   assert.equal(sim.elements.get("hl-clip-popover").hidden, true);
   assert.deepEqual(sent.pop(), { type: "clipboardpaste", text: "纯文本", injectCtrl: true });
   view._applyHostClipboard("从远端复制");
   assert.equal(sim.requests.at(-1).text, "从远端复制");
+  // Per-item clipboard history lists both remote-copied and local items; clicking an item pastes it directly.
+  assert.equal(sim.elements.get("hl-clip-list").children.length, 2);
+  sim.elements.get("hl-clip-list").children[0].children[0].onclick();
+  assert.deepEqual(sent.pop(), { type: "clipboardpaste", text: "从远端复制", injectCtrl: true });
+  // Deleting an item removes only that entry from the list.
+  sim.elements.get("hl-clip-list").children[0].children[1].onclick({});
+  assert.equal(sim.elements.get("hl-clip-list").children.length, 1);
 }
 
 async function checkStreamSettings() {
@@ -2432,9 +2442,15 @@ async function checkLanIceMacImeAndHdrHint() {
   //    Space/Backspace/Enter local; shortcuts and Space/Enter outside composition still forward.
   const macImeListeners = new Map();
   let macKeyFieldFocused = false;
+  const macKeyFieldClasses = new Set();
   const macKeyField = {
     value: "",
     style: {},
+    classList: {
+      add(c) { macKeyFieldClasses.add(c); },
+      remove(c) { macKeyFieldClasses.delete(c); },
+      contains(c) { return macKeyFieldClasses.has(c); }
+    },
     focus() { macKeyFieldFocused = true; },
     addEventListener(name, fn) { macImeListeners.set(name, fn); }
   };
@@ -2448,27 +2464,27 @@ async function checkLanIceMacImeAndHdrHint() {
   };
   lanSim.app._startStreamView(macImeView);
   await lanSim.runTo(900);
+  assert.equal(macKeyField.rows, 1);
+  assert.equal(macKeyField.wrap, "off");
   // First letter 'n' on canvas (NOT keyCode 229) must stay local and focus _keyField.
   macImeView.handleKeyDown({ target: {}, key: "n", code: "KeyN", keyCode: 78, isComposing: false });
   macImeView.handleKeyUp({ target: {}, key: "n", code: "KeyN", keyCode: 78, isComposing: false });
   assert.equal(macKeyFieldFocused, true);
   assert.deepEqual(macImeKeys, []);
-  // During active composition, Space/Backspace/Enter must stay local to macOS candidate bar
-  // and #hl-ime-preedit displays the live pinyin composition text until compositionend/blur.
-  const preeditEl = lanSim.elements.get("hl-ime-preedit");
-  assert.equal(preeditEl.hidden, true);
+  // During active composition, Space/Backspace/Enter stay local and _keyField itself becomes the single visible
+  // .hl-ime-composing pill so macOS NSTextInputClient docks the candidate bar with zero overlap.
+  assert.equal(macKeyField.classList.contains("hl-ime-composing"), false);
   macImeListeners.get("compositionstart")({ data: "n" });
-  assert.equal(preeditEl.hidden, false);
-  assert.equal(preeditEl.textContent, "n");
+  assert.equal(macKeyField.classList.contains("hl-ime-composing"), true);
   macImeListeners.get("compositionupdate")({ data: "ni'hao" });
-  assert.equal(preeditEl.hidden, false);
-  assert.equal(preeditEl.textContent, "ni'hao");
+  assert.equal(macKeyField.classList.contains("hl-ime-composing"), true);
+  assert.ok(parseInt(macKeyField.style.width, 10) >= 56);
   macImeView.handleKeyDown({ target: macKeyField, key: "Backspace", code: "Backspace", keyCode: 8 });
   macImeView.handleKeyDown({ target: macKeyField, key: " ", code: "Space", keyCode: 32 });
   assert.deepEqual(macImeKeys, []);
   macImeListeners.get("compositionend")({ data: "你好", stopImmediatePropagation() {} });
-  assert.equal(preeditEl.hidden, true);
-  assert.equal(preeditEl.textContent, "");
+  assert.equal(macKeyField.classList.contains("hl-ime-composing"), false);
+  assert.equal(macKeyField.style.width, "");
   assert.deepEqual(macImeTexts, ["你好"]);
   // Unmodified English letter 'a' arrives via insertText without raw keydown/keyup.
   macImeView.handleKeyDown({ target: macKeyField, key: "a", code: "KeyA", keyCode: 65 });
@@ -2544,6 +2560,154 @@ async function checkLanIceMacImeAndHdrHint() {
   assert.deepEqual(ownedSwitches, [1000, 1]);
   const afterExitPrivacy = ownedSim.requests.filter(r => r.action === "set_privacy_curtain");
   assert.equal(afterExitPrivacy.at(-1).excludePhysical, false);
+
+  // 8. Physical microphone device selector persists MoonlightWeb's mw-mic-device key and hot-swaps live MicUplink.
+  const micMuteCalls = [];
+  const liveMic = {
+    state: "live", muted: false, _device: null,
+    async setMuted(m) {
+      micMuteCalls.push([m, this._device?.id || ""]);
+      this.muted = m;
+      this.state = m ? "muted" : "live";
+      return !m;
+    }
+  };
+  const micStorage = new Map([
+    ["mw-streaming-settings", '{"others_off":true}'],
+    ["mw-hl-input", '{"mic":true,"gamepad":true,"swap":false}']
+  ]);
+  const micSim = setup({
+    state: "streaming",
+    context: { controllerOs: "macos" },
+    storage: micStorage
+  });
+  micSim.window.navigator = {
+    mediaDevices: {
+      getUserMedia: async () => ({}),
+      enumerateDevices: async () => [
+        { kind: "audioinput", deviceId: "default", label: "Default" },
+        { kind: "audioinput", deviceId: "mic-builtin", label: "MacBook Pro 麦克风" },
+        { kind: "audioinput", deviceId: "mic-usb", label: "USB 桌面麦克风" }
+      ]
+    }
+  };
+  const globalNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: micSim.window.navigator, configurable: true });
+  try {
+    micSim.app._startStreamView({ _firstFrameRendered: true, _mic: liveMic });
+    await micSim.runTo(500);
+    micSim.elements.get("hl-cap-host").onclick();
+    await new Promise(setImmediate);
+    const devSelect = micSim.elements.get("hl-sp-mic-dev");
+    assert.equal(devSelect.children.length, 3);
+    devSelect.value = "mic-usb";
+    await micSim.elements.get("hl-sp-apply").onclick();
+    assert.deepEqual(JSON.parse(micStorage.get("mw-mic-device")), { id: "mic-usb", label: "USB 桌面麦克风" });
+    assert.deepEqual(micMuteCalls, [[true, "mic-usb"], [false, "mic-usb"]]);
+  } finally {
+    if (globalNavDesc) Object.defineProperty(globalThis, "navigator", globalNavDesc);
+    else delete globalThis.navigator;
+  }
+
+  // 9. Custom resolution, local custom/native scaling, live remote Windows DPI scaling, and latency mode Retina capping.
+  const dpiActions = [];
+  const customSaves = [];
+  let resolvedArgs = null;
+  const perfSim = setup({
+    state: "streaming",
+    context: {
+      controllerOs: "macos",
+      remoteOs: "windows",
+      virtualDisplayReady: true,
+      rawStreamSettings: {
+        quality_preset: "original",
+        bitrate_mbps: 60,
+        fps: 120,
+        resolution: "device",
+        custom_width: 1920,
+        custom_height: 1080,
+        scale_mode: "contain",
+        scale_percent: 100,
+        remote_dpi_scale: 0,
+        performance_mode: "balanced",
+        video_codec: "hevc",
+        chroma_444: true,
+        hdr: false,
+        video_enhancement: true,
+        mute_host_audio: true,
+      },
+    },
+    onAction(req) {
+      if (req.action === "set_dpi_scale") {
+        dpiActions.push(req.percent);
+        return { ok: true, dpi_scale: req.percent };
+      }
+      if (req.action === "save_stream_settings") {
+        customSaves.push(req.settings);
+        const s = req.settings;
+        return {
+          ok: true,
+          streamSettings: s,
+          moonlight: {
+            stream_resolution: s.resolution === "custom" ? "custom" : "device",
+            stream_custom_width: s.custom_width || 1920,
+            stream_custom_height: s.custom_height || 1080,
+            stream_height: s.custom_height || 1080,
+            stream_fps: s.fps || 120,
+            chroma_444_enabled: s.performance_mode === "latency" ? false : Boolean(s.chroma_444),
+            hdr_enabled: false,
+            video_enhancement: s.performance_mode === "latency" ? "off" : (s.video_enhancement ? "on" : "off"),
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+  perfSim.window.innerWidth = 1512;
+  perfSim.window.innerHeight = 949;
+  perfSim.window.devicePixelRatio = 2;
+  perfSim.window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = choice => {
+    resolvedArgs = choice;
+    return { height: choice.customHeight || 1080, aspect: `${choice.customWidth || 1920}:${choice.customHeight || 1080}`, followsScreen: false };
+  };
+  let relaunches = 0;
+  perfSim.app._dualSupported = false;
+  perfSim.app._lastStreamingSettings = { stream_fps: 120 };
+  perfSim.app._relaunchTransport = async () => { relaunches++; };
+  perfSim.app._startStreamView({
+    _firstFrameRendered: true,
+    canvas: { width: 2560, height: 1600, getBoundingClientRect: () => ({ left: 10, top: 20, width: 1280, height: 800 }) },
+    _computeMediaRect() { return { left: 0, top: 0, width: 100, height: 100 }; },
+    _invalidateMediaRect() {},
+  });
+  await perfSim.runTo(500);
+  // Live remote Windows DPI scale + local custom 125% scaling apply with ZERO stream reconnect.
+  perfSim.elements.get("hl-cap-host").onclick();
+  perfSim.elements.get("hl-sp-scale").value = "custom";
+  perfSim.elements.get("hl-sp-scale").onchange();
+  assert.equal(perfSim.elements.get("hl-sp-scale-pct-field").hidden, false);
+  perfSim.elements.get("hl-sp-scale-pct").value = "125";
+  perfSim.elements.get("hl-sp-dpi").value = "150";
+  await perfSim.elements.get("hl-sp-apply").onclick();
+  assert.equal(relaunches, 0);
+  assert.deepEqual(dpiActions, [150]);
+  assert.equal(perfSim.elements.get("hl-sp-scale").value, "custom");
+  assert.deepEqual({ ...perfSim.app.streamView._computeMediaRect() }, { left: 10, top: 20, width: 1280, height: 800 });
+
+  // Custom resolution + performance_mode: "latency" forces 4:4:4 & sharpening off and passes customWidth/customHeight.
+  perfSim.elements.get("hl-cap-host").onclick();
+  perfSim.elements.get("hl-sp-perf").value = "latency";
+  perfSim.elements.get("hl-sp-perf").onchange();
+  assert.equal(perfSim.elements.get("hl-sp-chroma").checked, false);
+  assert.equal(perfSim.elements.get("hl-sp-enhance").checked, false);
+  perfSim.elements.get("hl-sp-resolution").value = "custom";
+  perfSim.elements.get("hl-sp-resolution").onchange();
+  assert.equal(perfSim.elements.get("hl-sp-custom-res-field").hidden, false);
+  perfSim.elements.get("hl-sp-custom-w").value = "2560";
+  perfSim.elements.get("hl-sp-custom-h").value = "1600";
+  await perfSim.elements.get("hl-sp-apply").onclick();
+  assert.equal(relaunches, 1);
+  assert.deepEqual({ ...resolvedArgs }, { mode: "custom", height: 1600, customWidth: 2560, customHeight: 1600 });
 }
 
 let simulationCompleted = false;

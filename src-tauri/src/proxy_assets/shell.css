@@ -24,13 +24,58 @@ html, body, #app, #main-content {
 .hl-scale-fill .stream-canvas, .hl-scale-fill .stream-video {
   object-fit: fill !important;
 }
-.stream-kbd-capture {
+.hl-scale-exact .stream-canvas-area {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  overflow: hidden !important;
+}
+.hl-scale-exact .stream-canvas, .hl-scale-exact .stream-video {
+  flex: none !important;
+  width: var(--hl-media-w, 100%) !important;
+  height: var(--hl-media-h, 100%) !important;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: fill !important;
+  transform: translate(var(--hl-pan-x, 0px), var(--hl-pan-y, 0px)) !important;
+  will-change: transform;
+}
+body .stream-kbd-capture {
+  position: fixed !important;
   z-index: 10 !important;
   opacity: 0.001 !important;
-  width: 2px !important;
-  height: 20px !important;
-  font-size: 16px !important;
-  line-height: 20px !important;
+  width: 160px;
+  height: 28px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  font-size: 14px !important;
+  line-height: 22px !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  resize: none !important;
+  box-sizing: border-box !important;
+}
+body .stream-kbd-capture.hl-ime-composing {
+  z-index: 2147483644 !important;
+  opacity: 1 !important;
+  height: 30px !important;
+  padding: 3px 10px !important;
+  border-radius: 7px !important;
+  border: 1px solid rgba(56, 189, 248, 0.55) !important;
+  background: rgba(15, 23, 42, 0.92) !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  color: #f8fafc !important;
+  caret-color: #38bdf8 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif !important;
+  font-size: 14px !important;
+  font-weight: 500 !important;
+  line-height: 22px !important;
+  letter-spacing: 0.01em !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35) !important;
 }
 #hl-crt-fx {
   position: fixed;
@@ -249,14 +294,13 @@ body.hl-os-macos #hl-ime-bar {
   font-size: 12px;
 }
 #hl-clip-popover {
-  width: min(380px, calc(100vw - 24px));
+  width: min(390px, calc(100vw - 24px));
 }
 .hl-clip-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 6px;
+  margin-bottom: 8px;
 }
 .hl-clip-title {
   font-weight: 600;
@@ -266,23 +310,103 @@ body.hl-os-macos #hl-ime-bar {
   font-size: 11px;
   color: #94a3b8;
 }
+.hl-clip-head-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  color: #94a3b8;
+}
+#hl-clip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 224px;
+  overflow-y: auto;
+  margin-bottom: 8px;
+}
+.hl-clip-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: #64748b;
+  border: 1px dashed rgba(255, 255, 255, .12);
+  border-radius: 8px;
+}
+.hl-clip-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, .09);
+  background: rgba(15, 23, 42, .56);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.hl-clip-item:hover {
+  background: rgba(30, 41, 59, .88);
+  border-color: rgba(56, 189, 248, .38);
+}
+.hl-clip-item-body {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: #f1f5f9;
+  text-align: left;
+  padding: 7px 8px;
+  cursor: pointer;
+  outline: none;
+}
+.hl-clip-item-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+  font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.hl-clip-item-del {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: #64748b;
+  font-size: 15px;
+  line-height: 1;
+  padding: 6px 8px;
+  cursor: pointer;
+  border-radius: 6px;
+  outline: none;
+}
+.hl-clip-item-del:hover {
+  color: #fda4af;
+  background: rgba(244, 63, 94, .16);
+}
+.hl-clip-compose {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
 #hl-clip-text {
-  width: 100%;
-  min-height: 92px;
-  max-height: 220px;
+  flex: 1;
+  min-width: 0;
+  height: 30px;
   box-sizing: border-box;
-  resize: vertical;
   border: 1px solid rgba(255, 255, 255, .16);
   border-radius: 8px;
   background: rgba(15, 23, 42, .72);
   color: #f8fafc;
-  padding: 8px;
-  font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", monospace;
+  padding: 0 9px;
+  outline: none;
+  font: 12px/28px -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
   user-select: text;
   -webkit-user-select: text;
 }
+#hl-clip-text:focus {
+  border-color: rgba(56, 189, 248, .65);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, .2);
+}
 .hl-clip-actions {
   justify-content: flex-start;
+  margin-top: 0;
 }
 .hl-clip-spacer {
   flex: 1;
@@ -296,6 +420,19 @@ body.hl-os-macos #hl-ime-bar {
   border: 1px solid rgba(251, 191, 36, .24);
   border-radius: 8px;
   padding: 5px 8px;
+}
+.hl-sp-mic-dev, .hl-sp-full {
+  grid-column: 1 / -1;
+}
+.hl-sp-res-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+.hl-sp-res-sep {
+  color: #94a3b8;
+  font-weight: 600;
 }
 #hl-keys .hl-sp-toggles { justify-content: space-evenly; }
 .hl-os-macos #hl-stream-popover, .hl-os-macos #hl-keys, .hl-os-macos #hl-clip-popover {
@@ -319,7 +456,7 @@ body.hl-os-macos #hl-ime-bar {
   display: grid;
   gap: 4px;
 }
-.hl-sp-grid select, #hl-sp-bitrate {
+.hl-sp-grid select, #hl-sp-bitrate, #hl-sp-custom-w, #hl-sp-custom-h, #hl-sp-scale-pct {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -384,32 +521,6 @@ body.hl-os-macos #hl-ime-bar {
   box-sizing: border-box;
   max-width: min(420px, calc(100vw - 24px));
   overflow-wrap: anywhere;
-}
-#hl-ime-preedit {
-  position: fixed;
-  z-index: 2147483644;
-  pointer-events: none;
-  box-sizing: border-box;
-  max-width: min(420px, calc(100vw - 24px));
-  padding: 3px 9px;
-  border-radius: 7px;
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  background: rgba(15, 23, 42, 0.90);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  color: #f8fafc;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.35;
-  letter-spacing: 0.01em;
-  white-space: pre;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  text-decoration: underline;
-  text-decoration-color: rgba(56, 189, 248, 0.85);
-  text-underline-offset: 3px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 .hl-cap-btn.hl-cap-host {
   display: block;

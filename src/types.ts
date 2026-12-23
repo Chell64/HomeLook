@@ -12,8 +12,13 @@ export interface StreamSettings {
   quality_preset: "auto" | "smooth" | "hd" | "original" | "custom" | string;
   bitrate_mbps: number;
   fps: number;
-  resolution: "device" | "source" | "1080p" | "1440p" | "2160p" | string;
-  scale_mode: string;
+  resolution: "device" | "source" | "1080p" | "1440p" | "2160p" | "custom" | string;
+  custom_width: number;
+  custom_height: number;
+  scale_mode: "contain" | "fill" | "native" | "custom" | string;
+  scale_percent: number;
+  remote_dpi_scale: number;
+  performance_mode: "balanced" | "latency" | "quality" | string;
   video_codec: "auto" | "hevc" | "av1" | "h264" | string;
   chroma_444: boolean;
   hdr: boolean;

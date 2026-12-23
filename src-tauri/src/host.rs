@@ -59,7 +59,12 @@ pub struct StreamSettings {
     pub bitrate_mbps: u32,
     pub fps: u32,
     pub resolution: String,
+    pub custom_width: u32,
+    pub custom_height: u32,
     pub scale_mode: String,
+    pub scale_percent: u32,
+    pub remote_dpi_scale: u32,
+    pub performance_mode: String,
     pub video_codec: String,
     pub chroma_444: bool,
     pub hdr: bool,
@@ -80,7 +85,12 @@ impl Default for StreamSettings {
             bitrate_mbps: 60,
             fps: 60,
             resolution: "device".to_string(),
+            custom_width: 1920,
+            custom_height: 1080,
             scale_mode: "contain".to_string(),
+            scale_percent: 100,
+            remote_dpi_scale: 0,
+            performance_mode: "balanced".to_string(),
             video_codec: "hevc".to_string(),
             chroma_444: false,
             hdr: false,
@@ -119,10 +129,12 @@ impl StreamSettings {
         }
         if !matches!(
             next.resolution.as_str(),
-            "device" | "source" | "1080p" | "1440p" | "2160p"
+            "device" | "source" | "1080p" | "1440p" | "2160p" | "custom"
         ) {
             next.resolution = "device".to_string();
         }
+        next.custom_width = next.custom_width.clamp(640, 4096) & !1;
+        next.custom_height = next.custom_height.clamp(480, 2560) & !1;
         if !matches!(next.video_codec.as_str(), "auto" | "hevc" | "av1" | "h264") {
             next.video_codec = "hevc".to_string();
         }
@@ -132,8 +144,32 @@ impl StreamSettings {
         if next.audio_source != "focused" {
             next.audio_source = "system".to_string();
         }
-        if next.scale_mode != "fill" {
+        if !matches!(
+            next.scale_mode.as_str(),
+            "contain" | "fill" | "native" | "custom"
+        ) {
             next.scale_mode = "contain".to_string();
+        }
+        next.scale_percent = next.scale_percent.clamp(50, 200);
+        next.remote_dpi_scale = crate::protocol::sanitize_remote_dpi_scale(next.remote_dpi_scale);
+        if !matches!(
+            next.performance_mode.as_str(),
+            "balanced" | "latency" | "quality"
+        ) {
+            next.performance_mode = "balanced".to_string();
+        }
+        let asked_perf = patch.get("performance_mode").and_then(Value::as_str);
+        let asked_heavy = patch.get("chroma_444").and_then(Value::as_bool) == Some(true)
+            || patch.get("hdr").and_then(Value::as_bool) == Some(true)
+            || patch.get("video_enhancement").and_then(Value::as_bool) == Some(true);
+        if next.performance_mode == "latency" {
+            if asked_perf != Some("latency") && asked_heavy {
+                next.performance_mode = "balanced".to_string();
+            } else {
+                next.chroma_444 = false;
+                next.hdr = false;
+                next.video_enhancement = false;
+            }
         }
         // Browser WebCodecs/MoonlightWeb cannot decode 10-bit 4:4:4 HDR simultaneously.
         if next.hdr && next.chroma_444 {
@@ -152,6 +188,10 @@ impl StreamSettings {
         match self.resolution.as_str() {
             "1440p" => (2560, 1440),
             "2160p" => (3840, 2160),
+            "custom" => (
+                self.custom_width.clamp(640, 4096) & !1,
+                self.custom_height.clamp(480, 2560) & !1,
+            ),
             _ => (1920, 1080),
         }
     }
@@ -168,6 +208,7 @@ impl StreamSettings {
         let res_mode = match self.resolution.as_str() {
             "source" => "auto",
             "1080p" | "1440p" | "2160p" => "fixed",
+            "custom" => "custom",
             _ => "device",
         };
         let codec = match self.video_codec.as_str() {
@@ -179,6 +220,11 @@ impl StreamSettings {
         } else {
             "all"
         };
+        let is_latency = self.performance_mode == "latency";
+        let is_quality = self.performance_mode == "quality";
+        let chroma_444 = !is_latency && self.chroma_444;
+        let hdr = !is_latency && self.hdr;
+        let enhance = !is_latency && self.video_enhancement;
         let mut map = Map::new();
         map.insert("stream_bitrate".to_string(), json!(effective_mbps * 1000));
         map.insert("stream_bitrate_auto".to_string(), json!(false));
@@ -188,16 +234,24 @@ impl StreamSettings {
         map.insert("stream_custom_height".to_string(), json!(ch));
         map.insert("stream_height".to_string(), json!(ch));
         map.insert("video_codec".to_string(), json!(codec));
-        map.insert("chroma_444_enabled".to_string(), json!(self.chroma_444));
-        map.insert("hdr_enabled".to_string(), json!(self.hdr));
+        map.insert("chroma_444_enabled".to_string(), json!(chroma_444));
+        map.insert("hdr_enabled".to_string(), json!(hdr));
         map.insert("gaming_mode".to_string(), json!(self.gaming_mode));
         map.insert("mute_host_audio".to_string(), json!(self.mute_host_audio));
         map.insert("audio_source".to_string(), json!(audio_src));
         map.insert(
             "video_enhancement".to_string(),
-            json!(if self.video_enhancement { "on" } else { "off" }),
+            json!(if enhance { "on" } else { "off" }),
         );
         map.insert("video_enhancement_algo".to_string(), json!("auto"));
+        if is_latency {
+            map.insert("tearing_enabled".to_string(), json!(true));
+            map.insert("tearing_default_v2".to_string(), json!(true));
+            map.insert("video_worker".to_string(), json!("off"));
+        } else if is_quality {
+            map.insert("tearing_enabled".to_string(), json!(false));
+            map.insert("tearing_default_v2".to_string(), json!(true));
+        }
         map
     }
 }
@@ -256,7 +310,10 @@ fn apply_v023_config_migration(config: &mut PersistedConfig) {
         config.stream_settings.chroma_444 = false;
         config.migrated_v023_defaults = true;
     }
-    if config.stream_settings.scale_mode != "fill" {
+    if !matches!(
+        config.stream_settings.scale_mode.as_str(),
+        "contain" | "fill" | "native" | "custom"
+    ) {
         config.stream_settings.scale_mode = "contain".to_string();
     }
 }
@@ -898,6 +955,7 @@ impl HostManager {
         self.legacy_session_seen_at = None;
         self.active_remote_session = None;
         self.active_session_handshake_gen = 0;
+        crate::native_ui::restore_remote_dpi_scales();
     }
 
     pub fn ui_state(&self) -> UiState {
@@ -5260,11 +5318,99 @@ async fn heartbeat_vdd(
 ) {
     let first_tick = tokio::time::Instant::now() + VDD_HEARTBEAT_INTERVAL;
     let mut ticks = tokio::time::interval_at(first_tick, VDD_HEARTBEAT_INTERVAL);
+    #[cfg(windows)]
+    let mut drift_rx = crate::native_ui::subscribe_physical_exclusion_drift();
+    #[cfg(windows)]
+    let mut last_enforce: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut consecutive_enforce_failures: u32 = 0;
+
+    #[cfg(windows)]
+    async fn maybe_enforce_physical_exclusion(
+        lease_id: &str,
+        last_enforce: &mut Option<Instant>,
+        consecutive_failures: &mut u32,
+    ) {
+        if !crate::native_ui::is_physical_display_excluded() {
+            *consecutive_failures = 0;
+            return;
+        }
+        if *consecutive_failures >= 6 {
+            return;
+        }
+        if last_enforce.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        let physical_count = tokio::task::spawn_blocking(count_active_physical_displays)
+            .await
+            .unwrap_or(0);
+        if physical_count == 0 {
+            *consecutive_failures = 0;
+            return;
+        }
+        *last_enforce = Some(Instant::now());
+        let id = lease_id.to_owned();
+        match tokio::task::spawn_blocking(move || crate::vdd_client::set_physical_excluded(id, true))
+            .await
+        {
+            Ok(Ok(status)) if status.physical_excluded => {
+                *consecutive_failures = 0;
+            }
+            Ok(Ok(_)) => {
+                *consecutive_failures += 1;
+            }
+            Ok(Err(error)) => {
+                *consecutive_failures += 1;
+                eprintln!("虚拟屏拓扑守护重连隔离物理屏失败 ({consecutive_failures}/6): {error}");
+            }
+            Err(error) => {
+                *consecutive_failures += 1;
+                eprintln!("虚拟屏拓扑守护任务异常: {error}");
+            }
+        }
+    }
+
     loop {
-        tokio::select! {
-            biased;
-            _ = cancel.changed() => return,
-            _ = ticks.tick() => {}
+        #[cfg(windows)]
+        let mut is_drift = false;
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                changed = drift_rx.changed() => {
+                    if changed.is_ok() {
+                        is_drift = true;
+                    }
+                }
+                _ = ticks.tick() => {}
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = ticks.tick() => {}
+            }
+        }
+
+        #[cfg(windows)]
+        if is_drift {
+            // Let Windows display/HPD transitions settle briefly before checking CCD.
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                _ = sleep(Duration::from_millis(450)) => {}
+            }
+            let _ = drift_rx.borrow_and_update();
+            maybe_enforce_physical_exclusion(
+                &lease_id,
+                &mut last_enforce,
+                &mut consecutive_enforce_failures,
+            )
+            .await;
+            continue;
         }
 
         let heartbeat_lease_id = lease_id.clone();
@@ -5280,6 +5426,13 @@ async fn heartbeat_vdd(
             }
         };
         if !vdd_heartbeat_lost_lease(&lease_id, heartbeat) {
+            #[cfg(windows)]
+            maybe_enforce_physical_exclusion(
+                &lease_id,
+                &mut last_enforce,
+                &mut consecutive_enforce_failures,
+            )
+            .await;
             continue;
         }
 
@@ -5556,7 +5709,8 @@ async fn serve_host_action(
     let _curtain_action = if matches!(
         parsed_action,
         Ok(HostAction::LockScreen | HostAction::SessionEndGen(_) | HostAction::Privacy(_)
-            | HostAction::VddEnter { .. } | HostAction::VddExit)
+            | HostAction::VddEnter { .. } | HostAction::VddExit
+            | HostAction::VddExcludePhysical | HostAction::VddRestorePhysical)
     ) {
         let lock = state.lock().await.curtain_action_lock.clone();
         Some(lock.lock_owned().await)
@@ -5576,7 +5730,11 @@ async fn serve_host_action(
             && mgr.pending_disconnect.is_some();
         if !accepted && !retry_disconnect {
             return Ok(match parsed_action {
-                HostAction::VddEnter { .. } => vdd_fallback("远程会话已结束".into()),
+                HostAction::VddEnter { .. } | HostAction::VddExcludePhysical => {
+                    vdd_fallback("远程会话已结束".into())
+                }
+                HostAction::VddRestorePhysical => json!({ "ok": true, "physical_excluded": false }),
+                HostAction::SetDpiScale { .. } => json!({ "ok": false, "error": "远程会话已结束" }),
                 HostAction::VddExit if mgr.has_vdd_lease() => {
                     json!({"ok": false, "error": "远程会话已结束"})
                 }
@@ -5683,6 +5841,75 @@ async fn serve_host_action(
                 }
                 return Ok(match mgr.release_active_vdd_lease().await {
                     Ok(()) => json!({ "ok": true, "virtual_active": false }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                });
+            }
+            HostAction::VddExcludePhysical => {
+                mgr.last_remote_activity = Some(Instant::now());
+                if let Err(error) = mgr.authorized_vdd_session(req_session) {
+                    return Ok(json!({ "ok": false, "physical_excluded": false, "error": error }));
+                }
+                let Some(lease_id) = mgr.vdd_lease_id.clone() else {
+                    return Ok(json!({ "ok": false, "physical_excluded": false, "error": "虚拟显示器未激活" }));
+                };
+                drop(mgr);
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::vdd_client::set_physical_excluded(lease_id, true)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|res| res);
+                return Ok(match result {
+                    Ok(status) if status.physical_excluded => {
+                        crate::native_ui::set_physical_exclusion_state(true, true);
+                        json!({ "ok": true, "physical_excluded": true })
+                    }
+                    Ok(_) => json!({ "ok": false, "physical_excluded": false }),
+                    Err(error) => {
+                        eprintln!("虚拟屏独占隔离物理屏失败: {error}");
+                        json!({ "ok": false, "physical_excluded": false, "error": error })
+                    }
+                });
+            }
+            HostAction::VddRestorePhysical => {
+                mgr.last_remote_activity = Some(Instant::now());
+                if let Err(error) = mgr.authorized_vdd_session(req_session) {
+                    return Ok(json!({ "ok": false, "physical_excluded": crate::native_ui::is_physical_display_excluded(), "error": error }));
+                }
+                let Some(lease_id) = mgr.vdd_lease_id.clone() else {
+                    crate::native_ui::set_physical_exclusion_state(false, false);
+                    return Ok(json!({ "ok": true, "physical_excluded": false }));
+                };
+                drop(mgr);
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::vdd_client::set_physical_excluded(lease_id, false)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|res| res);
+                return Ok(match result {
+                    Ok(status) if !status.physical_excluded => {
+                        crate::native_ui::set_physical_exclusion_state(false, false);
+                        json!({ "ok": true, "physical_excluded": false })
+                    }
+                    Ok(_) => json!({ "ok": false, "physical_excluded": true }),
+                    Err(error) => {
+                        eprintln!("虚拟屏恢复物理屏失败: {error}");
+                        json!({ "ok": false, "physical_excluded": true, "error": error })
+                    }
+                });
+            }
+            HostAction::SetDpiScale { percent } => {
+                mgr.last_remote_activity = Some(Instant::now());
+                drop(mgr);
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::native_ui::set_remote_dpi_scale(percent)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|res| res);
+                return Ok(match result {
+                    Ok(applied) => json!({ "ok": true, "dpi_scale": applied }),
                     Err(error) => json!({ "ok": false, "error": error }),
                 });
             }
@@ -7738,6 +7965,59 @@ mod tests {
         assert_eq!(normalize_custom_passcode("k9m4pq88").unwrap(), "K9M4PQ88");
         assert!(normalize_custom_passcode("123").is_err());
         assert_eq!(normalize_custom_passcode("123456789").unwrap_err().is_empty(), false);
+    }
+
+    #[test]
+    fn test_custom_resolution_scaling_and_performance_modes() {
+        let base = StreamSettings::default();
+        let patch: Map<String, Value> = serde_json::from_value(json!({
+            "resolution": "custom",
+            "custom_width": 2561,
+            "custom_height": 1601,
+            "scale_mode": "custom",
+            "scale_percent": 135,
+            "remote_dpi_scale": 148,
+            "performance_mode": "latency",
+            "chroma_444": true,
+            "hdr": true,
+            "video_enhancement": true,
+        }))
+        .unwrap();
+        let merged = base.merged(&patch).unwrap();
+        assert_eq!(merged.resolution, "custom");
+        assert_eq!(merged.custom_width, 2560);
+        assert_eq!(merged.custom_height, 1600);
+        assert_eq!(merged.scale_mode, "custom");
+        assert_eq!(merged.scale_percent, 135);
+        assert_eq!(merged.remote_dpi_scale, 150);
+        assert_eq!(merged.performance_mode, "latency");
+        assert!(!merged.chroma_444);
+        assert!(!merged.hdr);
+        assert!(!merged.video_enhancement);
+
+        let mw = merged.to_moonlight_json();
+        assert_eq!(mw["stream_resolution"], "custom");
+        assert_eq!(mw["stream_custom_width"], 2560);
+        assert_eq!(mw["stream_custom_height"], 1600);
+        assert_eq!(mw["chroma_444_enabled"], false);
+        assert_eq!(mw["hdr_enabled"], false);
+        assert_eq!(mw["video_enhancement"], "off");
+        assert_eq!(mw["tearing_enabled"], true);
+        assert_eq!(mw["video_worker"], "off");
+
+        let quality_patch: Map<String, Value> = serde_json::from_value(json!({
+            "performance_mode": "quality",
+            "video_enhancement": true,
+            "scale_mode": "native",
+        }))
+        .unwrap();
+        let quality = merged.merged(&quality_patch).unwrap();
+        assert_eq!(quality.performance_mode, "quality");
+        assert_eq!(quality.scale_mode, "native");
+        assert!(quality.video_enhancement);
+        let qmw = quality.to_moonlight_json();
+        assert_eq!(qmw["video_enhancement"], "on");
+        assert_eq!(qmw["tearing_enabled"], false);
     }
 
     #[test]

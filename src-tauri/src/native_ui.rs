@@ -13,6 +13,7 @@ static CURTAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_EXCLUDED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_EXCLUSION_VERIFIED: AtomicBool = AtomicBool::new(false);
 static CURTAIN_CHANGES: OnceLock<watch::Sender<bool>> = OnceLock::new();
+static PHYSICAL_EXCLUSION_DRIFT: OnceLock<watch::Sender<u64>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 const CURTAIN_PREFIX: &str = "hl-privacy-curtain-";
 
@@ -77,6 +78,67 @@ pub fn is_physical_exclusion_verified() -> bool {
 pub(crate) fn set_physical_exclusion_state(excluded: bool, verified: bool) {
     PHYSICAL_EXCLUDED.store(excluded, Ordering::Release);
     PHYSICAL_EXCLUSION_VERIFIED.store(excluded && verified, Ordering::Release);
+    #[cfg(windows)]
+    if excluded && verified {
+        platform::ensure_display_watcher_started();
+    }
+}
+
+fn physical_exclusion_drift() -> &'static watch::Sender<u64> {
+    PHYSICAL_EXCLUSION_DRIFT.get_or_init(|| watch::channel(0).0)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn subscribe_physical_exclusion_drift() -> watch::Receiver<u64> {
+    physical_exclusion_drift().subscribe()
+}
+
+#[cfg(windows)]
+pub(crate) fn notify_physical_exclusion_drift() {
+    let tx = physical_exclusion_drift();
+    let next = tx.borrow().wrapping_add(1);
+    tx.send_replace(next);
+}
+
+const DPI_SCALE_STEPS: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+pub(crate) fn compute_dpi_scale_rel(target_percent: u32, min_rel: i32, max_rel: i32) -> (i32, u32) {
+    let min_rel = min_rel.min(0);
+    let max_rel = max_rel.max(min_rel);
+    let recommended_idx = (-min_rel) as usize;
+    if target_percent == 0 {
+        let clamped_rel = 0_i32.clamp(min_rel, max_rel);
+        let applied_idx = (clamped_rel - min_rel).clamp(0, (DPI_SCALE_STEPS.len() - 1) as i32) as usize;
+        return (clamped_rel, DPI_SCALE_STEPS[applied_idx]);
+    }
+    let target_idx = DPI_SCALE_STEPS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, step)| step.abs_diff(target_percent))
+        .map(|(idx, _)| idx)
+        .unwrap_or(recommended_idx.min(DPI_SCALE_STEPS.len() - 1));
+    let desired_rel = (target_idx as i32 + min_rel).clamp(min_rel, max_rel);
+    let applied_idx = (desired_rel - min_rel).clamp(0, (DPI_SCALE_STEPS.len() - 1) as i32) as usize;
+    (desired_rel, DPI_SCALE_STEPS[applied_idx])
+}
+
+pub fn set_remote_dpi_scale(percent: u32) -> Result<u32, String> {
+    #[cfg(windows)]
+    {
+        platform::set_remote_dpi_scale(percent)
+    }
+    #[cfg(not(windows))]
+    {
+        if percent == 0 {
+            return Ok(0);
+        }
+        Err("仅 Windows 被控端支持远程系统 DPI 缩放".to_string())
+    }
+}
+
+pub fn restore_remote_dpi_scales() {
+    #[cfg(windows)]
+    platform::restore_remote_dpi_scales();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1241,6 +1303,9 @@ mod platform {
                 if curtain_status().curtain_desired {
                     SetTimer(hwnd, RESYNC_TIMER_ID, 25, null());
                 }
+                if super::is_physical_display_excluded() {
+                    super::notify_physical_exclusion_drift();
+                }
                 0
             }
             WM_TIMER if matches!(wparam, RESYNC_TIMER_ID | GUARD_TIMER_ID) => {
@@ -1261,6 +1326,10 @@ mod platform {
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+
+    pub(super) fn ensure_display_watcher_started() {
+        let _ = worker_hwnd();
     }
 
     fn worker_hwnd() -> Result<isize, &'static str> {
@@ -1434,9 +1503,357 @@ mod platform {
         }
     }
 
+    mod dpi_scale {
+        use super::super::compute_dpi_scale_rel;
+        use std::collections::HashMap;
+        use std::mem::{size_of, zeroed};
+        use std::sync::{Mutex, OnceLock};
+
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+        const QDC_ONLY_ACTIVE_PATHS: u32 = 0x0000_0002;
+        const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
+        const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: i32 = 2;
+        const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
+        const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        struct Luid {
+            low_part: u32,
+            high_part: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigRational {
+            numerator: u32,
+            denominator: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigPathSourceInfo {
+            adapter_id: Luid,
+            id: u32,
+            mode_info_idx: u32,
+            status_flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigPathTargetInfo {
+            adapter_id: Luid,
+            id: u32,
+            mode_info_idx: u32,
+            output_technology: u32,
+            rotation: u32,
+            scaling: u32,
+            refresh_rate: DisplayConfigRational,
+            scan_line_ordering: u32,
+            target_available: i32,
+            status_flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigPathInfo {
+            source_info: DisplayConfigPathSourceInfo,
+            target_info: DisplayConfigPathTargetInfo,
+            flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DisplayConfigModeInfo {
+            info_type: u32,
+            id: u32,
+            adapter_id: Luid,
+            payload: [u32; 12],
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigDeviceInfoHeader {
+            kind: i32,
+            size: u32,
+            adapter_id: Luid,
+            id: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct DisplayConfigTargetDeviceName {
+            header: DisplayConfigDeviceInfoHeader,
+            flags: u32,
+            output_technology: u32,
+            edid_manufacture_id: u16,
+            edid_product_code_id: u16,
+            connector_instance: u32,
+            monitor_friendly_device_name: [u16; 64],
+            monitor_device_path: [u16; 128],
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigSourceDpiScaleGet {
+            header: DisplayConfigDeviceInfoHeader,
+            min_scale_rel: i32,
+            cur_scale_rel: i32,
+            max_scale_rel: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct DisplayConfigSourceDpiScaleSet {
+            header: DisplayConfigDeviceInfoHeader,
+            scale_rel: i32,
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDisplayConfigBufferSizes(
+                flags: u32,
+                num_path_array_elements: *mut u32,
+                num_mode_info_array_elements: *mut u32,
+            ) -> i32;
+            fn QueryDisplayConfig(
+                flags: u32,
+                num_path_array_elements: *mut u32,
+                path_array: *mut DisplayConfigPathInfo,
+                num_mode_info_array_elements: *mut u32,
+                mode_info_array: *mut DisplayConfigModeInfo,
+                current_topology_id: *mut u32,
+            ) -> i32;
+            fn DisplayConfigGetDeviceInfo(request_packet: *mut DisplayConfigDeviceInfoHeader) -> i32;
+            fn DisplayConfigSetDeviceInfo(set_packet: *const DisplayConfigDeviceInfoHeader) -> i32;
+        }
+
+        static SAVED_ORIGINAL_DPI: OnceLock<Mutex<HashMap<(Luid, u32), i32>>> = OnceLock::new();
+
+        fn saved_dpi_map() -> &'static Mutex<HashMap<(Luid, u32), i32>> {
+            SAVED_ORIGINAL_DPI.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+
+        fn wide_string(slice: &[u16]) -> String {
+            String::from_utf16_lossy(slice.split(|&c| c == 0).next().unwrap_or_default())
+        }
+
+        fn query_active_paths() -> Result<(Vec<DisplayConfigPathInfo>, Vec<DisplayConfigModeInfo>), String> {
+            for _ in 0..4 {
+                let mut path_count = 0u32;
+                let mut mode_count = 0u32;
+                let status = unsafe {
+                    GetDisplayConfigBufferSizes(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        &mut mode_count,
+                    )
+                };
+                if status != ERROR_SUCCESS {
+                    return Err(format!("GetDisplayConfigBufferSizes 失败 ({status})"));
+                }
+                let mut paths = vec![DisplayConfigPathInfo::default(); path_count as usize];
+                let mut modes = vec![unsafe { zeroed::<DisplayConfigModeInfo>() }; mode_count as usize];
+                let status = unsafe {
+                    QueryDisplayConfig(
+                        QDC_ONLY_ACTIVE_PATHS,
+                        &mut path_count,
+                        paths.as_mut_ptr(),
+                        &mut mode_count,
+                        modes.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if status == ERROR_INSUFFICIENT_BUFFER {
+                    continue;
+                }
+                if status != ERROR_SUCCESS {
+                    return Err(format!("QueryDisplayConfig 失败 ({status})"));
+                }
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+                return Ok((paths, modes));
+            }
+            Err("QueryDisplayConfig 缓冲区持续变化".into())
+        }
+
+        fn is_virtual_target(path: &DisplayConfigPathInfo) -> bool {
+            let mut info: DisplayConfigTargetDeviceName = unsafe { zeroed() };
+            info.header = DisplayConfigDeviceInfoHeader {
+                kind: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DisplayConfigTargetDeviceName>() as u32,
+                adapter_id: path.target_info.adapter_id,
+                id: path.target_info.id,
+            };
+            let status = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+            if status != ERROR_SUCCESS {
+                return false;
+            }
+            let friendly = wide_string(&info.monitor_friendly_device_name).to_ascii_lowercase();
+            let device_path = wide_string(&info.monitor_device_path).to_ascii_lowercase();
+            friendly.contains("mtt1337")
+                || friendly.contains("vdd by mtt")
+                || friendly.contains("moonlightweb")
+                || device_path.contains("mtt1337")
+                || device_path.contains("mttvdd")
+        }
+
+        fn is_primary_source(path: &DisplayConfigPathInfo, modes: &[DisplayConfigModeInfo]) -> bool {
+            let idx = path.source_info.mode_info_idx as usize;
+            let Some(mode) = modes.get(idx) else {
+                return false;
+            };
+            mode.info_type == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                && mode.payload[3] as i32 == 0
+                && mode.payload[4] as i32 == 0
+        }
+
+        fn get_source_dpi(adapter_id: Luid, source_id: u32) -> Result<DisplayConfigSourceDpiScaleGet, String> {
+            let mut packet = DisplayConfigSourceDpiScaleGet {
+                header: DisplayConfigDeviceInfoHeader {
+                    kind: DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE,
+                    size: size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+                    adapter_id,
+                    id: source_id,
+                },
+                ..Default::default()
+            };
+            let status = unsafe { DisplayConfigGetDeviceInfo(&mut packet.header) };
+            if status != ERROR_SUCCESS {
+                return Err(format!("读取显示器 DPI 失败 ({status})"));
+            }
+            Ok(packet)
+        }
+
+        fn set_source_dpi_rel(adapter_id: Luid, source_id: u32, scale_rel: i32) -> Result<(), String> {
+            let packet = DisplayConfigSourceDpiScaleSet {
+                header: DisplayConfigDeviceInfoHeader {
+                    kind: DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE,
+                    size: size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+                    adapter_id,
+                    id: source_id,
+                },
+                scale_rel,
+            };
+            let status = unsafe { DisplayConfigSetDeviceInfo(&packet.header) };
+            if status != ERROR_SUCCESS {
+                return Err(format!("设置显示器 DPI 失败 ({status})"));
+            }
+            Ok(())
+        }
+
+        pub(super) fn set_remote_dpi_scale(percent: u32) -> Result<u32, String> {
+            let (paths, modes) = query_active_paths()?;
+            let mut target_path = None;
+            let mut target_is_virtual = false;
+            for path in &paths {
+                if is_virtual_target(path) {
+                    target_path = Some(*path);
+                    target_is_virtual = true;
+                    break;
+                }
+            }
+            if target_path.is_none() {
+                target_path = paths
+                    .iter()
+                    .find(|path| is_primary_source(path, &modes))
+                    .or_else(|| paths.first())
+                    .copied();
+            }
+            let Some(path) = target_path else {
+                return Err("未找到活动显示器".into());
+            };
+            let adapter_id = path.source_info.adapter_id;
+            let source_id = path.source_info.id;
+            let current = get_source_dpi(adapter_id, source_id)?;
+
+            if percent == 0 {
+                if !target_is_virtual {
+                    let saved = saved_dpi_map()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&(adapter_id, source_id));
+                    if let Some(orig_rel) = saved {
+                        let clamped = orig_rel.clamp(current.min_scale_rel, current.max_scale_rel);
+                        set_source_dpi_rel(adapter_id, source_id, clamped)?;
+                        let idx = (clamped - current.min_scale_rel)
+                            .clamp(0, (super::super::DPI_SCALE_STEPS.len() - 1) as i32)
+                            as usize;
+                        return Ok(super::super::DPI_SCALE_STEPS[idx]);
+                    }
+                    return Ok(0);
+                }
+                let (rel, applied) = compute_dpi_scale_rel(0, current.min_scale_rel, current.max_scale_rel);
+                if current.cur_scale_rel != rel {
+                    set_source_dpi_rel(adapter_id, source_id, rel)?;
+                }
+                return Ok(applied);
+            }
+
+            if !target_is_virtual {
+                saved_dpi_map()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry((adapter_id, source_id))
+                    .or_insert(current.cur_scale_rel);
+            }
+            let (rel, applied) = compute_dpi_scale_rel(percent, current.min_scale_rel, current.max_scale_rel);
+            if current.cur_scale_rel != rel {
+                set_source_dpi_rel(adapter_id, source_id, rel)?;
+            }
+            Ok(applied)
+        }
+
+        pub(super) fn restore_remote_dpi_scales() {
+            let entries: Vec<_> = saved_dpi_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .drain()
+                .collect();
+            for ((adapter_id, source_id), orig_rel) in entries {
+                if let Ok(current) = get_source_dpi(adapter_id, source_id) {
+                    let clamped = orig_rel.clamp(current.min_scale_rel, current.max_scale_rel);
+                    if current.cur_scale_rel != clamped {
+                        let _ = set_source_dpi_rel(adapter_id, source_id, clamped);
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_layouts() {
+            assert_eq!(size_of::<DisplayConfigPathInfo>(), 72);
+            assert_eq!(size_of::<DisplayConfigModeInfo>(), 64);
+            assert_eq!(size_of::<DisplayConfigDeviceInfoHeader>(), 20);
+            assert_eq!(size_of::<DisplayConfigTargetDeviceName>(), 420);
+            assert_eq!(size_of::<DisplayConfigSourceDpiScaleGet>(), 32);
+            assert_eq!(size_of::<DisplayConfigSourceDpiScaleSet>(), 24);
+        }
+    }
+
+    pub(super) fn set_remote_dpi_scale(percent: u32) -> Result<u32, String> {
+        dpi_scale::set_remote_dpi_scale(percent)
+    }
+
+    pub(super) fn restore_remote_dpi_scales() {
+        dpi_scale::restore_remote_dpi_scales();
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn dpi_scale_structs_and_relative_math_are_exact() {
+            dpi_scale::assert_layouts();
+            assert_eq!(super::super::compute_dpi_scale_rel(125, -4, 2), (-3, 125));
+            assert_eq!(super::super::compute_dpi_scale_rel(100, -4, 2), (-4, 100));
+            assert_eq!(super::super::compute_dpi_scale_rel(200, -4, 2), (0, 200));
+            assert_eq!(super::super::compute_dpi_scale_rel(0, -4, 2), (0, 200));
+            assert_eq!(super::super::compute_dpi_scale_rel(250, 0, 3), (3, 175));
+            assert_eq!(super::super::compute_dpi_scale_rel(150, -2, 2), (0, 150));
+        }
 
         #[test]
         fn windows_cover_every_active_monitor_and_exclude_capture() {

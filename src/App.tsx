@@ -73,7 +73,12 @@ const DEFAULT_STREAM_SETTINGS: StreamSettings = {
   bitrate_mbps: 60,
   fps: 60,
   resolution: "device",
+  custom_width: 1920,
+  custom_height: 1080,
   scale_mode: "contain",
+  scale_percent: 100,
+  remote_dpi_scale: 0,
+  performance_mode: "balanced",
   video_codec: "hevc",
   chroma_444: false,
   hdr: false,
@@ -322,6 +327,8 @@ export default function App() {
   const connectSeqRef = useRef(0);
 
   const [customPassInput, setCustomPassInput] = useState("");
+  const [customWidthDraft, setCustomWidthDraft] = useState("1920");
+  const [customHeightDraft, setCustomHeightDraft] = useState("1080");
   const [peersDraft, setPeersDraft] = useState<string | null>(null);
   const bootstrapPeers = state?.bootstrap_peers ?? DEFAULT_PEERS;
   const [probing, setProbing] = useState(false);
@@ -557,6 +564,11 @@ export default function App() {
   };
 
   const streamSettings = state?.stream_settings || DEFAULT_STREAM_SETTINGS;
+
+  useEffect(() => {
+    setCustomWidthDraft(String(streamSettings.custom_width || 1920));
+    setCustomHeightDraft(String(streamSettings.custom_height || 1080));
+  }, [streamSettings.custom_width, streamSettings.custom_height]);
 
   const updateStreamSettings = async (patch: StreamSettingsPatch) => {
     if (!state) return;
@@ -1158,6 +1170,32 @@ export default function App() {
             <div className="card-surface rounded-2xl p-4 flex flex-col gap-4">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  策略
+                </span>
+                <SegmentedGroup
+                  value={streamSettings.performance_mode || "balanced"}
+                  options={[
+                    { value: "latency", label: "性能优先" },
+                    { value: "balanced", label: "均衡" },
+                    { value: "quality", label: "画质优先" },
+                  ]}
+                  onChange={(val) =>
+                    void updateStreamSettings(
+                      val === "latency"
+                        ? {
+                            performance_mode: "latency",
+                            chroma_444: false,
+                            hdr: false,
+                            video_enhancement: false,
+                          }
+                        : { performance_mode: val }
+                    )
+                  }
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   画质
                 </span>
                 <SegmentedGroup
@@ -1230,25 +1268,128 @@ export default function App() {
                     { value: "1080p", label: "1080P" },
                     { value: "1440p", label: "2K" },
                     { value: "2160p", label: "4K" },
+                    { value: "custom", label: "自定义" },
+                  ]}
+                  onChange={(val) => {
+                    if (val === "custom") {
+                      setCustomWidthDraft(String(streamSettings.custom_width || 1920));
+                      setCustomHeightDraft(String(streamSettings.custom_height || 1080));
+                    }
+                    void updateStreamSettings({ resolution: val });
+                  }}
+                />
+              </div>
+
+              {streamSettings.resolution === "custom" && (
+                <div className="flex items-center justify-between gap-4 pl-2">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    宽高 (px)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={640}
+                      max={4096}
+                      step={2}
+                      value={customWidthDraft}
+                      onChange={(e) => setCustomWidthDraft(e.target.value)}
+                      onBlur={() => {
+                        const w = Math.max(640, Math.min(4096, Math.round(Number(customWidthDraft) || 1920) & ~1));
+                        setCustomWidthDraft(String(w));
+                        if (w !== streamSettings.custom_width) {
+                          void updateStreamSettings({ custom_width: w });
+                        }
+                      }}
+                      className="mono w-24 px-2.5 py-1 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/40"
+                    />
+                    <span className="text-xs text-slate-400">×</span>
+                    <input
+                      type="number"
+                      min={480}
+                      max={2560}
+                      step={2}
+                      value={customHeightDraft}
+                      onChange={(e) => setCustomHeightDraft(e.target.value)}
+                      onBlur={() => {
+                        const h = Math.max(480, Math.min(2560, Math.round(Number(customHeightDraft) || 1080) & ~1));
+                        setCustomHeightDraft(String(h));
+                        if (h !== streamSettings.custom_height) {
+                          void updateStreamSettings({ custom_height: h });
+                        }
+                      }}
+                      className="mono w-24 px-2.5 py-1 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/40"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  本地缩放
+                </span>
+                <SegmentedGroup
+                  value={
+                    streamSettings.scale_mode === "fill" ||
+                    streamSettings.scale_mode === "native" ||
+                    streamSettings.scale_mode === "custom"
+                      ? streamSettings.scale_mode
+                      : "contain"
+                  }
+                  options={[
+                    { value: "contain", label: "等比适应" },
+                    { value: "fill", label: "铺满" },
+                    { value: "native", label: "1:1" },
+                    { value: "custom", label: "自定义" },
                   ]}
                   onChange={(val) =>
-                    void updateStreamSettings({ resolution: val })
+                    void updateStreamSettings({ scale_mode: val })
                   }
                 />
               </div>
 
+              {streamSettings.scale_mode === "custom" && (
+                <div className="flex items-center justify-between gap-4 pl-2">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    缩放比例
+                  </span>
+                  <div className="flex items-center gap-3 flex-1 max-w-xs">
+                    <input
+                      type="range"
+                      min={50}
+                      max={200}
+                      step={5}
+                      value={Math.min(200, Math.max(50, streamSettings.scale_percent || 100))}
+                      onChange={(e) =>
+                        void updateStreamSettings({
+                          scale_percent: Number(e.target.value),
+                        })
+                      }
+                      className="flex-1 accent-sky-500 cursor-pointer"
+                    />
+                    <span className="mono text-xs font-bold w-12 text-right">
+                      {streamSettings.scale_percent || 100}%
+                    </span>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  画面缩放
+                  远程系统缩放
                 </span>
                 <SegmentedGroup
-                  value={streamSettings.scale_mode === "fill" ? "fill" : "contain"}
+                  value={streamSettings.remote_dpi_scale || 0}
                   options={[
-                    { value: "contain", label: "等比适应" },
-                    { value: "fill", label: "铺满全屏" },
+                    { value: 0, label: "自动" },
+                    { value: 100, label: "100%" },
+                    { value: 125, label: "125%" },
+                    { value: 150, label: "150%" },
+                    { value: 175, label: "175%" },
+                    { value: 200, label: "200%" },
+                    { value: 250, label: "250%" },
                   ]}
                   onChange={(val) =>
-                    void updateStreamSettings({ scale_mode: val })
+                    void updateStreamSettings({ remote_dpi_scale: val })
                   }
                 />
               </div>

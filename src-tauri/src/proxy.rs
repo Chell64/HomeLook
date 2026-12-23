@@ -2083,6 +2083,7 @@ async fn handle_window_control_action(
             let next_fs = !win.is_fullscreen().unwrap_or(false);
             if next_fs {
                 let _ = win.set_always_on_top(false);
+                let _ = crate::native_ui::set_window_opacity(app, &win, 1.0);
             }
             if win.set_fullscreen(next_fs).is_err() {
                 return json!({ "ok": false });
@@ -2108,11 +2109,21 @@ async fn handle_window_control_action(
                 let _ = win.set_always_on_top(true);
             } else {
                 let _ = win.set_always_on_top(false);
+                let _ = crate::native_ui::set_window_opacity(app, &win, 1.0);
                 let (width, height) = if is_split { (1100.0, 720.0) } else { (1280.0, 800.0) };
                 let _ = win.set_size(LogicalSize::new(width, height));
                 let _ = win.center();
             }
             serde_json::json!({ "ok": true, "mini": next_mini, "fullscreen": false })
+        }
+        "set_window_opacity" => {
+            let opacity = body["opacity"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.35, 1.0);
+            let ok = crate::native_ui::set_window_opacity(app, &win, opacity).is_ok();
+            json!({ "ok": ok, "opacity": opacity })
         }
         "lock_remote" => {
             let data = send_host_action_json(

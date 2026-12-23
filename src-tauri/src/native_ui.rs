@@ -141,6 +141,23 @@ pub fn restore_remote_dpi_scales() {
     platform::restore_remote_dpi_scales();
 }
 
+pub fn set_window_opacity(app: &AppHandle, window: &tauri::WebviewWindow, alpha: f64) -> Result<(), String> {
+    let clamped = alpha.clamp(0.35, 1.0);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let target = window.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = platform::set_window_opacity(&target, clamped);
+        });
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (app, window, clamped);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivacyCurtainOutcome {
     pub curtain_active: bool,
@@ -1840,6 +1857,26 @@ mod platform {
         dpi_scale::restore_remote_dpi_scales();
     }
 
+    pub(super) fn set_window_opacity(window: &WebviewWindow, alpha: f64) -> Result<(), String> {
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if alpha >= 0.995 {
+                if ex & WS_EX_LAYERED != 0 {
+                    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as isize);
+                }
+            } else {
+                if ex & WS_EX_LAYERED == 0 {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as isize);
+                }
+                let byte = (alpha * 255.0).round().clamp(90.0, 255.0) as u8;
+                SetLayeredWindowAttributes(hwnd, 0, byte, LWA_ALPHA);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2298,5 +2335,16 @@ mod platform {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || disable_curtain(&handle, gen, false));
         }
+    }
+
+    pub(super) fn set_window_opacity(window: &WebviewWindow, alpha: f64) -> Result<(), String> {
+        let ns_window = window.ns_window().map_err(|e| e.to_string())?;
+        if ns_window.is_null() {
+            return Err("未找到 macOS 窗口句柄".to_string());
+        }
+        unsafe {
+            send!(ns_window as Id, c"setAlphaValue:", alpha => f64; ());
+        }
+        Ok(())
     }
 }

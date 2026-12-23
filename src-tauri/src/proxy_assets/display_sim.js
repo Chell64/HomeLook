@@ -2708,6 +2708,50 @@ async function checkLanIceMacImeAndHdrHint() {
   await perfSim.elements.get("hl-sp-apply").onclick();
   assert.equal(relaunches, 1);
   assert.deepEqual({ ...resolvedArgs }, { mode: "custom", height: 1600, customWidth: 2560, customHeight: 1600 });
+
+  // 10. UU-style categorized shortcuts (Win+Shift+S / Ctrl+Shift+Esc) and Mini-Mode HUD + opacity control.
+  const comboSent = [];
+  const opacityReqs = [];
+  const miniSim = setup({
+    state: "streaming",
+    context: { controllerOs: "macos", remoteOs: "windows" },
+    onAction(req) {
+      if (req.action === "toggle_mini") return { ok: true, mini: true, fullscreen: false };
+      if (req.action === "set_window_opacity") {
+        opacityReqs.push(req.opacity);
+        return { ok: true, opacity: req.opacity };
+      }
+      return { ok: true };
+    },
+  });
+  miniSim.app._startStreamView({
+    _firstFrameRendered: true,
+    webrtc: { send(msg) { comboSent.push(msg); } },
+  });
+  await miniSim.runTo(500);
+  miniSim.elements.get("hl-cap-keys").onclick();
+  miniSim.elements.get("hl-key-snip").onclick();
+  assert.equal(miniSim.elements.get("hl-keys").hidden, true);
+  assert.deepEqual(
+    comboSent.splice(0).map(m => [m.type, m.code, m.metaKey, m.shiftKey]),
+    [
+      ["keydown", "MetaLeft", true, false],
+      ["keydown", "ShiftLeft", true, true],
+      ["keydown", "KeyS", true, true],
+      ["keyup", "KeyS", true, true],
+      ["keyup", "ShiftLeft", true, false],
+      ["keyup", "MetaLeft", false, false],
+    ]
+  );
+  // Entering mini mode collapses full toolbar/popovers and enables compact mini HUD with opacity stepping.
+  miniSim.elements.get("hl-cap-keys").onclick();
+  assert.equal(miniSim.elements.get("hl-keys").hidden, false);
+  await miniSim.elements.get("hl-cap-mini").onclick();
+  assert.equal(miniSim.body.classList.contains("hl-mini-mode"), true);
+  assert.equal(miniSim.elements.get("hl-keys").hidden, true);
+  await miniSim.elements.get("hl-mini-opacity").onclick();
+  assert.deepEqual(opacityReqs, [0.85]);
+  assert.equal(miniSim.elements.get("hl-mini-opacity").textContent, "85%");
 }
 
 let simulationCompleted = false;

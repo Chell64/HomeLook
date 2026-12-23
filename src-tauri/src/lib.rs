@@ -278,26 +278,39 @@ fn dispatch_macos_remote_menu(handle: &AppHandle, action: &str) {
 
 #[cfg(target_os = "macos")]
 fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{MenuBuilder, SubmenuBuilder};
+    use tauri::menu::{MenuBuilder, PredefinedMenuItem, SubmenuBuilder};
 
+    let about = PredefinedMenuItem::about(app, Some("关于 HomeLook"), None)?;
+    let hide = PredefinedMenuItem::hide(app, Some("隐藏 HomeLook"))?;
+    let hide_others = PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?;
+    let show_all = PredefinedMenuItem::show_all(app, Some("全部显示"))?;
+    let quit = PredefinedMenuItem::quit(app, Some("退出 HomeLook"))?;
     let app_menu = SubmenuBuilder::new(app, "HomeLook")
-        .about(None)
+        .item(&about)
         .separator()
-        .hide()
-        .hide_others()
-        .show_all()
+        .item(&hide)
+        .item(&hide_others)
+        .item(&show_all)
         .separator()
-        .quit()
+        .item(&quit)
         .build()?;
+
+    let undo = PredefinedMenuItem::undo(app, Some("撤销"))?;
+    let redo = PredefinedMenuItem::redo(app, Some("重做"))?;
+    let cut = PredefinedMenuItem::cut(app, Some("剪切"))?;
+    let copy = PredefinedMenuItem::copy(app, Some("拷贝"))?;
+    let paste = PredefinedMenuItem::paste(app, Some("粘贴"))?;
+    let select_all = PredefinedMenuItem::select_all(app, Some("全选"))?;
     let edit_menu = SubmenuBuilder::new(app, "编辑")
-        .undo()
-        .redo()
+        .item(&undo)
+        .item(&redo)
         .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
+        .item(&cut)
+        .item(&copy)
+        .item(&paste)
+        .item(&select_all)
         .build()?;
+
     let remote_menu = SubmenuBuilder::new(app, "远控")
         .text("remote_toggle_bar", "显示/隐藏工具栏")
         .text("remote_stream_settings", "串流设置…")
@@ -313,10 +326,14 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
         .separator()
         .text("remote_disconnect", "断开远控")
         .build()?;
+
+    let minimize = PredefinedMenuItem::minimize(app, Some("最小化"))?;
+    let maximize = PredefinedMenuItem::maximize(app, Some("缩放"))?;
+    let close_window = PredefinedMenuItem::close_window(app, Some("关闭窗口"))?;
     let window_menu = SubmenuBuilder::new(app, "窗口")
-        .minimize()
-        .maximize()
-        .close_window()
+        .item(&minimize)
+        .item(&maximize)
+        .item(&close_window)
         .build()?;
 
     let menu = MenuBuilder::new(app)

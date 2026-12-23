@@ -325,15 +325,55 @@
         <button type="button" class="hl-cap-btn" id="hl-cap-fs">全屏</button>
         <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-cap-quit">断开</button>
       </div>
+      <div id="hl-mini-bar" role="toolbar" aria-label="小窗控制栏">
+        <button type="button" class="hl-cap-btn is-active" id="hl-mini-restore">还原</button>
+        <button type="button" class="hl-cap-btn" id="hl-mini-opacity" title="切换小窗不透明度">100%</button>
+        <button type="button" class="hl-cap-btn" id="hl-mini-sound">声音</button>
+        <button type="button" class="hl-cap-btn hl-cap-danger" id="hl-mini-quit">断开</button>
+      </div>
       <div id="hl-keys" hidden>
-        <div class="hl-sp-toggles">
-          <button type="button" class="hl-cap-btn" id="hl-cap-cad">Ctrl+Alt+Del</button>
-          <button type="button" class="hl-cap-btn" id="hl-cap-lock">Win+L · 锁屏</button>
-          <button type="button" class="hl-cap-btn" id="hl-cap-tab">Alt+Tab</button>
-          <label><input id="hl-swap" type="checkbox">Cmd ↔ Ctrl 映射</label>
-          <button type="button" class="hl-cap-btn" id="hl-cap-ime" aria-controls="hl-ime-bar" aria-pressed="false">本地输入法栏</button>
-          <button type="button" class="hl-cap-btn" id="hl-image-send" title="本机 → 被控端">同步图片剪贴板</button>
-          <button type="button" class="hl-cap-btn" id="hl-image-read">取回被控端图片</button>
+        <div class="hl-keys-sections">
+          <div class="hl-key-group">
+            <span class="hl-key-group-title">系统</span>
+            <div class="hl-key-grid" id="hl-keys-sys">
+              <button type="button" class="hl-key-tile" id="hl-cap-cad"><span class="hl-key-tile-label">安全选项</span><span class="hl-key-tile-combo">Ctrl+Alt+Del</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-taskmgr" data-combo="ctrl+shift+esc"><span class="hl-key-tile-label">任务管理器</span><span class="hl-key-tile-combo">Ctrl+Shift+Esc</span></button>
+              <button type="button" class="hl-key-tile" id="hl-cap-lock"><span class="hl-key-tile-label">锁屏</span><span class="hl-key-tile-combo" id="hl-cap-lock-combo">Win+L</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-start" data-combo="ctrl+esc"><span class="hl-key-tile-label">开始菜单</span><span class="hl-key-tile-combo">Ctrl+Esc</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-settings" data-combo="meta+i"><span class="hl-key-tile-label">系统设置</span><span class="hl-key-tile-combo">Win+I</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-run" data-combo="meta+r"><span class="hl-key-tile-label">运行</span><span class="hl-key-tile-combo">Win+R</span></button>
+            </div>
+          </div>
+          <div class="hl-key-group">
+            <span class="hl-key-group-title">窗口与桌面</span>
+            <div class="hl-key-grid" id="hl-keys-win">
+              <button type="button" class="hl-key-tile" id="hl-cap-tab"><span class="hl-key-tile-label">切换窗口</span><span class="hl-key-tile-combo" id="hl-cap-tab-combo">Alt+Tab</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-taskview" data-combo="meta+tab"><span class="hl-key-tile-label">多任务</span><span class="hl-key-tile-combo">Win+Tab</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-desktop" data-combo="meta+d"><span class="hl-key-tile-label">显示桌面</span><span class="hl-key-tile-combo">Win+D</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-close" data-combo="alt+f4"><span class="hl-key-tile-label">关闭窗口</span><span class="hl-key-tile-combo">Alt+F4</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-explorer" data-combo="meta+e"><span class="hl-key-tile-label">资源管理器</span><span class="hl-key-tile-combo">Win+E</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-project" data-combo="meta+p"><span class="hl-key-tile-label">投影切换</span><span class="hl-key-tile-combo">Win+P</span></button>
+            </div>
+          </div>
+          <div class="hl-key-group">
+            <span class="hl-key-group-title">截屏与效率</span>
+            <div class="hl-key-grid" id="hl-keys-util">
+              <button type="button" class="hl-key-tile" id="hl-key-snip" data-combo="meta+shift+s"><span class="hl-key-tile-label">区域截图</span><span class="hl-key-tile-combo">Win+Shift+S</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-prtscr" data-combo="printscreen"><span class="hl-key-tile-label">全屏截屏</span><span class="hl-key-tile-combo">PrtSc</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-cliphist" data-combo="meta+v"><span class="hl-key-tile-label">剪贴板历史</span><span class="hl-key-tile-combo">Win+V</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-search" data-combo="meta+s"><span class="hl-key-tile-label">搜索</span><span class="hl-key-tile-combo">Win+S</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-minall" data-combo="meta+m"><span class="hl-key-tile-label">全部最小化</span><span class="hl-key-tile-combo">Win+M</span></button>
+              <button type="button" class="hl-key-tile" id="hl-key-restoreall" data-combo="meta+shift+m"><span class="hl-key-tile-label">还原窗口</span><span class="hl-key-tile-combo">Win+Shift+M</span></button>
+            </div>
+          </div>
+          <div class="hl-keys-footer">
+            <div class="hl-sp-toggles">
+              <label><input id="hl-swap" type="checkbox">Cmd ↔ Ctrl 映射</label>
+              <button type="button" class="hl-cap-btn" id="hl-cap-ime" aria-controls="hl-ime-bar" aria-pressed="false">本地输入法栏</button>
+              <button type="button" class="hl-cap-btn" id="hl-image-send" title="本机 → 被控端">发送图片</button>
+              <button type="button" class="hl-cap-btn" id="hl-image-read">取回图片</button>
+            </div>
+          </div>
         </div>
       </div>
       <div id="hl-clip-popover" hidden>
@@ -462,7 +502,35 @@
     const toast = document.getElementById("hl-toast");
     privacyButton.hidden = isSplitWindow;
     document.getElementById("hl-cap-cad").hidden = ctx.remoteOs === "macos";
-    if (ctx.remoteOs === "macos") document.getElementById("hl-cap-lock").textContent = "锁屏";
+    if (ctx.remoteOs === "macos") {
+      const macMap = {
+        "hl-key-taskmgr": ["强制退出", "⌘⌥Esc", "meta+alt+esc"],
+        "hl-cap-lock": ["锁屏", "⌃⌘Q", null],
+        "hl-key-start": ["聚焦搜索", "⌘Space", "meta+space"],
+        "hl-key-settings": ["系统设置", "⌘,", "meta+comma"],
+        "hl-key-run": ["关闭标签", "⌘W", "meta+w"],
+        "hl-cap-tab": ["切换应用", "⌘Tab", null],
+        "hl-key-taskview": ["调度中心", "⌃↑", "ctrl+arrowup"],
+        "hl-key-desktop": ["隐藏窗口", "⌘H", "meta+h"],
+        "hl-key-close": ["退出应用", "⌘Q", "meta+q"],
+        "hl-key-explorer": ["最小化", "⌘M", "meta+m"],
+        "hl-key-project": ["新建窗口", "⌘N", "meta+n"],
+        "hl-key-snip": ["区域截屏", "⌘⇧4", "meta+shift+4"],
+        "hl-key-prtscr": ["全屏截屏", "⌘⇧3", "meta+shift+3"],
+        "hl-key-cliphist": ["截屏工具", "⌘⇧5", "meta+shift+5"],
+        "hl-key-search": ["全选", "⌘A", "meta+a"],
+        "hl-key-minall": ["复制", "⌘C", "meta+c"],
+        "hl-key-restoreall": ["粘贴", "⌘V", "meta+v"],
+      };
+      for (const [id, [label, comboText, comboSpec]] of Object.entries(macMap)) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (comboSpec) el.setAttribute("data-combo", comboSpec);
+        if (el.innerHTML !== undefined) {
+          el.innerHTML = `<span class="hl-key-tile-label">${label}</span><span class="hl-key-tile-combo">${comboText}</span>`;
+        }
+      }
+    }
     let permDismissed = false;
     document.getElementById("hl-perm-close").onclick = () => {
       permDismissed = true;
@@ -2737,17 +2805,99 @@
     document.getElementById("hl-clip-send").onclick = () => pasteClipboardText(clipText.value);
     renderClipboardHistory();
 
-    document.getElementById("hl-cap-sound").onclick = () => {
+    function toggleRemoteSound() {
       const sv = window.__HOMELOOK_APP__ && window.__HOMELOOK_APP__.streamView;
       if (!sv || typeof sv.toggleMute !== "function") return;
       const muted = sv.toggleMute();
-      const btn = document.getElementById("hl-cap-sound");
-      if (btn) {
-        btn.textContent = muted ? "已静音" : "声音";
-        btn.classList.toggle("is-muted", Boolean(muted));
+      for (const id of ["hl-cap-sound", "hl-mini-sound"]) {
+        const btn = document.getElementById(id);
+        if (btn) {
+          btn.textContent = muted ? "已静音" : "声音";
+          btn.classList.toggle("is-muted", Boolean(muted));
+        }
       }
       if (typeof sv._refocusCapture === "function") sv._refocusCapture();
+    }
+    document.getElementById("hl-cap-sound").onclick = toggleRemoteSound;
+    const miniSoundButton = document.getElementById("hl-mini-sound");
+    if (miniSoundButton) miniSoundButton.onclick = toggleRemoteSound;
+
+    const comboKeyTable = {
+      ctrl: { keyCode: 17, code: "ControlLeft", key: "Control", mod: "ctrlKey" },
+      shift: { keyCode: 16, code: "ShiftLeft", key: "Shift", mod: "shiftKey" },
+      alt: { keyCode: 18, code: "AltLeft", key: "Alt", mod: "altKey" },
+      meta: { keyCode: 91, code: "MetaLeft", key: "Meta", mod: "metaKey" },
+      esc: { keyCode: 27, code: "Escape", key: "Escape" },
+      tab: { keyCode: 9, code: "Tab", key: "Tab" },
+      space: { keyCode: 32, code: "Space", key: " " },
+      f4: { keyCode: 115, code: "F4", key: "F4" },
+      printscreen: { keyCode: 44, code: "PrintScreen", key: "PrintScreen" },
+      arrowup: { keyCode: 38, code: "ArrowUp", key: "ArrowUp" },
+      comma: { keyCode: 188, code: "Comma", key: "," },
+      "3": { keyCode: 51, code: "Digit3", key: "3" },
+      "4": { keyCode: 52, code: "Digit4", key: "4" },
+      "5": { keyCode: 53, code: "Digit5", key: "5" },
+      a: { keyCode: 65, code: "KeyA", key: "a" },
+      c: { keyCode: 67, code: "KeyC", key: "c" },
+      d: { keyCode: 68, code: "KeyD", key: "d" },
+      e: { keyCode: 69, code: "KeyE", key: "e" },
+      h: { keyCode: 72, code: "KeyH", key: "h" },
+      i: { keyCode: 73, code: "KeyI", key: "i" },
+      m: { keyCode: 77, code: "KeyM", key: "m" },
+      n: { keyCode: 78, code: "KeyN", key: "n" },
+      p: { keyCode: 80, code: "KeyP", key: "p" },
+      q: { keyCode: 81, code: "KeyQ", key: "q" },
+      r: { keyCode: 82, code: "KeyR", key: "r" },
+      s: { keyCode: 83, code: "KeyS", key: "s" },
+      v: { keyCode: 86, code: "KeyV", key: "v" },
+      w: { keyCode: 87, code: "KeyW", key: "w" },
     };
+    function sendKeyCombo(spec) {
+      closePopover();
+      const view = window.__HOMELOOK_APP__?.streamView;
+      if (!view?.webrtc?.send) return;
+      const parts = String(spec || "").toLowerCase().split("+").filter(Boolean);
+      const defs = parts.map(part => comboKeyTable[part]).filter(Boolean);
+      if (!defs.length) return;
+      const mods = defs.filter(d => d.mod);
+      const mains = defs.filter(d => !d.mod);
+      view._releaseHeldModifiers?.();
+      const state = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+      const emit = (type, def) => {
+        const event = {
+          type, keyCode: def.keyCode, code: def.code, key: def.key,
+          ctrlKey: state.ctrlKey, shiftKey: state.shiftKey, altKey: state.altKey, metaKey: state.metaKey,
+        };
+        if (view._sendKeyEvent) view._sendKeyEvent(event);
+        else view.webrtc.send(event);
+      };
+      for (const m of mods) {
+        state[m.mod] = true;
+        emit("keydown", m);
+      }
+      for (const k of mains) {
+        emit("keydown", k);
+        emit("keyup", k);
+      }
+      for (let i = mods.length - 1; i >= 0; i--) {
+        const m = mods[i];
+        state[m.mod] = false;
+        emit("keyup", m);
+      }
+    }
+    const comboButtonIds = [
+      "hl-key-taskmgr", "hl-key-start", "hl-key-settings", "hl-key-run",
+      "hl-key-taskview", "hl-key-desktop", "hl-key-close", "hl-key-explorer", "hl-key-project",
+      "hl-key-snip", "hl-key-prtscr", "hl-key-cliphist", "hl-key-search", "hl-key-minall", "hl-key-restoreall",
+    ];
+    for (const id of comboButtonIds) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      btn.onclick = () => {
+        const spec = btn.getAttribute?.("data-combo") || btn.attributes?.get?.("data-combo") || "";
+        if (spec) sendKeyCombo(spec);
+      };
+    }
 
     document.getElementById("hl-cap-cad").onclick = () => {
       closePopover();
@@ -2757,19 +2907,7 @@
       }
     };
     document.getElementById("hl-cap-tab").onclick = () => {
-      closePopover();
-      const view = window.__HOMELOOK_APP__?.streamView;
-      if (!view?.webrtc?.send) return;
-      view._releaseHeldModifiers?.();
-      const key = (type, keyCode, altKey) => {
-        const event = { type, keyCode, altKey, code: "", key: "", ctrlKey: false, shiftKey: false, metaKey: false };
-        if (view._sendKeyEvent) view._sendKeyEvent(event);
-        else view.webrtc.send(event);
-      };
-      key("keydown", 18, true);
-      key("keydown", 9, true);
-      key("keyup", 9, true);
-      key("keyup", 18, false);
+      sendKeyCombo(ctx.remoteOs === "macos" ? "meta+tab" : "alt+tab");
     };
 
     document.getElementById("hl-cap-stats").onclick = () => {
@@ -2782,6 +2920,25 @@
 
     const fullscreenButton = document.getElementById("hl-cap-fs");
     const miniButton = document.getElementById("hl-cap-mini");
+    const miniRestoreButton = document.getElementById("hl-mini-restore");
+    const miniOpacityButton = document.getElementById("hl-mini-opacity");
+    const miniQuitButton = document.getElementById("hl-mini-quit");
+    const miniOpacitySteps = [1, 0.85, 0.7, 0.55];
+    let miniOpacityIdx = 0;
+    function refreshMiniOpacityLabel() {
+      if (miniOpacityButton) {
+        miniOpacityButton.textContent = Math.round(miniOpacitySteps[miniOpacityIdx] * 100) + "%";
+      }
+    }
+    if (miniOpacityButton) {
+      miniOpacityButton.onclick = async () => {
+        miniOpacityIdx = (miniOpacityIdx + 1) % miniOpacitySteps.length;
+        const opacity = miniOpacitySteps[miniOpacityIdx];
+        refreshMiniOpacityLabel();
+        await postWindowAction("set_window_opacity", { opacity });
+      };
+    }
+    if (miniQuitButton) miniQuitButton.onclick = closeRemoteWindow;
     let windowStateRequest = 0;
     let resizeTimer;
     let viewportTimers = [];
@@ -2854,7 +3011,17 @@
         ctx.controllerMonitors = state.controllerMonitors;
         refreshScreenButton();
       }
-      if (typeof state.mini === "boolean") miniButton.classList.toggle("is-active", state.mini);
+      if (typeof state.mini === "boolean") {
+        miniButton.classList.toggle("is-active", state.mini);
+        document.body.classList.toggle("hl-mini-mode", state.mini);
+        if (state.mini) {
+          closePopover();
+          setBarOpen(false);
+        } else {
+          miniOpacityIdx = 0;
+          refreshMiniOpacityLabel();
+        }
+      }
       if (state.streamSettings) {
         draftStreamSettings = normalizeStreamDraft(state.streamSettings);
         syncPerfModeGlobals(draftStreamSettings);
@@ -2903,6 +3070,7 @@
       }
     }
     miniButton.onclick = () => toggleWindowMode("toggle_mini");
+    if (miniRestoreButton) miniRestoreButton.onclick = () => toggleWindowMode("toggle_mini");
     fullscreenButton.onclick = () => toggleWindowMode("toggle_fullscreen");
 
     if (ctx.controllerOs === "windows") {

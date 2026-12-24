@@ -1075,6 +1075,7 @@ pub async fn connect_to_remote(
                 "hostName": hs.hostname,
                 "remoteOs": hs.os,
                 "controllerOs": std::env::consts::OS,
+                "clientHardwareCodecs": crate::native_ui::probe_hardware_decoders(),
                 "controllerMonitors": controller_monitors,
                 "initialFullscreen": false,
                 "certSha256": hex::encode(expected_sha256),
@@ -2697,6 +2698,14 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 "if (this?._homeLookMayQuitAbortedLaunch !== false) { await BackendClient.quitApp(host.uuid, { session_slot: typeof result !== 'undefined' && result && typeof result.slot === 'number' ? result.slot : 0 }); }",
             )
             .replace(
+                "            } else if (this._codecAuto) {\n                // The browser is asked about its AV1 only where the answer counts.\n                const av1 = hevcFailedHere()\n                    ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n                    : {};\n                streamingSettings.video_codec = autoLaunchCodec(\n                    host.serverCodecModeSupport || 0,\n                    undefined,\n                    undefined,\n                    undefined,\n                    av1,\n                );",
+                "            } else if (this._codecAuto) {\n                if (window.__HOMELOOK_PROXY__ && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                    const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                    streamingSettings.video_codec = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, hw, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: hevcFailedHere(),\n                        av1Failed: av1FailedHere(),\n                    });\n                } else {\n                    // The browser is asked about its AV1 only where the answer counts.\n                    const av1 = hevcFailedHere()\n                        ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n                        : {};\n                    streamingSettings.video_codec = autoLaunchCodec(\n                        host.serverCodecModeSupport || 0,\n                        undefined,\n                        undefined,\n                        undefined,\n                        av1,\n                    );\n                }\n            } else if (window.__HOMELOOK_PROXY__ && streamingSettings.video_codec === 'av1' && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                if (!hw.av1) {\n                    const fallback = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, { ...hw, av1: false, av1_10bit: false }, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: hevcFailedHere(),\n                        av1Failed: true,\n                    });\n                    streamingSettings.video_codec = fallback;\n                    window.__HOMELOOK_ON_DOWNGRADE__?.(['本机不支持 AV1 硬件解码，已自动切换至 ' + (fallback === 'hevc' ? 'HEVC' : 'H.264') + ' 硬解']);\n                }",
+            )
+            .replace(
+                "        const autoInstead =\n            streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1';",
+                "        const autoInstead =\n            streamingSettings.video_codec === 'h264' || (streamingSettings.video_codec === 'av1' && !(window.__HOMELOOK_PROXY__ && window.__HOMELOOK_HW_CODECS__?.av1_10bit === true));",
+            )
+            .replace(
                 "            streamingSettings.hdr_enabled =\n                hdrOverride === true || (cap.ok && !this._nativeHdrDeclined);",
                 "            streamingSettings.hdr_enabled =\n                hdrOverride === true || ((window.__HOMELOOK_PROXY__ ? streamingSettings.hdr_enabled === true && !streamingSettings.chroma_444_enabled : true) && cap.ok && !this._nativeHdrDeclined);",
             )
@@ -2710,23 +2719,137 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
 window.__HOMELOOK_DEVICE_PIXEL_SIZE__ = typeof devicePixelSize !== 'undefined' ? devicePixelSize : undefined;
 window.__HOMELOOK_RESOLVE_STREAM_SIZE__ = typeof resolveStreamSize !== 'undefined' ? resolveStreamSize : undefined;
 window.__HOMELOOK_HDR_CAPABILITY__ = typeof hdrClientCapability !== 'undefined' ? hdrClientCapability : undefined;
+window.__HOMELOOK_PICK_AUTO_CODEC__ = function(hostCodecs, hw, opts) {
+  const mask = Number(hostCodecs) || 0;
+  const o = opts || {};
+  const wantHdr = o.hdr === true;
+  const want444 = o.chroma444 === true;
+  const hevcFailed = o.hevcFailed === true;
+  const av1Failed = o.av1Failed === true;
+  const SCM_MASK_HEVC = 0x0f00;
+  const SCM_HEVC_MAIN10 = 0x0200;
+  const SCM_MASK_AV1 = 0xf0000;
+  const SCM_AV1_MAIN10 = 0x20000;
+  const hostAv1 = wantHdr ? (mask & SCM_AV1_MAIN10) !== 0 : (mask & SCM_MASK_AV1) !== 0;
+  const hostHevc = mask === 0 || (wantHdr ? (mask & SCM_HEVC_MAIN10) !== 0 : (mask & SCM_MASK_HEVC) !== 0);
+  const clientAv1 = wantHdr ? hw?.av1_10bit === true : hw?.av1 === true;
+  const clientHevc = wantHdr ? (hw?.hevc_10bit === true || hw?.hevc === true) : hw?.hevc !== false;
+  if (!want444 && !av1Failed && hostAv1 && clientAv1) return 'av1';
+  if (!hevcFailed && hostHevc && clientHevc) return 'hevc';
+  return 'h264';
+};
+window.__HOMELOOK_PROBE_HW_CODECS__ = function(force) {
+  if (!force && window.__HOMELOOK_HW_CODECS_PROMISE__) return window.__HOMELOOK_HW_CODECS_PROMISE__;
+  const probe = (async () => {
+    const native = window.__HOMELOOK_CONTEXT__?.clientHardwareCodecs || {};
+    const vd = typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function' ? VideoDecoder : null;
+    const mc = typeof navigator !== 'undefined' && navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === 'function'
+      ? navigator.mediaCapabilities : null;
+    const isGecko = typeof IS_GECKO !== 'undefined' && IS_GECKO;
+    const isWebKit = typeof IS_WEBKIT !== 'undefined' && IS_WEBKIT;
+    const withTimeout = (p, ms = 800) => Promise.race([
+      Promise.resolve(p).catch(() => false),
+      new Promise(resolve => setTimeout(() => resolve(false), ms)),
+    ]);
+    const askVd = async (strings, preferHw = true) => {
+      if (!vd) return false;
+      for (const codec of strings) {
+        const cfg = {
+          codec,
+          codedWidth: 1920,
+          codedHeight: 1080,
+          ...(preferHw ? { hardwareAcceleration: 'prefer-hardware' } : {}),
+        };
+        const r = await withTimeout(vd.isConfigSupported(cfg).then(res => !!(res && res.supported)));
+        if (r) return true;
+      }
+      return false;
+    };
+    const askMcPowerEfficient = async (contentType) => {
+      if (!mc) return null;
+      return withTimeout(
+        mc.decodingInfo({
+          type: 'media-source',
+          video: { contentType, width: 1920, height: 1080, bitrate: 10e6, framerate: 60 },
+        }).then(res => (res && typeof res.powerEfficient === 'boolean' ? !!(res.supported && res.powerEfficient) : null)),
+      );
+    };
+    const probeAv1 = async (strings, contentType) => {
+      if (native.av1 === false) return false;
+      if (isGecko) {
+        const pe = await askMcPowerEfficient(contentType);
+        return pe === true;
+      }
+      const vdOk = await askVd(strings, true);
+      if (!vdOk) return false;
+      if (native.av1 === true) return true;
+      if (isWebKit) {
+        const pe = await askMcPowerEfficient(contentType);
+        return pe === true;
+      }
+      return true;
+    };
+    const probeHevc = async (strings) => {
+      if (native.hevc === false) return false;
+      if (vd) {
+        if (await askVd(strings, true)) return true;
+        if (native.hevc === true && await askVd(strings, false)) return true;
+        return false;
+      }
+      return native.hevc !== false;
+    };
+    const probeH264 = async () => {
+      if (native.h264 === false) return false;
+      if (!vd) return true;
+      return (await askVd(['avc1.640033', 'avc1.42E01F'], true)) || (await askVd(['avc1.640033', 'avc1.42E01F'], false));
+    };
+    const [av1, av1_10bit, hevc, hevc_10bit, h264] = await Promise.all([
+      probeAv1(['av01.0.08M.08', 'av01.0.12M.08'], 'video/mp4; codecs="av01.0.08M.08"'),
+      probeAv1(['av01.0.08M.10', 'av01.0.12M.10'], 'video/mp4; codecs="av01.0.08M.10"'),
+      probeHevc(['hvc1.1.6.L153.B0', 'hev1.1.6.L153.B0', 'hvc1.1.6.L123.B0']),
+      probeHevc(['hvc1.2.4.L153.B0', 'hev1.2.4.L153.B0']),
+      probeH264(),
+    ]);
+    const result = { av1, av1_10bit, hevc, hevc_10bit, h264, native };
+    window.__HOMELOOK_HW_CODECS__ = result;
+    return result;
+  })();
+  window.__HOMELOOK_HW_CODECS_PROMISE__ = probe;
+  return probe;
+};
 window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, host, appInstance) {
   if (!streamingSettings || typeof streamingSettings !== 'object') return streamingSettings;
   const targetApp = appInstance || window.__HOMELOOK_APP__;
   const downgrades = [];
-  let codecAuto = typeof CODEC_AUTO !== 'undefined' && streamingSettings.video_codec === CODEC_AUTO;
+  const autoRequested = streamingSettings.video_codec === 'auto'
+    || (typeof CODEC_AUTO !== 'undefined' && streamingSettings.video_codec === CODEC_AUTO);
+  let codecAuto = autoRequested;
+  const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();
+  const hostMask = host?.serverCodecModeSupport || 0;
+  const hevcFailed = typeof hevcFailedHere === 'function' && hevcFailedHere();
+  const av1Failed = typeof av1FailedHere === 'function' && av1FailedHere();
   if (targetApp?._plainHttpTv && typeof plainHttpLaunchCodec === 'function') {
     const tvCodec = plainHttpLaunchCodec(streamingSettings.video_codec);
     if (tvCodec !== streamingSettings.video_codec) {
       codecAuto = true;
       streamingSettings.video_codec = tvCodec;
     }
-  } else if (codecAuto && typeof autoLaunchCodec === 'function') {
-    const failed = typeof hevcFailedHere === 'function' && hevcFailedHere();
-    const av1 = failed && typeof av1HardwareHere === 'function'
-      ? { hardware: await av1HardwareHere({ gecko: typeof IS_GECKO !== 'undefined' && IS_GECKO }), gecko: typeof IS_GECKO !== 'undefined' && IS_GECKO }
-      : {};
-    streamingSettings.video_codec = autoLaunchCodec(host?.serverCodecModeSupport || 0, undefined, undefined, undefined, av1);
+  } else if (codecAuto) {
+    streamingSettings.video_codec = window.__HOMELOOK_PICK_AUTO_CODEC__(hostMask, hw, {
+      hdr: streamingSettings.hdr_enabled === true,
+      chroma444: streamingSettings.chroma_444_enabled === true,
+      hevcFailed,
+      av1Failed,
+    });
+  } else if (streamingSettings.video_codec === 'av1' && !hw.av1) {
+    const fallback = window.__HOMELOOK_PICK_AUTO_CODEC__(hostMask, { ...hw, av1: false, av1_10bit: false }, {
+      hdr: streamingSettings.hdr_enabled === true,
+      chroma444: streamingSettings.chroma_444_enabled === true,
+      hevcFailed,
+      av1Failed: true,
+    });
+    streamingSettings.video_codec = fallback;
+    downgrades.push('本机不支持 AV1 硬件解码，已自动切换至 ' + (fallback === 'hevc' ? 'HEVC' : 'H.264') + ' 硬解');
   }
   if (targetApp) targetApp._codecAuto = codecAuto;
   streamingSettings.codec_auto = codecAuto === true;
@@ -2745,14 +2868,20 @@ window.__HOMELOOK_CLAMP_STREAM_SETTINGS__ = async function(streamingSettings, ho
       downgrades.push(why + '，已回退至 SDR');
     }
   }
-  if (codecAuto && (streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1')) {
-    if (streamingSettings.video_codec === 'av1' && streamingSettings.chroma_444_enabled) {
-      streamingSettings.video_codec = 'h264';
-    }
-    if (streamingSettings.hdr_enabled) {
-      downgrades.push('当前自动编码不支持 HDR，已回退至 SDR');
-    }
+  if (codecAuto && streamingSettings.video_codec === 'h264' && streamingSettings.hdr_enabled) {
+    downgrades.push('当前自动编码不支持 HDR，已回退至 SDR');
     streamingSettings.hdr_enabled = false;
+  }
+  if (codecAuto && streamingSettings.video_codec === 'av1') {
+    if (streamingSettings.chroma_444_enabled) {
+      streamingSettings.video_codec = hw.hevc && !hevcFailed ? 'hevc' : 'h264';
+    } else if (streamingSettings.hdr_enabled && !hw.av1_10bit) {
+      streamingSettings.video_codec = hw.hevc_10bit && !hevcFailed ? 'hevc' : 'h264';
+      if (streamingSettings.video_codec === 'h264') {
+        downgrades.push('当前自动编码不支持 HDR，已回退至 SDR');
+        streamingSettings.hdr_enabled = false;
+      }
+    }
   }
   if (typeof hdrLaunchCodec === 'function') {
     const hdrOn = streamingSettings.hdr_enabled === true;
@@ -2786,6 +2915,74 @@ window.__HOMELOOK_APP__?.init();"#,
             )
             .into_bytes(),
         ),
+        "/js/util/BrowserDetect.js" => {
+            let needle = "    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;";
+            if !text.contains(needle) {
+                return None;
+            }
+            // macOS WKWebView is WebKit too: WebGL2 texSubImage2D(VideoFrame) stalls the main
+            // thread for 20-35ms per frame. Route every WebKit engine to WebGPU MWSR when
+            // available, or Canvas2D ('off') otherwise.
+            let patched = text.replacen(
+                needle,
+                "    if (IS_WEBKIT && hasWebGpu()) return 'mwsr' + mode;\n    if (IS_WEBKIT) return 'off';\n    return 'gl-mwsr' + mode;",
+                1,
+            );
+            Some(patched.into_bytes())
+        }
+        "/js/stream/VideoDecodeWorker.js" => {
+            let phase_b = concat!(
+                "        const cfg = cfgs[idx];\n",
+                "        VideoDecoder.isConfigSupported(cfg)\n",
+                "            .then((r) => {\n",
+                "                if (r.supported) {\n",
+                "                    try {\n",
+                "                        S.decoder.configure(cfg);\n",
+                "                        S.decoderConfigured = true;\n",
+                "                        S.decoderConfiguring = false;\n",
+                "                        S._noDescription = false;\n",
+                "                        flushPendingFrames();\n",
+                "                    } catch (e) {\n",
+                "                        S.decoderConfiguring = false;\n",
+                "                        handleHevcFallback();\n",
+                "                    }\n",
+                "                } else {\n",
+                "                    tryNext(idx + 1);\n",
+                "                }\n",
+                "            })\n",
+                "            .catch(() => tryNext(idx + 1));",
+            );
+            if !text.contains(phase_b) {
+                return None;
+            }
+            let patched = text.replacen(
+                phase_b,
+                concat!(
+                    "        const cfg = cfgs[idx];\n",
+                    "        const hwCfg = { ...cfg, hardwareAcceleration: 'prefer-hardware' };\n",
+                    "        const applyB = (chosen) => {\n",
+                    "            try {\n",
+                    "                S.decoder.configure(chosen);\n",
+                    "                S.decoderConfigured = true;\n",
+                    "                S.decoderConfiguring = false;\n",
+                    "                S._noDescription = false;\n",
+                    "                S._activeDecoderCfg = chosen;\n",
+                    "                flushPendingFrames();\n",
+                    "            } catch (e) {\n",
+                    "                S.decoderConfiguring = false;\n",
+                    "                handleHevcFallback();\n",
+                    "            }\n",
+                    "        };\n",
+                    "        VideoDecoder.isConfigSupported(hwCfg)\n",
+                    "            .then((hr) => hr && hr.supported\n",
+                    "                ? applyB(hwCfg)\n",
+                    "                : VideoDecoder.isConfigSupported(cfg).then((r) => (r && r.supported ? applyB(cfg) : tryNext(idx + 1))))\n",
+                    "            .catch(() => tryNext(idx + 1));",
+                ),
+                1,
+            );
+            Some(patched.into_bytes())
+        }
         "/js/ui/StreamView.js" => {
             let timer = "this._noVideoTimer = setTimeout(";
             let (before, after) = text.split_once(timer)?;
@@ -2796,11 +2993,68 @@ window.__HOMELOOK_APP__?.init();"#,
             let body = body.replace("No video 15s after connect", "No video 25s after connect");
             // With swapped keys the physical Command key presents as Ctrl.
             // Keep macOS paste detection and missing-keyup handling on Command.
-            let script = format!("{before}{timer}{body}25000);{rest}")
+            let mut script = format!("{before}{timer}{body}25000);{rest}")
                 .replace("this._appleKeyboard ? e.metaKey && !e.ctrlKey : e.ctrlKey",
                     "this._appleKeyboard && !e.hlSwapped ? e.metaKey && !e.ctrlKey : e.ctrlKey")
                 .replace("this._appleKeyboard && e.metaKey && !StreamView.MODIFIER_CODES.has(e.code)",
                     "this._appleKeyboard && (e.hlSwapped ? e.ctrlKey : e.metaKey) && !StreamView.MODIFIER_CODES.has(e.code)");
+            // Safari / macOS WKWebView takes HEVC Phase B (AVCC with description). Probe and
+            // configure prefer-hardware first and preserve _activeDecoderCfg for queue flushes.
+            let phase_b = concat!(
+                "            const cfg = cfgs[idx];\n",
+                "            VideoDecoder.isConfigSupported(cfg)\n",
+                "                .then((r) => {\n",
+                "                    if (r.supported) {\n",
+                "                        try {\n",
+                "                            this.decoder.configure(cfg);\n",
+                "                            this.decoderConfigured = true;\n",
+                "                            this.decoderConfiguring = false;\n",
+                "                            this._noDescription = false;\n",
+                "                            console.log('[StreamView] Phase B OK: ' + cfg.codec);\n",
+                "                            this.flushPendingFrames();\n",
+                "                        } catch (e) {\n",
+                "                            console.error('[StreamView] Phase B configure() fail:', e.message);\n",
+                "                            this.decoderConfiguring = false;\n",
+                "                            // configure() throw leaves decoder in unknown state — abort\n",
+                "                            this._handleHevcFallback();\n",
+                "                        }\n",
+                "                    } else {\n",
+                "                        tryNext(idx + 1);\n",
+                "                    }\n",
+                "                })\n",
+                "                .catch(() => tryNext(idx + 1));",
+            );
+            if script.contains(phase_b) {
+                script = script.replacen(
+                    phase_b,
+                    concat!(
+                        "            const cfg = cfgs[idx];\n",
+                        "            const hwCfg = { ...cfg, hardwareAcceleration: 'prefer-hardware' };\n",
+                        "            const applyB = (chosen) => {\n",
+                        "                try {\n",
+                        "                    this.decoder.configure(chosen);\n",
+                        "                    this.decoderConfigured = true;\n",
+                        "                    this.decoderConfiguring = false;\n",
+                        "                    this._noDescription = false;\n",
+                        "                    this._activeDecoderCfg = chosen;\n",
+                        "                    console.log('[StreamView] Phase B OK: ' + chosen.codec + ' hw=' + (chosen.hardwareAcceleration || 'none'));\n",
+                        "                    this.flushPendingFrames();\n",
+                        "                } catch (e) {\n",
+                        "                    console.error('[StreamView] Phase B configure() fail:', e.message);\n",
+                        "                    this.decoderConfiguring = false;\n",
+                        "                    // configure() throw leaves decoder in unknown state — abort\n",
+                        "                    this._handleHevcFallback();\n",
+                        "                }\n",
+                        "            };\n",
+                        "            VideoDecoder.isConfigSupported(hwCfg)\n",
+                        "                .then((hr) => hr && hr.supported\n",
+                        "                    ? applyB(hwCfg)\n",
+                        "                    : VideoDecoder.isConfigSupported(cfg).then((r) => (r && r.supported ? applyB(cfg) : tryNext(idx + 1))))\n",
+                        "                .catch(() => tryNext(idx + 1));",
+                    ),
+                    1,
+                );
+            }
             Some(script.into_bytes())
         }
         _ => None,
@@ -3322,5 +3576,172 @@ globalThis.__HOMELOOK_PERF_MODE__ = 'balanced';
         let script = b"setTimeout(before, 15000);\nthis._noVideoTimer = setTimeout(() => {\n    console.error('No video 15s after connect');\n  }, 15000);\nsetTimeout(after, 15000);";
         let rewritten = rewrite_moonlight_asset("/js/ui/StreamView.js", script).unwrap();
         assert_eq!(rewritten, b"setTimeout(before, 15000);\nthis._noVideoTimer = setTimeout(() => {\n    console.error('No video 25s after connect');\n  }, 25000);\nsetTimeout(after, 15000);".to_vec());
+    }
+
+    #[test]
+    fn browser_detect_routes_webkit_away_from_webgl_mwsr() {
+        let src = b"export function pickAutoEnhancer({ hdr = false } = {}) {\n    const mode = '';\n    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;\n}\n";
+        let out = String::from_utf8(rewrite_moonlight_asset("/js/util/BrowserDetect.js", src).unwrap()).unwrap();
+        let body = out.replace("export function", "function");
+        let test = r#"
+const assert = require('node:assert/strict');
+let IS_WEBKIT = true, gpu = true;
+function hasWebGpu() { return gpu; }
+assert.equal(pickAutoEnhancer(), 'mwsr');
+gpu = false;
+assert.equal(pickAutoEnhancer(), 'off');
+IS_WEBKIT = false; gpu = true;
+assert.equal(pickAutoEnhancer(), 'gl-mwsr');
+"#;
+        run_node(&format!("{body}\n{test}"));
+    }
+
+    #[test]
+    fn hevc_phase_b_prefers_hardware_decode_and_saves_active_cfg() {
+        let sv_src = concat!(
+            "this._noVideoTimer = setTimeout(() => { console.error('No video 15s after connect'); }, 15000);\n",
+            "            const cfg = cfgs[idx];\n",
+            "            VideoDecoder.isConfigSupported(cfg)\n",
+            "                .then((r) => {\n",
+            "                    if (r.supported) {\n",
+            "                        try {\n",
+            "                            this.decoder.configure(cfg);\n",
+            "                            this.decoderConfigured = true;\n",
+            "                            this.decoderConfiguring = false;\n",
+            "                            this._noDescription = false;\n",
+            "                            console.log('[StreamView] Phase B OK: ' + cfg.codec);\n",
+            "                            this.flushPendingFrames();\n",
+            "                        } catch (e) {\n",
+            "                            console.error('[StreamView] Phase B configure() fail:', e.message);\n",
+            "                            this.decoderConfiguring = false;\n",
+            "                            // configure() throw leaves decoder in unknown state — abort\n",
+            "                            this._handleHevcFallback();\n",
+            "                        }\n",
+            "                    } else {\n",
+            "                        tryNext(idx + 1);\n",
+            "                    }\n",
+            "                })\n",
+            "                .catch(() => tryNext(idx + 1));",
+        );
+        let sv_out = String::from_utf8(
+            rewrite_moonlight_asset("/js/ui/StreamView.js", sv_src.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert!(sv_out.contains("hardwareAcceleration: 'prefer-hardware'"));
+        assert!(sv_out.contains("this._activeDecoderCfg = chosen;"));
+
+        let wk_src = concat!(
+            "        const cfg = cfgs[idx];\n",
+            "        VideoDecoder.isConfigSupported(cfg)\n",
+            "            .then((r) => {\n",
+            "                if (r.supported) {\n",
+            "                    try {\n",
+            "                        S.decoder.configure(cfg);\n",
+            "                        S.decoderConfigured = true;\n",
+            "                        S.decoderConfiguring = false;\n",
+            "                        S._noDescription = false;\n",
+            "                        flushPendingFrames();\n",
+            "                    } catch (e) {\n",
+            "                        S.decoderConfiguring = false;\n",
+            "                        handleHevcFallback();\n",
+            "                    }\n",
+            "                } else {\n",
+            "                    tryNext(idx + 1);\n",
+            "                }\n",
+            "            })\n",
+            "            .catch(() => tryNext(idx + 1));",
+        );
+        let wk_out = String::from_utf8(
+            rewrite_moonlight_asset("/js/stream/VideoDecodeWorker.js", wk_src.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert!(wk_out.contains("hardwareAcceleration: 'prefer-hardware'"));
+        assert!(wk_out.contains("S._activeDecoderCfg = chosen;"));
+    }
+
+    #[test]
+    fn auto_codec_matcher_respects_m1_av1_veto_and_prefers_high_compression_hw() {
+        let script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
+        let script = serde_json::to_string(std::str::from_utf8(&script).unwrap()).unwrap();
+        let test = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+(async () => {
+  // Case 1: Apple M1 Pro (native.av1=false) connecting to RTX 5070 Ti (AV1+HEVC+H264 = 0x30301)
+  const m1Window = {
+    __HOMELOOK_CONTEXT__: { clientHardwareCodecs: { av1: false, hevc: true, h264: true } },
+    __HOMELOOK_ON_DOWNGRADE__: (list) => { m1Window._downgrades = list; },
+  };
+  const m1Ctx = {
+    window: m1Window,
+    CODEC_AUTO: 'auto',
+    VideoDecoder: {
+      isConfigSupported: async () => ({ supported: true }),
+    },
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, m1Ctx);
+  const m1Hw = await m1Window.__HOMELOOK_PROBE_HW_CODECS__();
+  assert.equal(m1Hw.av1, false);
+  assert.equal(m1Hw.hevc, true);
+  const m1Auto = await m1Window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(
+    { video_codec: 'auto', hdr_enabled: false, chroma_444_enabled: false },
+    { serverCodecModeSupport: 0x30301 },
+    {},
+  );
+  assert.equal(m1Auto.video_codec, 'hevc');
+  const m1ManualAv1 = await m1Window.__HOMELOOK_CLAMP_STREAM_SETTINGS__(
+    { video_codec: 'av1', hdr_enabled: false, chroma_444_enabled: false },
+    { serverCodecModeSupport: 0x30301 },
+    {},
+  );
+  assert.equal(m1ManualAv1.video_codec, 'hevc');
+  assert.ok(m1ManualAv1._hlDowngrades.some(s => s.includes('AV1')));
+
+  // Case 2: Windows RTX / M3+ (HW AV1 + HW HEVC) -> RTX host (0x30301) picks AV1; -> M1 Mac host (0x0301) picks HEVC
+  const rtxWindow = {
+    __HOMELOOK_CONTEXT__: { clientHardwareCodecs: { av1: null, hevc: null, h264: null } },
+  };
+  const rtxCtx = {
+    window: rtxWindow,
+    CODEC_AUTO: 'auto',
+    VideoDecoder: {
+      isConfigSupported: async (cfg) => ({ supported: cfg.hardwareAcceleration === 'prefer-hardware' }),
+    },
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, rtxCtx);
+  const rtxToRtx = await rtxWindow.__HOMELOOK_CLAMP_STREAM_SETTINGS__(
+    { video_codec: 'auto', hdr_enabled: false, chroma_444_enabled: false },
+    { serverCodecModeSupport: 0x30301 },
+    {},
+  );
+  assert.equal(rtxToRtx.video_codec, 'av1');
+  const rtxToM1 = await rtxWindow.__HOMELOOK_CLAMP_STREAM_SETTINGS__(
+    { video_codec: 'auto', hdr_enabled: false, chroma_444_enabled: false },
+    { serverCodecModeSupport: 0x0301 },
+    {},
+  );
+  assert.equal(rtxToM1.video_codec, 'hevc');
+
+  // Case 3: Old client without AV1 or HEVC HW decode -> falls back to H.264
+  const oldWindow = {
+    __HOMELOOK_CONTEXT__: { clientHardwareCodecs: { av1: false, hevc: false, h264: true } },
+  };
+  vm.runInNewContext(script, {
+    window: oldWindow,
+    CODEC_AUTO: 'auto',
+    VideoDecoder: { isConfigSupported: async (cfg) => ({ supported: cfg.codec.startsWith('avc1') }) },
+    setTimeout, clearTimeout,
+  });
+  const oldRes = await oldWindow.__HOMELOOK_CLAMP_STREAM_SETTINGS__(
+    { video_codec: 'auto', hdr_enabled: false, chroma_444_enabled: false },
+    { serverCodecModeSupport: 0x30301 },
+    {},
+  );
+  assert.equal(oldRes.video_codec, 'h264');
+})().catch((err) => { console.error(err); process.exit(1); });
+"#;
+        run_node(&format!("const script = {script};\n{test}"));
     }
 }

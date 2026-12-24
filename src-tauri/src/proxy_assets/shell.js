@@ -1402,6 +1402,32 @@
       hdrHint.textContent = reason;
       hdrHint.hidden = false;
     }
+    let codecProbeSeq = 0;
+    async function refreshCodecOptions() {
+      const sel = fields.video_codec;
+      if (!sel || typeof window.__HOMELOOK_PROBE_HW_CODECS__ !== "function") return;
+      const seq = ++codecProbeSeq;
+      let hw;
+      try { hw = await window.__HOMELOOK_PROBE_HW_CODECS__(); } catch (_) { return; }
+      if (seq !== codecProbeSeq || closingSent || !hw) return;
+      const app = window.__HOMELOOK_APP__;
+      const hostMask = app?._lastStreamHost?.serverCodecModeSupport ?? app?._selectedHost?.serverCodecModeSupport ?? 0;
+      const best = typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === "function"
+        ? window.__HOMELOOK_PICK_AUTO_CODEC__(hostMask, hw, {
+            hdr: Boolean(fields.hdr?.checked),
+            chroma444: Boolean(fields.chroma_444?.checked),
+          })
+        : (hw.hevc ? "hevc" : "h264");
+      const labelMap = {
+        auto: `自动（${best === "av1" ? "AV1" : best === "hevc" ? "HEVC" : "H.264"} 硬解）`,
+        hevc: hw.hevc ? "HEVC（硬解）" : "HEVC（无硬解）",
+        av1: hw.av1 ? "AV1（硬解）" : "AV1（无硬解）",
+        h264: hw.h264 ? "H.264（硬解）" : "H.264",
+      };
+      for (const opt of sel.options || []) {
+        if (labelMap[opt.value]) opt.textContent = labelMap[opt.value];
+      }
+    }
     hostButton.onclick = () => {
       if (applyButton.disabled) return;
       if (!popover.hidden) return closePopover();
@@ -1409,6 +1435,7 @@
       refreshMicField();
       void refreshMicDevices();
       void refreshHdrHint();
+      void refreshCodecOptions();
       padField.checked = inputPrefs.gamepad;
       for (const [key, field] of Object.entries(fields)) {
         if (!field) continue;

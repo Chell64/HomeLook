@@ -79,7 +79,7 @@ const DEFAULT_STREAM_SETTINGS: StreamSettings = {
   scale_percent: 100,
   remote_dpi_scale: 0,
   performance_mode: "balanced",
-  video_codec: "hevc",
+  video_codec: "auto",
   chroma_444: false,
   hdr: false,
   gaming_mode: false,

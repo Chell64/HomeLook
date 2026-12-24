@@ -132,7 +132,7 @@ impl Default for StreamSettings {
             scale_percent: 100,
             remote_dpi_scale: 0,
             performance_mode: "balanced".to_string(),
-            video_codec: "hevc".to_string(),
+            video_codec: "auto".to_string(),
             chroma_444: false,
             hdr: false,
             gaming_mode: false,
@@ -177,7 +177,7 @@ impl StreamSettings {
         next.custom_width = next.custom_width.clamp(640, 4096) & !1;
         next.custom_height = next.custom_height.clamp(480, 2560) & !1;
         if !matches!(next.video_codec.as_str(), "auto" | "hevc" | "av1" | "h264") {
-            next.video_codec = "hevc".to_string();
+            next.video_codec = "auto".to_string();
         }
         if next.fps != 0 {
             next.fps = next.fps.clamp(30, 240);
@@ -329,6 +329,8 @@ pub struct PersistedConfig {
     pub migrated_v028_defaults: bool,
     #[serde(default)]
     pub migrated_v032_udp_peers: bool,
+    #[serde(default)]
+    pub migrated_v033_codec_auto: bool,
 }
 
 impl Default for PersistedConfig {
@@ -347,6 +349,7 @@ impl Default for PersistedConfig {
             migrated_v023_defaults: false,
             migrated_v028_defaults: false,
             migrated_v032_udp_peers: false,
+            migrated_v033_codec_auto: false,
         }
     }
 }
@@ -396,6 +399,17 @@ fn apply_v032_udp_peers_migration(config: &mut PersistedConfig) {
         config.bootstrap_peers = sanitized;
     }
     config.migrated_v032_udp_peers = true;
+}
+
+fn apply_v033_codec_auto_migration(config: &mut PersistedConfig) {
+    if config.migrated_v033_codec_auto {
+        return;
+    }
+    // Earlier builds forced "auto" -> "hevc"; restore smart hardware codec auto-matching once.
+    if config.stream_settings.video_codec == "hevc" {
+        config.stream_settings.video_codec = "auto".to_string();
+    }
+    config.migrated_v033_codec_auto = true;
 }
 
 fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
@@ -487,6 +501,7 @@ fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> Pe
             migrated_v023_defaults: true,
             migrated_v028_defaults: true,
             migrated_v032_udp_peers: true,
+            migrated_v033_codec_auto: true,
             ..PersistedConfig::default()
         });
     for peer in &mut config.recent_peers {
@@ -727,6 +742,7 @@ impl HostManager {
         apply_v023_config_migration(&mut config);
         apply_v028_config_migration(&mut config);
         apply_v032_udp_peers_migration(&mut config);
+        apply_v033_codec_auto_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -6469,6 +6485,7 @@ pub fn run_prelogin_host(target_user: String) {
         ));
         let mut config = load_state(&config_path, |_| None);
         apply_v032_udp_peers_migration(&mut config);
+        apply_v033_codec_auto_migration(&mut config);
         if !config.host_enabled || clean_device_id(&config.device_id).len() != 9 || config.passcode.trim().len() < 4 {
             return;
         }
@@ -6831,11 +6848,11 @@ mod tests {
         let mut ss = StreamSettings::default();
         assert_eq!(ss.quality_preset, "original");
         assert_eq!(ss.bitrate_mbps, 60);
-        assert_eq!(ss.video_codec, "hevc");
+        assert_eq!(ss.video_codec, "auto");
         let map = ss.to_moonlight_json();
         assert_eq!(map["stream_bitrate"], 60000);
         assert_eq!(map["stream_bitrate_auto"], false);
-        assert_eq!(map["video_codec"], "hevc");
+        assert_eq!(map["video_codec"], "auto");
 
         ss.fps = 120;
         ss.resolution = "1440p".to_string();
@@ -6848,7 +6865,7 @@ mod tests {
         assert_eq!(map.get("stream_custom_width"), Some(&json!(2560)));
         assert_eq!(map.get("stream_custom_height"), Some(&json!(1440)));
         assert_eq!(map.get("stream_height"), Some(&json!(1440)));
-        assert_eq!(map.get("video_codec"), Some(&json!("hevc")));
+        assert_eq!(map.get("video_codec"), Some(&json!("auto")));
         assert_eq!(map.get("video_enhancement"), Some(&json!("on")));
         assert_eq!(map.get("audio_source"), Some(&json!("focused")));
         assert!(!map.contains_key("upnp_enabled"));
@@ -8679,6 +8696,29 @@ mod tests {
         };
         apply_v032_udp_peers_migration(&mut custom);
         assert_eq!(custom.bootstrap_peers, vec!["tcp://my-relay.example.com:11010".to_string()]);
+
+        let mut legacy_codec = PersistedConfig {
+            stream_settings: StreamSettings {
+                video_codec: "hevc".to_string(),
+                ..StreamSettings::default()
+            },
+            migrated_v033_codec_auto: false,
+            ..PersistedConfig::default()
+        };
+        apply_v033_codec_auto_migration(&mut legacy_codec);
+        assert!(legacy_codec.migrated_v033_codec_auto);
+        assert_eq!(legacy_codec.stream_settings.video_codec, "auto");
+
+        let mut pinned_h264 = PersistedConfig {
+            stream_settings: StreamSettings {
+                video_codec: "h264".to_string(),
+                ..StreamSettings::default()
+            },
+            migrated_v033_codec_auto: false,
+            ..PersistedConfig::default()
+        };
+        apply_v033_codec_auto_migration(&mut pinned_h264);
+        assert_eq!(pinned_h264.stream_settings.video_codec, "h264");
     }
 
     #[test]

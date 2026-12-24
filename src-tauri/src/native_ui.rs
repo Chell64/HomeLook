@@ -296,6 +296,24 @@ pub fn restore_remote_dpi_scales() {
     platform::restore_remote_dpi_scales();
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HardwareDecoderSupport {
+    pub av1: Option<bool>,
+    pub hevc: Option<bool>,
+    pub h264: Option<bool>,
+}
+
+pub fn probe_hardware_decoders() -> HardwareDecoderSupport {
+    #[cfg(target_os = "macos")]
+    {
+        platform::probe_hardware_decoders()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HardwareDecoderSupport::default()
+    }
+}
+
 pub fn prepare_virtual_workspace() -> Result<usize, String> {
     #[cfg(windows)]
     {
@@ -3413,6 +3431,22 @@ mod platform {
 
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {}
+
+    #[link(name = "VideoToolbox", kind = "framework")]
+    extern "C" {
+        fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
+    }
+
+    pub(super) fn probe_hardware_decoders() -> super::HardwareDecoderSupport {
+        let av1 = unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) != 0 };
+        let hevc = unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"hvc1")) != 0 };
+        let h264 = unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"avc1")) != 0 };
+        super::HardwareDecoderSupport {
+            av1: Some(av1),
+            hevc: Some(hevc),
+            h264: Some(h264),
+        }
+    }
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {

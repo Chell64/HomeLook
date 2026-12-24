@@ -3,7 +3,8 @@ use crate::{transfer, wol};
 use crate::protocol::{
     clean_device_id, derive_mesh_credentials, generate_device_id, generate_passcode,
     is_fake_ip, is_usable_public_ip, parse_host_action, sanitize_bootstrap_peers, verify_handshake,
-    verify_host_action as verify_host_action_request, HostAction, PrivacyAction, DEFAULT_BOOTSTRAP_PEERS,
+    verify_host_action as verify_host_action_request, HostAction, PrivacyAction,
+    DEFAULT_BOOTSTRAP_PEERS, DEFAULT_STUN_SERVERS,
 };
 use crate::vdd_protocol::{VddStatus, DEFAULT_LEASE_TTL_SECS};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -331,6 +332,8 @@ pub struct PersistedConfig {
     pub migrated_v032_udp_peers: bool,
     #[serde(default)]
     pub migrated_v033_codec_auto: bool,
+    #[serde(default)]
+    pub migrated_v034_udp_relays: bool,
 }
 
 impl Default for PersistedConfig {
@@ -350,6 +353,7 @@ impl Default for PersistedConfig {
             migrated_v028_defaults: false,
             migrated_v032_udp_peers: false,
             migrated_v033_codec_auto: false,
+            migrated_v034_udp_relays: false,
         }
     }
 }
@@ -410,6 +414,32 @@ fn apply_v033_codec_auto_migration(config: &mut PersistedConfig) {
         config.stream_settings.video_codec = "auto".to_string();
     }
     config.migrated_v033_codec_auto = true;
+}
+
+fn apply_v034_udp_relays_migration(config: &mut PersistedConfig) {
+    if config.migrated_v034_udp_relays {
+        return;
+    }
+    // `tcp://easytier.weiai.org.cn:11010` refuses UDP and hijacks `--latency-first` onto a
+    // TCP-only relay, causing severe TCP-over-UDP head-of-line stalls for WebRTC video streams.
+    // Upgrade untouched built-in lists to the UDP-safe default set while preserving custom relays.
+    let sanitized = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
+    let only_builtin_peers = !sanitized.is_empty()
+        && sanitized.iter().all(|peer| {
+            matches!(
+                peer.to_ascii_lowercase().as_str(),
+                "udp://183.230.36.171:11010"
+                    | "tcp://183.230.36.171:11010"
+                    | "udp://easytier.weiai.org.cn:11010"
+                    | "tcp://easytier.weiai.org.cn:11010"
+            )
+        });
+    if only_builtin_peers {
+        config.bootstrap_peers = DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect();
+    } else {
+        config.bootstrap_peers = sanitized;
+    }
+    config.migrated_v034_udp_relays = true;
 }
 
 fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
@@ -502,6 +532,7 @@ fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> Pe
             migrated_v028_defaults: true,
             migrated_v032_udp_peers: true,
             migrated_v033_codec_auto: true,
+            migrated_v034_udp_relays: true,
             ..PersistedConfig::default()
         });
     for peer in &mut config.recent_peers {
@@ -743,6 +774,7 @@ impl HostManager {
         apply_v028_config_migration(&mut config);
         apply_v032_udp_peers_migration(&mut config);
         apply_v033_codec_auto_migration(&mut config);
+        apply_v034_udp_relays_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -1773,6 +1805,59 @@ pub async fn resolve_bootstrap_peers_direct(peers: &[String]) -> Vec<String> {
         }
     }
     fallback_cached_bootstrap_peers(peers)
+}
+
+pub fn default_stun_servers_fallback() -> Vec<String> {
+    DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Resolves domestic China STUN servers via direct DoH (filtering out Clash Fake-IPs)
+/// so EasyTier receives multiple distinct domestic STUN IPv4 endpoints for accurate
+/// NAT-type detection and P2P hole-punching without leaking overseas proxy IPs.
+pub async fn resolve_stun_servers_direct() -> Vec<String> {
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |entry: String| {
+        if seen.insert(entry.to_ascii_lowercase()) {
+            resolved.push(entry);
+        }
+    };
+
+    if let Ok(client) = build_direct_http_client(Duration::from_millis(2500)) {
+        let mut lookups = tokio::task::JoinSet::new();
+        for (idx, raw) in DEFAULT_STUN_SERVERS.iter().enumerate() {
+            let Some((host, port_str)) = raw.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            let (host, client) = (host.to_string(), client.clone());
+            lookups.spawn(async move {
+                let v4 = doh_family(&client, &host, 1).await.unwrap_or_default();
+                (idx, port, v4)
+            });
+        }
+        let mut by_idx: Vec<(usize, u16, Vec<IpAddr>)> = Vec::new();
+        while let Some(Ok(item)) = lookups.join_next().await {
+            by_idx.push(item);
+        }
+        by_idx.sort_by_key(|(idx, _, _)| *idx);
+        for (_, port, ips) in by_idx {
+            for ip in ips
+                .into_iter()
+                .filter(|ip| ip.is_ipv4() && is_usable_public_ip(*ip))
+                .take(3)
+            {
+                push_unique(SocketAddr::new(ip, port).to_string());
+            }
+        }
+    }
+
+    for raw in DEFAULT_STUN_SERVERS {
+        push_unique((*raw).to_string());
+    }
+    resolved
 }
 
 pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettings) -> io::Result<()> {
@@ -3616,6 +3701,7 @@ fn spawn_easytier_host(
     ports: EasyTierPorts,
     creds: &crate::protocol::MeshCredentials,
     bootstrap_peers: &[String],
+    stun_servers: &[String],
 ) -> Result<Child, String> {
     let mut cmd = Command::new(et_bin);
     configure_hidden_command(&mut cmd);
@@ -3634,6 +3720,12 @@ fn spawn_easytier_host(
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
         "--no-tun", "--use-smoltcp",
     ]);
+    if !stun_servers.is_empty() {
+        cmd.arg("--stun-servers");
+        for server in stun_servers {
+            cmd.arg(server);
+        }
+    }
     for scheme in ["tcp", "udp"] {
         cmd.arg("-l").arg(format!("{scheme}://0.0.0.0:{}", ports.v4));
         if let Some(port) = ports.v6 {
@@ -3966,11 +4058,14 @@ async fn start_children(
     } else {
         let bin = find_easytier_core(app).ok_or("未找到 EasyTier 核心程序")?;
         let creds = derive_mesh_credentials(&cfg.device_id, &cfg.passcode)?;
-        let peers = resolve_bootstrap_peers_direct(&cfg.bootstrap_peers).await;
+        let (peers, stun_servers) = tokio::join!(
+            resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
+            resolve_stun_servers_direct(),
+        );
         if peers.is_empty() {
             return Err("没有可用的 EasyTier 引导节点".into());
         }
-        Some((bin, creds, peers))
+        Some((bin, creds, peers, stun_servers))
     };
 
     let (mw, et, ports) = {
@@ -4002,10 +4097,10 @@ async fn start_children(
         #[cfg(any(windows, unix))]
         save_process_records(&mgr)?;
 
-        if let Some((et_bin, creds, peers)) = easytier {
+        if let Some((et_bin, creds, peers, stun_servers)) = easytier {
             let ports = pick_dual_stack_listen_ports().map_err(|e| format!("选择 EasyTier 端口失败: {e}"))?;
             let instance = format!("homelook-host-{}", cfg.device_id);
-            let child = spawn_easytier_host(&et_bin, &instance, ports, &creds, &peers)?;
+            let child = spawn_easytier_host(&et_bin, &instance, ports, &creds, &peers, &stun_servers)?;
             #[cfg(windows)]
             let fixed = ports.fixed();
             #[cfg(not(windows))]
@@ -6486,6 +6581,7 @@ pub fn run_prelogin_host(target_user: String) {
         let mut config = load_state(&config_path, |_| None);
         apply_v032_udp_peers_migration(&mut config);
         apply_v033_codec_auto_migration(&mut config);
+        apply_v034_udp_relays_migration(&mut config);
         if !config.host_enabled || clean_device_id(&config.device_id).len() != 9 || config.passcode.trim().len() < 4 {
             return;
         }
@@ -6509,12 +6605,21 @@ pub fn run_prelogin_host(target_user: String) {
             return;
         };
         let peers = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
-        let resolved = timeout(Duration::from_secs(8), resolve_bootstrap_peers_direct(&peers))
-            .await
-            .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&peers));
+        let (resolved, stun_servers) = tokio::join!(
+            async {
+                timeout(Duration::from_secs(8), resolve_bootstrap_peers_direct(&peers))
+                    .await
+                    .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&peers))
+            },
+            async {
+                timeout(Duration::from_secs(4), resolve_stun_servers_direct())
+                    .await
+                    .unwrap_or_else(|_| default_stun_servers_fallback())
+            },
+        );
         let peer_args = if resolved.is_empty() { peers } else { resolved };
         let instance = format!("homelook-prelogin-{}", creds.device_id);
-        let mut et_child = match spawn_easytier_host(&et_bin, &instance, ports, &creds, &peer_args) {
+        let mut et_child = match spawn_easytier_host(&et_bin, &instance, ports, &creds, &peer_args, &stun_servers) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("[HomeLook PreLogin] {error}");
@@ -8719,6 +8824,41 @@ mod tests {
         };
         apply_v033_codec_auto_migration(&mut pinned_h264);
         assert_eq!(pinned_h264.stream_settings.video_codec, "h264");
+
+        let mut v032_defaults = PersistedConfig {
+            bootstrap_peers: vec![
+                "udp://183.230.36.171:11010".into(),
+                "tcp://183.230.36.171:11010".into(),
+                "udp://easytier.weiai.org.cn:11010".into(),
+                "tcp://easytier.weiai.org.cn:11010".into(),
+            ],
+            migrated_v034_udp_relays: false,
+            ..PersistedConfig::default()
+        };
+        apply_v034_udp_relays_migration(&mut v032_defaults);
+        assert!(v032_defaults.migrated_v034_udp_relays);
+        assert_eq!(
+            v032_defaults.bootstrap_peers,
+            DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
+        assert!(!v032_defaults.bootstrap_peers.iter().any(|p| p == "tcp://easytier.weiai.org.cn:11010"));
+
+        let mut custom_v034 = PersistedConfig {
+            bootstrap_peers: vec![
+                "tcp://easytier.weiai.org.cn:11010".into(),
+                "udp://my-node.example.com:11010".into(),
+            ],
+            migrated_v034_udp_relays: false,
+            ..PersistedConfig::default()
+        };
+        apply_v034_udp_relays_migration(&mut custom_v034);
+        assert_eq!(
+            custom_v034.bootstrap_peers,
+            vec![
+                "tcp://easytier.weiai.org.cn:11010".to_string(),
+                "udp://my-node.example.com:11010".to_string(),
+            ]
+        );
     }
 
     #[test]

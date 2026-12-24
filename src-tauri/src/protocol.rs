@@ -12,7 +12,14 @@ pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "udp://183.230.36.171:11010",
     "tcp://183.230.36.171:11010",
     "udp://easytier.weiai.org.cn:11010",
-    "tcp://easytier.weiai.org.cn:11010",
+];
+
+/// Domestic China STUN servers used to prevent overseas STUN lookups from being
+/// hijacked by Clash/Mihomo TUN into foreign VPN IPs (which poisons EasyTier P2P).
+pub const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.chat.bilibili.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.hitv.com:3478",
 ];
 
 pub const LEGACY_DEAD_PEERS: &[&str] = &[
@@ -454,6 +461,9 @@ mod tests {
         assert_eq!(migrated.len(), DEFAULT_BOOTSTRAP_PEERS.len());
         assert_eq!(migrated[0], DEFAULT_BOOTSTRAP_PEERS[0]);
         assert!(DEFAULT_BOOTSTRAP_PEERS.iter().any(|p| p.starts_with("udp://")));
+        assert!(!DEFAULT_BOOTSTRAP_PEERS.contains(&"tcp://easytier.weiai.org.cn:11010"));
+        assert!(!DEFAULT_STUN_SERVERS.is_empty());
+        assert!(DEFAULT_STUN_SERVERS.iter().all(|s| s.contains(':')));
 
         let mixed = sanitize_bootstrap_peers(vec![
             "tcp://public.easytier.cn:11010".to_string(),

@@ -45,6 +45,9 @@
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
+  const RELAY_MAX_STREAM_FPS = 60;
+  const RELAY_ADAPTIVE_BITRATE_KBPS = 12000;
+  const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 8;
   const usesInprocessVdd = false;
   function clampRemoteFps(fps) {
@@ -934,8 +937,10 @@
         && (settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom";
     }
     function limitedRate(kbps, adaptive) {
-      return adaptive && (connectionPath() === "relay" || congested)
-        ? Math.min(kbps, 24000) : kbps;
+      if (!adaptive) return kbps;
+      if (connectionPath() === "relay") return Math.min(kbps, RELAY_ADAPTIVE_BITRATE_KBPS);
+      if (congested) return Math.min(kbps, CONGESTED_ADAPTIVE_BITRATE_KBPS);
+      return kbps;
     }
     // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
     prepareLaunch = (settings, targetId) => {
@@ -986,6 +991,15 @@
         settings = { ...settings, stream_fps: MAC_MAX_STREAM_FPS, stream_fps_max: MAC_MAX_STREAM_FPS };
       }
       const adaptive = adaptiveBitrate(settings);
+      if (adaptive && connectionPath() === "relay") {
+        // Public relays saturate quickly at 120fps+ and GPU super-resolution adds
+        // render overhead; capping to 60fps doubles per-frame bit budget and cuts
+        // frame-gap IDR floods in half while keeping direct/P2P and custom CBR untouched.
+        if (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS) {
+          settings = { ...settings, stream_fps: RELAY_MAX_STREAM_FPS, stream_fps_max: RELAY_MAX_STREAM_FPS };
+        }
+        settings = { ...settings, video_enhancement: "off" };
+      }
       const rate = limitedRate(settings.stream_bitrate, adaptive);
       if (rate > 0 && rate < settings.stream_bitrate) {
         settings = { ...settings, stream_bitrate: rate, stream_bitrate_auto: false };

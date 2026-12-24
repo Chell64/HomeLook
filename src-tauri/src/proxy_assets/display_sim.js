@@ -460,7 +460,7 @@ async function run() {
   assert.equal(split.elements.get("hl-sp-bitrate").value, "100");
   for (const [request, expected] of [
     [{ stream_bitrate: 100000, stream_bitrate_auto: false }, 100000],
-    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: false }, 24000],
+    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: false }, 12000],
     [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: true }, 60000],
   ]) {
     await backend.launchApp("native", "3", request);
@@ -1740,7 +1740,7 @@ async function checkStreamSettings() {
   sim.app._degradeOverrides = { stream_height: 720 };
   await sim.runTo(300);
   const badge = sim.elements.get("hl-cap-status");
-  assert.equal(badge.textContent, "配置 HEVC · 路径未知 · CBR 60M");
+  assert.equal(badge.textContent, "配置 自动 · 路径未知 · CBR 60M");
   const view = {
     _firstFrameRendered: true, videoEl: media, videoCodec: "video/H.264",
     _computeMediaRect: () => containRect,
@@ -1752,7 +1752,7 @@ async function checkStreamSettings() {
   assert.equal(view._computeMediaRect(media), containRect);
   const host = sim.elements.get("hl-cap-host");
   assert.equal(badge.textContent, "实况 H.264 · 路径未知 · CBR 60M");
-  assert.match(host.title, /实况 H\.264 .*配置 HEVC · CBR 60M/);
+  assert.match(host.title, /实况 H\.264 .*配置 自动 · CBR 60M/);
   const popover = sim.elements.get("hl-stream-popover");
   const quality = sim.elements.get("hl-sp-quality");
   const bitrate = sim.elements.get("hl-sp-bitrate");
@@ -1913,6 +1913,7 @@ async function checkSmartNetwork() {
   function network({ path, custom = false, tunnel = false } = {}) {
     const link = { type: "host", rtt: 0.03, loss: 0, received: 0, lost: 0, path };
     const rates = [];
+    const launches = [];
     const pc = {
       async getStats() {
         link.received += 100 - link.loss;
@@ -1936,6 +1937,7 @@ async function checkSmartNetwork() {
     const backend = {
       async launchApp(host, id, settings) {
         rates.push(settings.stream_bitrate);
+        launches.push({ ...settings });
         return { status: "streaming" };
       }
     };
@@ -1945,39 +1947,54 @@ async function checkSmartNetwork() {
       launch: app => app._relaunchTransport(0)
     });
     sim.configure(backend);
-    sim.app._lastStreamingSettings = { stream_bitrate: custom ? 100000 : 60000, stream_bitrate_auto: false };
+    sim.app._lastStreamingSettings = {
+      stream_bitrate: custom ? 100000 : 60000,
+      stream_bitrate_auto: false,
+      stream_fps: 120,
+      video_enhancement: "on",
+    };
     sim.app._createStreamView = () => ({ _firstFrameRendered: true, videoCodec: "h264", webrtc: { pc } });
     sim.app._relaunchTransport = async function() {
       const result = await backend.launchApp("native", "1", this._lastStreamingSettings);
       this._startStreamView(this._createStreamView(result));
     };
-    return { ...sim, rates, link, badge: sim.elements.get("hl-cap-status") };
+    return { ...sim, rates, launches, link, badge: sim.elements.get("hl-cap-status") };
   }
 
   const direct = network();
   await direct.runTo(1000);
   assert.equal(direct.badge.textContent, "实况 AV1 · 直连 · CBR 60M");
   assert.deepEqual(direct.rates, [60000]);
+  assert.equal(direct.launches.at(-1).stream_fps, 120);
+  assert.equal(direct.launches.at(-1).video_enhancement, "on");
   direct.link.type = "relay";
   await direct.runTo(4000);
-  assert.deepEqual(direct.rates, [60000, 24000]);
-  assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 24M");
-  assert.match(direct.elements.get("hl-cap-host").title, /配置 HEVC · CBR 60M/);
+  assert.deepEqual(direct.rates, [60000, 12000]);
+  assert.equal(direct.launches.at(-1).stream_fps, 60);
+  assert.equal(direct.launches.at(-1).stream_fps_max, 60);
+  assert.equal(direct.launches.at(-1).video_enhancement, "off");
+  assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 12M");
+  assert.match(direct.elements.get("hl-cap-host").title, /配置 自动 · CBR 60M/);
   direct.link.type = "srflx";
   // Within 15s cooldown, no premature thrashing relaunch.
   await direct.runTo(8500);
-  assert.deepEqual(direct.rates, [60000, 24000]);
+  assert.deepEqual(direct.rates, [60000, 12000]);
   await direct.runTo(21000);
-  assert.deepEqual(direct.rates, [60000, 24000, 60000]);
+  assert.deepEqual(direct.rates, [60000, 12000, 60000]);
+  assert.equal(direct.launches.at(-1).stream_fps, 120);
+  assert.equal(direct.launches.at(-1).video_enhancement, "on");
 
   const relay = network({ path: "relay", tunnel: true });
   await relay.runTo(5000);
-  assert.deepEqual(relay.rates, [24000]);
+  assert.deepEqual(relay.rates, [12000]);
+  assert.equal(relay.launches.at(-1).stream_fps, 60);
+  assert.equal(relay.launches.at(-1).video_enhancement, "off");
   assert.equal(relay.app._lastStreamingSettings.stream_bitrate, 60000);
-  assert.match(relay.badge.textContent, /中继自适应 24M/);
+  assert.match(relay.badge.textContent, /中继自适应 12M/);
   relay.link.path = "p2p";
   await relay.runTo(8500);
-  assert.deepEqual(relay.rates, [24000, 60000]);
+  assert.deepEqual(relay.rates, [12000, 60000]);
+  assert.equal(relay.launches.at(-1).stream_fps, 120);
   assert.match(relay.badge.textContent, /直连 · CBR 60M/);
 
   for (const metric of ["loss", "rtt"]) {
@@ -1998,6 +2015,8 @@ async function checkSmartNetwork() {
   custom.link.rtt = 0.4;
   await custom.runTo(10000);
   assert.deepEqual(custom.rates, [100000]);
+  assert.equal(custom.launches.at(-1).stream_fps, 120);
+  assert.equal(custom.launches.at(-1).video_enhancement, "on");
   assert.match(custom.badge.textContent, /中继 · CBR 100M/);
 
   const explicitCustom = network({ path: "relay", tunnel: true });
@@ -2020,7 +2039,7 @@ async function checkSmartNetwork() {
     assert.equal(attempts, 2);
     await flaky.runTo(40000);
     assert.equal(attempts, succeed ? 3 : 4);
-    assert.deepEqual(flaky.rates, succeed ? [60000, 24000] : [60000]);
+    assert.deepEqual(flaky.rates, succeed ? [60000, 12000] : [60000]);
   }
 }
 

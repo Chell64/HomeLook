@@ -111,6 +111,17 @@
   const { hostName } = ctx;
   const isMac = ctx.controllerOs === "macos";
   let safePin = ctx.safePin;
+  let remotePrelogin = !isSplitWindow && Boolean(ctx.prelogin);
+  let remoteScreenLocked = !isSplitWindow && (Boolean(ctx.screenLocked) || remotePrelogin);
+  try {
+    const handoffPin = globalThis.sessionStorage?.getItem?.("hl-handoff-pin");
+    if (handoffPin !== null && handoffPin !== undefined) {
+      globalThis.sessionStorage.removeItem("hl-handoff-pin");
+      remotePrelogin = false;
+      remoteScreenLocked = false;
+      if (handoffPin) safePin = handoffPin;
+    }
+  } catch (_) {}
   const launchRates = new WeakMap();
   const micRequestedViews = new WeakSet();
   const micRefusedReasons = new WeakMap();
@@ -302,6 +313,14 @@
         <div class="hl-spinner" id="hl-veil-spinner"></div>
         <div class="hl-veil-title" id="hl-veil-title">正在连接远程桌面</div>
         <div class="hl-veil-sub" id="hl-veil-sub"></div>
+        <form class="hl-unlock-box" id="hl-unlock-box" hidden>
+          <input id="hl-unlock-pw" type="password" autocomplete="current-password" placeholder="输入 Mac 登录密码" spellcheck="false">
+          <div class="hl-unlock-err" id="hl-unlock-err" hidden></div>
+          <div class="hl-veil-actions">
+            <button type="submit" class="hl-vbtn hl-vbtn-primary" id="hl-unlock-submit">解锁并进入</button>
+            <button type="button" class="hl-vbtn" id="hl-unlock-close">断开</button>
+          </div>
+        </form>
         <div class="hl-veil-actions" id="hl-veil-actions" style="display:none">
           <button type="button" class="hl-vbtn hl-vbtn-primary" id="hl-btn-retry">重试</button>
           <button type="button" class="hl-vbtn" id="hl-btn-close">关闭</button>
@@ -311,8 +330,72 @@
     document.getElementById("hl-veil-sub").textContent = hostName + " · 正在建立媒体通道";
     const retryButton = document.getElementById("hl-btn-retry");
     const closeButton = document.getElementById("hl-btn-close");
+    const unlockBox = document.getElementById("hl-unlock-box");
+    const unlockPw = document.getElementById("hl-unlock-pw");
+    const unlockErr = document.getElementById("hl-unlock-err");
+    const unlockSubmit = document.getElementById("hl-unlock-submit");
+    const unlockClose = document.getElementById("hl-unlock-close");
+    let unlockingRemote = false;
+    let preloginPolling = false;
     retryButton.onclick = () => location.reload();
     closeButton.onclick = closeRemoteWindow;
+    if (unlockClose) unlockClose.onclick = () => disconnect();
+    if (unlockBox) {
+      unlockBox.onkeydown = unlockBox.onkeyup = event => event?.stopPropagation?.();
+      unlockBox.onsubmit = async event => {
+        event?.preventDefault?.();
+        if (unlockingRemote || preloginPolling || closingSent) return;
+        const password = unlockPw?.value || "";
+        if (!password) {
+          if (unlockErr) {
+            unlockErr.textContent = "请输入 Mac 登录密码";
+            unlockErr.hidden = false;
+          }
+          unlockPw?.focus?.();
+          return;
+        }
+        unlockingRemote = true;
+        if (unlockErr) unlockErr.hidden = true;
+        if (unlockSubmit) {
+          unlockSubmit.disabled = true;
+          unlockSubmit.textContent = "解锁中…";
+        }
+        if (unlockPw) unlockPw.disabled = true;
+        const res = await postWindowAction("unlock_remote", { password });
+        unlockingRemote = false;
+        if (closingSent) return;
+        if (unlockSubmit) {
+          unlockSubmit.disabled = false;
+          unlockSubmit.textContent = "解锁并进入";
+        }
+        if (unlockPw) unlockPw.disabled = false;
+        if (res?.ok && res.unlocked) {
+          if (unlockPw) unlockPw.value = "";
+          if (res.prelogin_handoff || remotePrelogin) {
+            waitForPreloginHandoff();
+            return;
+          }
+          remoteScreenLocked = false;
+          remotePrelogin = false;
+          if (unlockBox) unlockBox.hidden = true;
+          bootstrapDeadline = Date.now() + launchTimeout;
+          displayListEnteredAt = 0;
+          launchAttemptAt = 0;
+          fallbackAttemptAt = 0;
+          showVeil("已解锁，正在开启桌面画面", hostName, false);
+          const app = window.__HOMELOOK_APP__;
+          if (everStreamed && app) beginReconnect(app, 2, Date.now());
+          else scheduleTick(0);
+          return;
+        }
+        if (unlockErr) {
+          unlockErr.textContent = res?.error || (res?.wrong_password ? "密码错误，请重试" : "解锁失败，请重试");
+          unlockErr.hidden = false;
+        }
+        unlockPw?.focus?.();
+        unlockPw?.select?.();
+      };
+    }
 
     const zone = document.createElement("div");
     zone.id = "homelook-capsule-zone";
@@ -662,7 +745,7 @@
     const launchTimeout = 30000;
     const connectTimeout = 25000;
     const firstFrameWait = 30000;
-    const bootstrapDeadline = Date.now() + launchTimeout;
+    let bootstrapDeadline = Date.now() + launchTimeout;
     const triedDisplayIds = new Set();
     let pinSubmitted = false;
     let launchAttemptAt = 0;
@@ -1139,7 +1222,7 @@
       const tag = String(el.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return true;
       if (el.isContentEditable) return true;
-      return Boolean(el.closest?.("#hl-stream-popover, #hl-clip-popover, #hl-ime-bar, #hl-keys"));
+      return Boolean(el.closest?.("#hl-stream-popover, #hl-clip-popover, #hl-ime-bar, #hl-keys, #hl-unlock-box"));
     }
     function focusMacKeyField() {
       if (!isMac || closingSent) return;
@@ -1542,10 +1625,64 @@
       if (s) s.textContent = sub || "";
       if (sp) sp.style.display = showErrorActions ? "none" : "block";
       if (act) act.style.display = showErrorActions ? "flex" : "none";
+      if (unlockBox) unlockBox.hidden = true;
       veil.classList.remove("is-hidden");
     }
 
+    function showUnlockVeil(preloginMode = remotePrelogin) {
+      remotePrelogin = Boolean(preloginMode);
+      remoteScreenLocked = true;
+      const t = document.getElementById("hl-veil-title");
+      const s = document.getElementById("hl-veil-sub");
+      const sp = document.getElementById("hl-veil-spinner");
+      const act = document.getElementById("hl-veil-actions");
+      if (t) t.textContent = preloginMode ? "远程 Mac 处于登录界面" : "远程 Mac 已锁屏";
+      if (s) s.textContent = hostName + (preloginMode ? " · 请输入 Mac 账户密码登录并进入桌面" : " · 请输入 Mac 登录密码解锁");
+      if (sp) sp.style.display = "none";
+      if (act) act.style.display = "none";
+      if (unlockErr) unlockErr.hidden = true;
+      if (unlockBox) unlockBox.hidden = false;
+      veil.classList.remove("is-hidden");
+      unlockPw?.focus?.();
+    }
+
+    function waitForPreloginHandoff() {
+      if (preloginPolling || closingSent) return;
+      preloginPolling = true;
+      showVeil("正在登录远程 Mac", hostName + " · 等待桌面服务启动…", false);
+      const deadline = Date.now() + 60000;
+      const poll = async () => {
+        if (closingSent || !preloginPolling) return;
+        const res = await postWindowAction("reprobe_handshake");
+        if (closingSent || !preloginPolling) return;
+        if (res?.refused) {
+          preloginPolling = false;
+          return void disconnect("远程身份验证失败，已断开");
+        }
+        if (res?.ok && !res.prelogin && !res.screenLocked) {
+          preloginPolling = false;
+          try {
+            globalThis.sessionStorage?.setItem?.("hl-handoff-pin", res.safePin || "");
+          } catch (_) {}
+          location.reload?.();
+          return;
+        }
+        if (Date.now() >= deadline) {
+          preloginPolling = false;
+          showUnlockVeil(true);
+          if (unlockErr) {
+            unlockErr.textContent = "等待桌面服务超时，请重试登录";
+            unlockErr.hidden = false;
+          }
+          return;
+        }
+        setTimeout(poll, 800);
+      };
+      setTimeout(poll, 1200);
+    }
+
     function hideVeil() {
+      if (unlockBox) unlockBox.hidden = true;
       veil.classList.add("is-hidden");
     }
 
@@ -1853,6 +1990,17 @@
         fallbackAttemptAt = now;
         queuedDisplayId = next.id;
         showVeil("正在开启桌面画面", next.label, false);
+      } else if (isRemoteMac && !remoteScreenLocked) {
+        void postWindowAction("lock_status").then(status => {
+          if (closingSent) return;
+          if (status?.screenLocked) {
+            showUnlockVeil(Boolean(status.prelogin));
+            return;
+          }
+          disconnectVirtualDisplay();
+          stopWatchdog();
+          showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+        });
       } else {
         disconnectVirtualDisplay();
         stopWatchdog();
@@ -2450,7 +2598,7 @@
       if (target === ime) return true;
       const tag = String(target.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-      return Boolean(target.closest?.("#homelook-capsule-zone, #hl-stream-popover, #hl-clip-popover, #hl-ime-bar"));
+      return Boolean(target.closest?.("#homelook-capsule-zone, #hl-stream-popover, #hl-clip-popover, #hl-ime-bar, #hl-unlock-box"));
     }
     function swallowedSet(view) {
       let set = localSwallowedCodes.get(view);
@@ -3376,6 +3524,12 @@
           attempt.failed = true;
           return;
         }
+        if (response.screenLocked && isRemoteMac && !isSplitWindow) {
+          finishReconnect();
+          if (app.state === "streaming" || app.state === "launching") await stopStream(app);
+          if (!closingSent) showUnlockVeil(Boolean(response.prelogin));
+          return;
+        }
         if (response.safePin) {
           safePin = response.safePin;
           pinSubmitted = false;
@@ -3492,6 +3646,16 @@
     function tick() {
       const now = Date.now();
       const app = window.__HOMELOOK_APP__;
+      if (remoteScreenLocked) {
+        if (!frameAcknowledged && !reportingFrame) {
+          reportingFrame = true;
+          void postWindowAction("first_frame").then(result => {
+            frameAcknowledged = result?.ok === true;
+            reportingFrame = false;
+          });
+        }
+        return;
+      }
       const isStreaming = app?.state === "streaming";
       const inDisplayList = app?.state === "host_list" || app?.state === "app_list";
       const streamEndedInDisplayList = inDisplayList && everStreamed && !switchingScreen && !fallbackAttemptAt;
@@ -3752,6 +3916,16 @@
     };
     if (splitFailed) onSplitFailure();
     else {
+      if (remoteScreenLocked) {
+        showUnlockVeil(remotePrelogin);
+        if (!frameAcknowledged && !reportingFrame) {
+          reportingFrame = true;
+          void postWindowAction("first_frame").then(result => {
+            frameAcknowledged = result?.ok === true;
+            reportingFrame = false;
+          });
+        }
+      }
       void syncWindowState();
       scheduleTick();
     }

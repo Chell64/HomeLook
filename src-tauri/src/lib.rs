@@ -19,7 +19,7 @@ use crate::host::{
     MobileWebAccess, PeerProbeResult, SingleInstanceResult, StreamSettings, UiState,
 };
 use crate::proxy::{connect_to_remote, ConnectResult, SessionManager};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tokio::sync::{Mutex, Notify};
@@ -37,11 +37,24 @@ const RUNNING: u8 = 0;
 const CLEANING_UP: u8 = 1;
 const EXIT_APPROVED: u8 = 2;
 
-#[derive(Default)]
 struct ExitCoordinator {
     phase: AtomicU8,
+    force_exit: AtomicBool,
+    quit_stops_services: AtomicBool,
     connections: AtomicUsize,
     connections_changed: Notify,
+}
+
+impl Default for ExitCoordinator {
+    fn default() -> Self {
+        Self {
+            phase: AtomicU8::new(RUNNING),
+            force_exit: AtomicBool::new(false),
+            quit_stops_services: AtomicBool::new(true),
+            connections: AtomicUsize::new(0),
+            connections_changed: Notify::new(),
+        }
+    }
 }
 
 impl ExitCoordinator {
@@ -151,6 +164,47 @@ async fn set_autostart(
     let ui = shared.host.lock().await.ui_state();
     let _ = app.emit("homelook://state", &ui);
     Ok(ui)
+}
+
+#[tauri::command]
+async fn set_prelogin_unlock(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    enabled: bool,
+) -> Result<UiState, String> {
+    let _update = shared.autostart_update.lock().await;
+    tokio::task::spawn_blocking(move || autostart::set_prelogin_unlock_enabled(enabled))
+        .await
+        .map_err(|error| error.to_string())??;
+    let ui = shared.host.lock().await.ui_state();
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
+#[tauri::command]
+async fn set_quit_stops_services(
+    app: AppHandle,
+    shared: State<'_, AppShared>,
+    enabled: bool,
+) -> Result<UiState, String> {
+    shared.exit.quit_stops_services.store(enabled, Ordering::SeqCst);
+    let ui = {
+        let mut mgr = shared.host.lock().await;
+        mgr.set_quit_stops_services(enabled);
+        mgr.ui_state()
+    };
+    let _ = app.emit("homelook://state", &ui);
+    Ok(ui)
+}
+
+#[tauri::command]
+async fn request_app_quit(app: AppHandle, shared: State<'_, AppShared>) -> Result<(), String> {
+    if shared.exit.quit_stops_services.load(Ordering::SeqCst) {
+        tray::request_forced_exit(&app);
+    } else if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -361,6 +415,21 @@ fn setup_macos_menu(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|arg| arg == "--prelogin-host") {
+            let user = args
+                .windows(2)
+                .find_map(|pair| (pair[0] == "--user").then(|| pair[1].clone()))
+                .or_else(|| std::env::var("USER").ok())
+                .unwrap_or_default();
+            if !user.trim().is_empty() {
+                host::run_prelogin_host(user);
+            }
+            return;
+        }
+    }
     let _primary_lock = match try_acquire_primary_or_focus_existing() {
         SingleInstanceResult::Acquired(lock) => lock,
         SingleInstanceResult::FocusedExisting => return,
@@ -391,10 +460,15 @@ pub fn run() {
             let handle = app.handle().clone();
             let (focus, handshake, token) = prepare_focus_server()?;
             let host = HostManager::load(&handle, token, handshake.is_some());
+            let initial_quit_stops = tauri::async_runtime::block_on(async {
+                host.lock().await.quit_stops_services()
+            });
+            let exit = Arc::new(ExitCoordinator::default());
+            exit.quit_stops_services.store(initial_quit_stops, Ordering::SeqCst);
             let shared = AppShared {
                 host: host.clone(),
                 sessions: SessionManager::new(),
-                exit: Arc::new(ExitCoordinator::default()),
+                exit,
                 vdd_lifecycle: Arc::new(Mutex::new(())),
                 autostart_update: Arc::new(Mutex::new(())),
             };
@@ -431,18 +505,18 @@ pub fn run() {
                                 _ = term.recv() => eprintln!("[HomeLook] 收到 SIGTERM，正在优雅退出"),
                                 _ = int.recv() => eprintln!("[HomeLook] 收到 SIGINT，正在优雅退出"),
                             }
-                            tray::request_exit(&signal_handle);
+                            tray::request_forced_exit(&signal_handle);
                         }
                         (Some(term), None) => {
                             if term.recv().await.is_some() {
                                 eprintln!("[HomeLook] 收到 SIGTERM，正在优雅退出");
-                                tray::request_exit(&signal_handle);
+                                tray::request_forced_exit(&signal_handle);
                             }
                         }
                         (None, Some(int)) => {
                             if int.recv().await.is_some() {
                                 eprintln!("[HomeLook] 收到 SIGINT，正在优雅退出");
-                                tray::request_exit(&signal_handle);
+                                tray::request_forced_exit(&signal_handle);
                             }
                         }
                         (None, None) => {}
@@ -497,6 +571,9 @@ pub fn run() {
             save_stream_settings,
             set_window_theme,
             set_autostart,
+            set_prelogin_unlock,
+            set_quit_stops_services,
+            request_app_quit,
             save_security_settings,
             open_permission_settings,
             save_bootstrap_peers,
@@ -522,7 +599,13 @@ pub fn run() {
             if let Some(shared) = handle.try_state::<AppShared>() {
                 if shared.exit.phase.load(Ordering::SeqCst) != EXIT_APPROVED {
                     api.prevent_exit();
-                    tray::request_exit(handle);
+                    let should_stop = shared.exit.force_exit.load(Ordering::SeqCst)
+                        || shared.exit.quit_stops_services.load(Ordering::SeqCst);
+                    if should_stop {
+                        tray::request_exit(handle);
+                    } else if let Some(main_win) = handle.get_webview_window("main") {
+                        let _ = main_win.hide();
+                    }
                 }
             }
         }

@@ -39,6 +39,8 @@ function setup({
   const requests = [];
   const delays = [];
   const elements = new Map();
+  const sessionStore = new Map();
+  let reloads = 0;
   function defaultAction({ action, enabled, excludePhysical, includeCurtain }) {
     if (action === "window_state" && includeCurtain) {
       return { ok: true, curtainActive: mockCurtainActive, curtainDesired: mockCurtainActive };
@@ -150,7 +152,12 @@ function setup({
   const sandbox = vm.createContext({
     ...appBindings, MoonlightApp: app, window, URLSearchParams,
     devicePixelSize: () => ({ width: 1920, height: 1200 }),
-    location: { origin: "http://localhost:49200", search },
+    location: { origin: "http://localhost:49200", search, reload() { reloads++; } },
+    sessionStorage: {
+      getItem: key => sessionStore.get(key) ?? null,
+      setItem: (key, value) => sessionStore.set(key, value),
+      removeItem: key => sessionStore.delete(key),
+    },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -196,7 +203,8 @@ function setup({
   vm.runInContext(appScript, sandbox);
 
   return {
-    app, window, body, launches, actions, requests, delays, elements, element, stopped, storage, keepaliveActions,
+    app, window, body, launches, actions, requests, delays, elements, element, stopped, storage, sessionStore, keepaliveActions,
+    reloads: () => reloads,
     fullscreen: () => sandbox.__HOMELOOK_FULLSCREEN__,
     resize: () => listeners.get("resize")(),
     emit: (name, event) => listeners.get(name)(event),
@@ -2825,6 +2833,69 @@ async function checkLanIceMacImeAndHdrHint() {
   assert.deepEqual(macRelaunchedIds, [1000, 1]);
   assert.ok(!macActions.some(a => a === "vdd_exit"));
   assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), false);
+
+  // 12. macOS lock-screen remote unlock: initial locked state acknowledges first_frame immediately,
+  // pauses stream launch, rejects wrong password, and launches desktop stream on success.
+  const unlockPasswords = [];
+  const lockedMac = setup({
+    context: { controllerOs: "windows", remoteOs: "macos", screenLocked: true, prelogin: false },
+    onAction(req) {
+      if (req.action === "unlock_remote") {
+        unlockPasswords.push(req.password);
+        if (req.password === "bad") {
+          return { ok: false, unlocked: false, wrong_password: true, error: "密码错误，请重试" };
+        }
+        return { ok: true, unlocked: true, screen_locked: false, prelogin_handoff: false };
+      }
+      return { ok: true };
+    },
+    launch(app) {
+      app._startStreamView({ _firstFrameRendered: true });
+    },
+  });
+  await lockedMac.runTo(500);
+  assert.ok(lockedMac.actions.includes("first_frame"));
+  assert.equal(lockedMac.launches.length, 0);
+  assert.equal(lockedMac.elements.get("hl-unlock-box").hidden, false);
+  // Wrong password keeps modal visible and shows error.
+  lockedMac.elements.get("hl-unlock-pw").value = "bad";
+  await lockedMac.elements.get("hl-unlock-box").onsubmit({ preventDefault() {} });
+  assert.equal(lockedMac.elements.get("hl-unlock-err").hidden, false);
+  assert.equal(lockedMac.elements.get("hl-unlock-err").textContent, "密码错误，请重试");
+  assert.equal(lockedMac.launches.length, 0);
+  // Correct password hides unlock box and launches desktop stream.
+  lockedMac.elements.get("hl-unlock-pw").value = "goodpass";
+  await lockedMac.elements.get("hl-unlock-box").onsubmit({ preventDefault() {} });
+  await lockedMac.runTo(1200);
+  assert.deepEqual(unlockPasswords, ["bad", "goodpass"]);
+  assert.equal(lockedMac.elements.get("hl-unlock-box").hidden, true);
+  assert.deepEqual(lockedMac.launches, ["1"]);
+  assert.equal(lockedMac.hidden(), true);
+
+  // 13. macOS prelogin LoginWindow handoff: unlock polls reprobe_handshake until Aqua takes over,
+  // persists new safePin into sessionStorage, and reloads into the live MoonlightWeb session.
+  let reprobeStep = 0;
+  const preloginMac = setup({
+    context: { controllerOs: "windows", remoteOs: "macos", screenLocked: true, prelogin: true, safePin: "" },
+    onAction(req) {
+      if (req.action === "unlock_remote") {
+        return { ok: true, unlocked: true, screen_locked: false, prelogin_handoff: true };
+      }
+      if (req.action === "reprobe_handshake") {
+        reprobeStep++;
+        if (reprobeStep < 2) return { ok: true, prelogin: true, screenLocked: true, safePin: "" };
+        return { ok: true, prelogin: false, screenLocked: false, safePin: "654321", certPromoted: true };
+      }
+      return { ok: true };
+    },
+  });
+  await preloginMac.runTo(400);
+  assert.equal(preloginMac.elements.get("hl-unlock-box").hidden, false);
+  preloginMac.elements.get("hl-unlock-pw").value = "loginpass";
+  await preloginMac.elements.get("hl-unlock-box").onsubmit({ preventDefault() {} });
+  await preloginMac.runTo(3500);
+  assert.equal(preloginMac.reloads(), 1);
+  assert.equal(preloginMac.sessionStore.get("hl-handoff-pin"), "654321");
 }
 
 let simulationCompleted = false;

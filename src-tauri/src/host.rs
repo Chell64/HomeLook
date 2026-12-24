@@ -322,6 +322,8 @@ pub struct PersistedConfig {
     pub default_privacy_mode: bool,
     #[serde(default)]
     pub default_virtual_display: bool,
+    #[serde(default = "default_true")]
+    pub quit_stops_services: bool,
     pub migrated_v023_defaults: bool,
     #[serde(default)]
     pub migrated_v028_defaults: bool,
@@ -341,6 +343,7 @@ impl Default for PersistedConfig {
             auto_lock_on_disconnect: true,
             default_privacy_mode: false,
             default_virtual_display: false,
+            quit_stops_services: true,
             migrated_v023_defaults: false,
             migrated_v028_defaults: false,
             migrated_v032_udp_peers: false,
@@ -573,6 +576,9 @@ pub struct UiState {
     pub default_privacy_mode: bool,
     pub default_virtual_display: bool,
     pub autostart_enabled: bool,
+    pub prelogin_unlock_supported: bool,
+    pub prelogin_unlock_enabled: bool,
+    pub quit_stops_services: bool,
     pub screen_recording_ok: bool,
     pub accessibility_ok: bool,
     pub virtual_display_supported: bool,
@@ -602,6 +608,10 @@ pub struct HandshakeResponse {
     pub default_privacy_mode: bool,
     #[serde(default)]
     pub default_virtual_display: bool,
+    #[serde(default)]
+    pub screen_locked: bool,
+    #[serde(default)]
+    pub prelogin: bool,
 }
 
 // The proxy records a peer only after the first frame, using the original four
@@ -1050,6 +1060,9 @@ impl HostManager {
             default_privacy_mode: self.config.default_privacy_mode,
             default_virtual_display: self.config.default_virtual_display,
             autostart_enabled: crate::autostart::is_autostart_enabled(),
+            prelogin_unlock_supported: crate::autostart::is_prelogin_unlock_supported(),
+            prelogin_unlock_enabled: crate::autostart::is_prelogin_unlock_enabled(),
+            quit_stops_services: self.config.quit_stops_services,
             screen_recording_ok: self.screen_recording_ok,
             accessibility_ok: self.accessibility_ok,
             virtual_display_supported: self.virtual_display_supported,
@@ -1059,6 +1072,15 @@ impl HostManager {
             virtual_mic_device: virtual_mic.device_name,
             virtual_mic_needs_reboot: virtual_mic.needs_reboot,
         }
+    }
+
+    pub fn quit_stops_services(&self) -> bool {
+        self.config.quit_stops_services
+    }
+
+    pub fn set_quit_stops_services(&mut self, enabled: bool) {
+        self.config.quit_stops_services = enabled;
+        self.save_best_effort();
     }
 
     fn apply_capabilities(&mut self, caps: HostCapabilities) -> bool {
@@ -4817,6 +4839,12 @@ async fn serve_request(
     let uri = first.next().unwrap_or_default();
     let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     if handshake {
+        if matches!((method, path), (Some("POST"), "/api/unlock")) {
+            return serve_unlock(state, socket, query, request, prefix).await;
+        }
+        if path == "/api/unlock" {
+            return respond(socket, "405 Method Not Allowed", "", "").await;
+        }
         let action = match (method, path) {
             (Some("POST"), "/api/files/upload") => Some("file_upload"),
             (Some("GET"), "/api/clipboard/image") => Some("clipboard_image_get"),
@@ -4865,13 +4893,17 @@ async fn serve_request(
 }
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UNLOCK_BODY_BYTES: usize = 512;
 const BAD_REQUEST: &str = "400 Bad Request";
 const TOO_LARGE: &str = "413 Payload Too Large";
 
-// The protocol verifier's allowlist only covers /api/host-action. The three
-// binary routes use the same signer and window, with their own fixed actions.
+// The protocol verifier's allowlist only covers /api/host-action. The binary and
+// unlock POST routes use the same signer and window, with their own fixed actions.
 fn verify_host_action(passcode: &str, action: &str, ts: u64, sig: &str, now: u64) -> bool {
-    if !matches!(action, "file_upload" | "clipboard_image_get" | "clipboard_image_set") {
+    if !matches!(
+        action,
+        "file_upload" | "clipboard_image_get" | "clipboard_image_set" | "unlock_screen"
+    ) {
         return verify_host_action_request(passcode, action, ts, sig, now);
     }
     if now.abs_diff(ts) > 120 {
@@ -4883,6 +4915,159 @@ fn verify_host_action(passcode: &str, action: &str, ts: u64, sig: &str, now: u64
     hex::decode_to_slice(sig, &mut actual).is_ok()
         && hex::decode_to_slice(crate::protocol::sign_host_action(passcode, action, ts), &mut expected).is_ok()
         && Tag::new(actual.into()) == Tag::new(expected.into())
+}
+
+struct UnlockRateLimiter {
+    failed_at: VecDeque<Instant>,
+}
+
+impl UnlockRateLimiter {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MAX_FAILURES: usize = 5;
+
+    const fn new() -> Self {
+        Self { failed_at: VecDeque::new() }
+    }
+
+    fn is_limited(&mut self, now: Instant) -> bool {
+        while let Some(&ts) = self.failed_at.front() {
+            if now.saturating_duration_since(ts) > Self::WINDOW {
+                self.failed_at.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.failed_at.len() >= Self::MAX_FAILURES
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        let _ = self.is_limited(now);
+        self.failed_at.push_back(now);
+    }
+
+    fn clear(&mut self) {
+        self.failed_at.clear();
+    }
+}
+
+fn unlock_rate_limiter() -> &'static std::sync::Mutex<UnlockRateLimiter> {
+    static LIMITER: OnceLock<std::sync::Mutex<UnlockRateLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| std::sync::Mutex::new(UnlockRateLimiter::new()))
+}
+
+fn parse_unlock_password(bytes: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let password = parsed["password"].as_str()?;
+    if password.is_empty() || password.len() > 256 || password.contains('\0') {
+        return None;
+    }
+    Some(password.to_string())
+}
+
+async fn read_unlock_password(
+    socket: &mut TcpStream,
+    request: &str,
+    prefix: &[u8],
+) -> Result<String, &'static str> {
+    let (length, _, expect_continue) = transfer_headers(request, MAX_UNLOCK_BODY_BYTES)?;
+    if prefix.len() > length {
+        return Err(BAD_REQUEST);
+    }
+    if expect_continue {
+        socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.map_err(|_| BAD_REQUEST)?;
+    }
+    let mut body = AsyncReadExt::chain(prefix, &mut *socket);
+    let mut buf = vec![0u8; length];
+    timeout(Duration::from_secs(5), body.read_exact(&mut buf))
+        .await
+        .map_err(|_| "408 Request Timeout")?
+        .map_err(|_| BAD_REQUEST)?;
+    parse_unlock_password(&buf).ok_or(BAD_REQUEST)
+}
+
+async fn handle_unlock_attempt(password: String, target_user: Option<String>) -> (&'static str, Value) {
+    static UNLOCK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _serial = UNLOCK_LOCK.get_or_init(|| Mutex::new(())).lock().await;
+    if unlock_rate_limiter().lock().unwrap_or_else(|e| e.into_inner()).is_limited(Instant::now()) {
+        return (
+            "429 Too Many Requests",
+            json!({
+                "ok": false,
+                "unlocked": false,
+                "screen_locked": true,
+                "error": "密码错误次数过多，请 1 分钟后重试",
+            }),
+        );
+    }
+    let prelogin = target_user.is_some();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::native_ui::unlock_macos_screen(&password, target_user.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| crate::native_ui::UnlockOutcome::Failed(format!("解锁任务异常: {e}")));
+
+    match outcome {
+        crate::native_ui::UnlockOutcome::Unlocked => {
+            unlock_rate_limiter().lock().unwrap_or_else(|e| e.into_inner()).clear();
+            (
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "unlocked": true,
+                    "screen_locked": false,
+                    "prelogin_handoff": prelogin,
+                }),
+            )
+        }
+        crate::native_ui::UnlockOutcome::WrongPassword => {
+            unlock_rate_limiter()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(Instant::now());
+            (
+                "200 OK",
+                json!({
+                    "ok": false,
+                    "unlocked": false,
+                    "wrong_password": true,
+                    "screen_locked": true,
+                    "error": "密码错误，请重试",
+                }),
+            )
+        }
+        crate::native_ui::UnlockOutcome::Failed(error) => (
+            "200 OK",
+            json!({
+                "ok": false,
+                "unlocked": false,
+                "screen_locked": crate::native_ui::is_screen_locked() || prelogin,
+                "error": error,
+            }),
+        ),
+    }
+}
+
+async fn serve_unlock(
+    state: &Arc<Mutex<HostManager>>,
+    socket: &mut TcpStream,
+    query: &str,
+    request: &str,
+    prefix: &[u8],
+) -> io::Result<()> {
+    const JSON: &str = "Content-Type: application/json\r\nCache-Control: no-store\r\n";
+    let authorized = {
+        let mgr = state.lock().await;
+        authorize_transfer(&mgr, "unlock_screen", query).is_ok()
+    };
+    if !authorized {
+        return respond(socket, "401 Unauthorized", "", "").await;
+    }
+    let password = match read_unlock_password(socket, request, prefix).await {
+        Ok(pw) => pw,
+        Err(status) => return respond(socket, status, "", "").await,
+    };
+    let (status, payload) = handle_unlock_attempt(password, None).await;
+    respond(socket, status, JSON, &payload.to_string()).await
 }
 
 fn authorize_transfer(mgr: &HostManager, action: &str, query: &str) -> Result<Option<String>, &'static str> {
@@ -5140,6 +5325,7 @@ fn host_action_payload(locked: bool, outcome: crate::native_ui::PrivacyCurtainOu
     json!({
         "ok": true,
         "locked": locked,
+        "screen_locked": crate::native_ui::is_screen_locked(),
         "curtain_active": outcome.curtain_active,
         "curtain_desired": outcome.curtain_desired,
         "backup_ready": outcome.backup_ready,
@@ -6089,6 +6275,8 @@ fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
         virtual_display_active: false,
         default_privacy_mode: mgr.config.default_privacy_mode,
         default_virtual_display: mgr.config.default_virtual_display,
+        screen_locked: crate::native_ui::is_screen_locked(),
+        prelogin: false,
     }
 }
 
@@ -6206,6 +6394,210 @@ where
     response.virtual_display_active = mgr.vdd_lease_id.is_some()
         && mgr.vdd_lease_owner_session.as_deref() == req_session;
     Ok(response)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_prelogin_host(target_user: String) {
+    crate::protocol::install_crypto_provider();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("[HomeLook PreLogin] 启动运行时失败: {error}");
+            return;
+        }
+    };
+    rt.block_on(async move {
+        let config_path = PathBuf::from(format!(
+            "/Users/{target_user}/Library/Application Support/{APP_IDENTIFIER}/state.json"
+        ));
+        let mut config = load_state(&config_path, |_| None);
+        apply_v032_udp_peers_migration(&mut config);
+        if !config.host_enabled || clean_device_id(&config.device_id).len() != 9 || config.passcode.trim().len() < 4 {
+            return;
+        }
+        let Ok(creds) = derive_mesh_credentials(&config.device_id, &config.passcode) else {
+            return;
+        };
+        let Some(et_bin) = std::env::current_exe().ok().and_then(|exe| {
+            let macos_dir = exe.parent()?;
+            [
+                macos_dir.join("../Resources/resources/bin/easytier/easytier-core"),
+                macos_dir.join("../Resources/bin/easytier/easytier-core"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        }) else {
+            eprintln!("[HomeLook PreLogin] 未找到 easytier-core");
+            return;
+        };
+        let Ok(ports) = pick_dual_stack_listen_ports() else {
+            eprintln!("[HomeLook PreLogin] 分配 EasyTier 端口失败");
+            return;
+        };
+        let peers = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
+        let resolved = timeout(Duration::from_secs(8), resolve_bootstrap_peers_direct(&peers))
+            .await
+            .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&peers));
+        let peer_args = if resolved.is_empty() { peers } else { resolved };
+        let instance = format!("homelook-prelogin-{}", creds.device_id);
+        let mut et_child = match spawn_easytier_host(&et_bin, &instance, ports, &creds, &peer_args) {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("[HomeLook PreLogin] {error}");
+                return;
+            }
+        };
+        let listener = match bind_handshake().and_then(TcpListener::from_std) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("[HomeLook PreLogin] 绑定握手端口失败: {error}");
+                let _ = et_child.start_kill();
+                let _ = et_child.wait().await;
+                return;
+            }
+        };
+
+        let hostname = local_hostname();
+        let passcode = Arc::new(config.passcode.clone());
+        let user_arc = Arc::new(target_user);
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
+        loop {
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() { s.recv().await; }
+                    else { std::future::pending::<()>().await; }
+                } => break,
+                _ = async {
+                    if let Some(s) = sigint.as_mut() { s.recv().await; }
+                    else { std::future::pending::<()>().await; }
+                } => break,
+                accepted = listener.accept() => {
+                    let Ok((mut socket, _)) = accepted else {
+                        sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let passcode = Arc::clone(&passcode);
+                    let user = Arc::clone(&user_arc);
+                    let hostname = hostname.clone();
+                    tokio::spawn(async move {
+                        let _ = serve_prelogin_request(&mut socket, &passcode, &user, &hostname).await;
+                    });
+                }
+            }
+        }
+        if let Some(pid) = et_child.id() {
+            let _ = unix_signal::kill_pgid(pid, unix_signal::SIGTERM);
+        }
+        let _ = timeout(Duration::from_millis(800), et_child.wait()).await;
+        if let Some(pid) = et_child.id() {
+            let _ = unix_signal::kill_pgid(pid, unix_signal::SIGKILL);
+        }
+        let _ = et_child.start_kill();
+    });
+}
+
+#[cfg(target_os = "macos")]
+async fn serve_prelogin_request(
+    socket: &mut TcpStream,
+    passcode: &str,
+    target_user: &str,
+    hostname: &str,
+) -> io::Result<()> {
+    const JSON: &str = "Content-Type: application/json\r\nCache-Control: no-store\r\n";
+    let Some((request, end)) = timeout(Duration::from_secs(5), read_request_head(&mut *socket))
+        .await
+        .unwrap_or(Ok(None))?
+    else {
+        return Ok(());
+    };
+    let (head, prefix) = request.split_at(end);
+    let Ok(head_str) = std::str::from_utf8(head) else {
+        return respond(socket, BAD_REQUEST, "", "").await;
+    };
+    let mut first = head_str.lines().next().unwrap_or_default().split_whitespace();
+    let method = first.next();
+    let uri = first.next().unwrap_or_default();
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let (mut ts, mut sig) = (None, None);
+    for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+        match k {
+            "ts" => ts = v.parse::<u64>().ok(),
+            "sig" => sig = Some(v),
+            _ => {}
+        }
+    }
+    match (method, path) {
+        (Some("GET"), "/api/handshake") => {
+            if !ts.zip(sig).is_some_and(|(ts, sig)| verify_handshake(passcode, ts, sig, unix_now())) {
+                return respond(socket, "401 Unauthorized", "", "").await;
+            }
+            let payload = HandshakeResponse {
+                hostname: hostname.to_string(),
+                os: "macos".to_string(),
+                mac_address: None,
+                https_port: MOONLIGHT_HTTPS_PORT,
+                access_pin: String::new(),
+                cert_sha256: "0".repeat(64),
+                input_permission_ok: true,
+                virtual_display_ready: false,
+                virtual_display_active: false,
+                default_privacy_mode: false,
+                default_virtual_display: false,
+                screen_locked: true,
+                prelogin: true,
+            };
+            let body = serde_json::to_string(&payload)?;
+            respond(socket, "200 OK", JSON, &body).await
+        }
+        (Some("POST"), "/api/unlock") => {
+            if !ts
+                .zip(sig)
+                .is_some_and(|(ts, sig)| verify_host_action(passcode, "unlock_screen", ts, sig, unix_now()))
+            {
+                return respond(socket, "401 Unauthorized", "", "").await;
+            }
+            let password = match read_unlock_password(socket, head_str, prefix).await {
+                Ok(pw) => pw,
+                Err(status) => return respond(socket, status, "", "").await,
+            };
+            let (status, payload) = handle_unlock_attempt(password, Some(target_user.to_string())).await;
+            respond(socket, status, JSON, &payload.to_string()).await
+        }
+        (Some("GET"), "/api/host-action") => {
+            // Allow privacy_status polling while waiting on LoginWindow unlock.
+            let action = query
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .find_map(|(k, v)| (k == "action").then_some(v));
+            let Some(action) = action else {
+                return respond(socket, "401 Unauthorized", "", "").await;
+            };
+            if !ts
+                .zip(sig)
+                .is_some_and(|(ts, sig)| verify_host_action(passcode, action, ts, sig, unix_now()))
+            {
+                return respond(socket, "401 Unauthorized", "", "").await;
+            }
+            let body = json!({
+                "ok": true,
+                "locked": false,
+                "screen_locked": true,
+                "prelogin": true,
+                "curtain_active": false,
+                "curtain_desired": false,
+                "privacy_gen": 0,
+                "physicalExcluded": false,
+            })
+            .to_string();
+            respond(socket, "200 OK", JSON, &body).await
+        }
+        _ => respond(socket, "404 Not Found", "", "").await,
+    }
 }
 
 #[cfg(test)]
@@ -8229,5 +8621,24 @@ mod tests {
         };
         apply_v032_udp_peers_migration(&mut custom);
         assert_eq!(custom.bootstrap_peers, vec!["tcp://my-relay.example.com:11010".to_string()]);
+    }
+
+    #[test]
+    fn unlock_password_parser_and_rate_limiter_enforce_bounds() {
+        assert_eq!(parse_unlock_password(br#"{"password":"secret"}"#), Some("secret".into()));
+        assert_eq!(parse_unlock_password(br#"{"password":""}"#), None);
+        assert_eq!(parse_unlock_password(br#"{"password":"a\u0000b"}"#), None);
+        assert_eq!(parse_unlock_password(b"not-json"), None);
+
+        let mut limiter = UnlockRateLimiter::new();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            assert!(!limiter.is_limited(t0 + Duration::from_secs(i)));
+            limiter.record_failure(t0 + Duration::from_secs(i));
+        }
+        assert!(limiter.is_limited(t0 + Duration::from_secs(10)));
+        assert!(!limiter.is_limited(t0 + Duration::from_secs(70)));
+        limiter.clear();
+        assert!(!limiter.is_limited(t0 + Duration::from_secs(10)));
     }
 }

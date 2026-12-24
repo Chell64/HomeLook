@@ -70,6 +70,9 @@ export interface UiState {
   default_privacy_mode: boolean;
   default_virtual_display?: boolean;
   autostart_enabled?: boolean;
+  prelogin_unlock_supported?: boolean;
+  prelogin_unlock_enabled?: boolean;
+  quit_stops_services?: boolean;
   screen_recording_ok: boolean;
   accessibility_ok: boolean;
   virtual_display_supported: boolean;

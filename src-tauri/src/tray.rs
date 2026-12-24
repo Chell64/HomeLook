@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "打开 HomeLook", true, None::<&str>)?;
     let toggle_item = MenuItem::with_id(app, "toggle_host", "切换被控开关", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "完全退出并停止服务", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &toggle_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::new()
@@ -33,7 +33,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     });
                 }
             }
-            "quit" => request_exit(app),
+            "quit" => request_forced_exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -65,6 +65,13 @@ pub(crate) fn focus_main_window(app: &AppHandle) -> bool {
     };
     let _ = win.unminimize();
     win.show().is_ok() && win.set_focus().is_ok()
+}
+
+pub(crate) fn request_forced_exit(app: &AppHandle) {
+    if let Some(shared) = app.try_state::<AppShared>() {
+        shared.exit.force_exit.store(true, Ordering::SeqCst);
+    }
+    request_exit(app);
 }
 
 pub(crate) fn request_exit(app: &AppHandle) {

@@ -69,6 +69,7 @@ struct SessionProxyMeta {
     fwd_hs: u16,
     route: TunnelRoute,
     stream_context: Value,
+    pinned_cert: Arc<std::sync::Mutex<[u8; 32]>>,
     window_token: String,
     last_privacy_gen: Arc<AtomicU64>,
     vdd_action_lock: Mutex<()>,
@@ -562,7 +563,7 @@ async fn send_session_end(
 
 #[derive(Debug)]
 struct PinnedSha256Verifier {
-    expected_sha256: [u8; 32],
+    expected_sha256: Arc<std::sync::Mutex<[u8; 32]>>,
 }
 
 impl ServerCertVerifier for PinnedSha256Verifier {
@@ -574,10 +575,16 @@ impl ServerCertVerifier for PinnedSha256Verifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        let expected = *self.expected_sha256.lock().unwrap_or_else(|e| e.into_inner());
+        if expected == [0u8; 32] {
+            return Err(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ));
+        }
         let mut hasher = Sha256::new();
         hasher.update(end_entity.as_ref());
         let actual: [u8; 32] = hasher.finalize().into();
-        if actual == self.expected_sha256 {
+        if actual == expected {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::InvalidCertificate(
@@ -849,10 +856,64 @@ async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
     let Ok(hs) = response.json::<HandshakeResponse>().await else {
         return json!({ "ok": false });
     };
-    if !hs.cert_sha256.trim().eq_ignore_ascii_case(meta.stream_context["certSha256"].as_str().unwrap_or("")) {
+    let Ok(decoded) = hex::decode(hs.cert_sha256.trim()) else {
         return json!({ "ok": false, "refused": true });
+    };
+    let Ok(new_cert) = <[u8; 32]>::try_from(decoded) else {
+        return json!({ "ok": false, "refused": true });
+    };
+    let mut cert_promoted = false;
+    {
+        let mut pinned = meta.pinned_cert.lock().unwrap_or_else(|e| e.into_inner());
+        if *pinned == [0u8; 32] && !hs.prelogin && new_cert != [0u8; 32] {
+            *pinned = new_cert;
+            cert_promoted = true;
+        } else if new_cert != *pinned {
+            return json!({ "ok": false, "refused": true });
+        }
     }
-    json!({ "ok": true, "safePin": safe_pin(&hs.access_pin) })
+    json!({
+        "ok": true,
+        "safePin": safe_pin(&hs.access_pin),
+        "screenLocked": hs.screen_locked,
+        "prelogin": hs.prelogin,
+        "certPromoted": cert_promoted,
+    })
+}
+
+async fn send_unlock_remote(
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    password: &str,
+) -> Value {
+    let Ok(client) = build_direct_http_client(Duration::from_secs(14)) else {
+        return json!({ "ok": false, "error": "无法创建解锁连接" });
+    };
+    let ts = unix_now();
+    let sig = sign_host_action(passcode, "unlock_screen", ts);
+    let url = format!(
+        "http://127.0.0.1:{port}/api/unlock?ts={ts}&sig={sig}&session={session_id}",
+    );
+    let Ok(resp) = client
+        .post(url)
+        .json(&json!({ "password": password }))
+        .send()
+        .await
+    else {
+        return json!({ "ok": false, "error": "远程解锁请求超时或通道已断开" });
+    };
+    let status = resp.status();
+    if let Ok(body) = resp.json::<Value>().await {
+        return body;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return json!({ "ok": false, "error": "会话认证失败" });
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return json!({ "ok": false, "error": "密码错误次数过多，请 1 分钟后重试" });
+    }
+    json!({ "ok": false, "error": format!("远程主机返回异常状态 ({})", status.as_u16()) })
 }
 
 async fn wait_for_remote_handshake(
@@ -995,6 +1056,7 @@ pub async fn connect_to_remote(
             .map_err(|e| format!("绑定本地代理端口失败: {e}"))?;
         let local_port = ipv4.local_addr().map_err(|e| e.to_string())?.port();
         let window_token = hex::encode(rand::thread_rng().gen::<[u8; 32]>());
+        let pinned_cert = Arc::new(std::sync::Mutex::new(expected_sha256));
         let last_privacy_gen = Arc::new(AtomicU64::new(0));
         let vdd_needs_exit = Arc::new(AtomicBool::new(hs.virtual_display_active));
         let meta = Arc::new(SessionProxyMeta {
@@ -1021,9 +1083,12 @@ pub async fn connect_to_remote(
                 "virtualDisplayActive": hs.virtual_display_active,
                 "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
+                "screenLocked": hs.screen_locked,
+                "prelogin": hs.prelogin,
                 "origin": format!("http://localhost:{local_port}"),
                 "windowToken": window_token,
             }),
+            pinned_cert: Arc::clone(&pinned_cert),
             window_token,
             last_privacy_gen: Arc::clone(&last_privacy_gen),
             vdd_action_lock: Mutex::new(()),
@@ -1035,7 +1100,7 @@ pub async fn connect_to_remote(
         let label = meta.primary_label();
         let local_url = meta.local_url();
         let proxy_task = start_tls_loopback_proxy(
-            app.clone(), meta.clone(), (ipv4, ipv6), tunnel.https, expected_sha256,
+            app.clone(), meta.clone(), (ipv4, ipv6), tunnel.https, pinned_cert,
         )?;
         let open_window = || {
             let parsed_url = url::Url::parse(&local_url).map_err(|e| e.to_string())?;
@@ -1280,7 +1345,7 @@ fn start_tls_loopback_proxy(
     meta: Arc<SessionProxyMeta>,
     (ipv4, ipv6): (TcpListener, Option<TcpListener>),
     upstream_port: u16,
-    expected_sha256: [u8; 32],
+    expected_sha256: Arc<std::sync::Mutex<[u8; 32]>>,
 ) -> Result<JoinHandle<()>, String> {
     let verifier = Arc::new(PinnedSha256Verifier { expected_sha256 });
     let tls_cfg_http = rustls::ClientConfig::builder()
@@ -1677,6 +1742,29 @@ async fn handle_proxy_client(
                 body_str.len(),
                 conn_hdr,
                 body_str
+            );
+            client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;
+            client.flush().await.map_err(|e| e.to_string())?;
+            if client_wants_close {
+                return Ok(());
+            }
+            continue;
+        }
+
+        // Before Aqua MoonlightWeb starts (macOS LoginWindow prelogin unlock), serve a
+        // lightweight shell HTML page so shell.js renders the unlock prompt instead of 502.
+        if matches!(path_only, "/" | "/index.html")
+            && *meta.pinned_cert.lock().unwrap_or_else(|e| e.into_inner()) == [0u8; 32]
+        {
+            let html = format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>HomeLook</title>{HOMELOOK_DIRECT_CSS}<body><div id=\"app\"></div></body></html>"
+            );
+            let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
+            let out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{}",
+                html.len(),
+                conn_hdr,
+                html
             );
             client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;
             client.flush().await.map_err(|e| e.to_string())?;
@@ -2154,6 +2242,25 @@ async fn handle_window_control_action(
                 "curtainActive": curtain_active,
                 "curtainDesired": data.as_ref().and_then(|v| v["curtain_desired"].as_bool()),
             })
+        }
+        "lock_status" => {
+            let data = send_host_action_json(
+                meta.fwd_hs, &meta.passcode, &meta.session_id, "privacy_status", Duration::from_millis(2000),
+            ).await;
+            json!({
+                "ok": data.is_some(),
+                "screenLocked": data.as_ref().and_then(|v| v["screen_locked"].as_bool()).unwrap_or(false),
+                "prelogin": data.as_ref().and_then(|v| v["prelogin"].as_bool()).unwrap_or(false),
+            })
+        }
+        "unlock_remote" if !is_split => {
+            let Some(password) = body["password"]
+                .as_str()
+                .filter(|pw| !pw.is_empty() && pw.len() <= 256 && !pw.contains('\0'))
+            else {
+                return json!({ "ok": false, "wrong_password": true, "error": "请输入登录密码" });
+            };
+            send_unlock_remote(meta.fwd_hs, &meta.passcode, &meta.session_id, password).await
         }
         "set_privacy_curtain" if !is_split => {
             let enabled = body["enabled"].as_bool() == Some(true);

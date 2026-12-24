@@ -172,6 +172,41 @@ body .stream-kbd-capture.hl-ime-composing {
   border-color: #0ea5e9;
   color: #ffffff;
 }
+.hl-unlock-box {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  width: min(296px, calc(100vw - 48px));
+  margin-top: 6px;
+}
+#hl-unlock-pw {
+  width: 100%;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 13px;
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#hl-unlock-pw:focus {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.24);
+}
+.hl-unlock-err {
+  font-size: 12px;
+  color: #fda4af;
+  text-align: center;
+}
+.hl-unlock-box .hl-veil-actions {
+  justify-content: center;
+  margin-top: 2px;
+}
 #homelook-capsule-zone {
   position: fixed;
   top: 0;

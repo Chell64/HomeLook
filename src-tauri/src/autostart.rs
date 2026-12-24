@@ -7,15 +7,23 @@ pub fn format_windows_run_command(exe: &str) -> String {
     format!("\"{exe}\" --autostart")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MACOS_PRELOGIN_PLIST_PATH: &str = "/Library/LaunchAgents/io.homelook.prelogin.plist";
+
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub fn render_macos_launch_agent_plist(exe: &str) -> String {
-    let exe = exe
+fn escape_xml(value: &str) -> String {
+    value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-        .replace('\r', "&#13;");
+        .replace('\r', "&#13;")
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn render_macos_launch_agent_plist(exe: &str) -> String {
+    let exe = escape_xml(exe);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +42,135 @@ pub fn render_macos_launch_agent_plist(exe: &str) -> String {
 </plist>
 "#
     )
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn render_macos_prelogin_plist(exe: &str, user: &str) -> String {
+    let exe = escape_xml(exe);
+    let user = escape_xml(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.homelook.prelogin</string>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>LoginWindow</string>
+    </array>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>--prelogin-host</string>
+        <string>--user</string>
+        <string>{user}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+pub fn is_prelogin_unlock_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn is_prelogin_unlock_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::path::Path::new(MACOS_PRELOGIN_PLIST_PATH).is_file()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn set_prelogin_unlock_enabled(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::fs;
+        use std::process::Command;
+
+        if !enabled {
+            if !std::path::Path::new(MACOS_PRELOGIN_PLIST_PATH).exists() {
+                return Ok(false);
+            }
+            let script = format!(
+                "do shell script \"rm -f '{}'\" with administrator privileges",
+                MACOS_PRELOGIN_PLIST_PATH
+            );
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .output()
+                .map_err(|e| format!("无法调用系统授权移除预登录服务: {e}"))?;
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    "已取消移除开机锁屏前解锁服务".into()
+                } else {
+                    format!("移除开机锁屏前解锁服务失败: {err}")
+                });
+            }
+            return Ok(false);
+        }
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe.to_str().ok_or("HomeLook 路径无法编码为文本")?;
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                dirs::home_dir()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            })
+            .ok_or("无法确定当前 macOS 用户名")?;
+        let tmp = std::env::temp_dir().join(format!(
+            "io.homelook.prelogin.{}.plist",
+            std::process::id()
+        ));
+        let xml = render_macos_prelogin_plist(exe, &user);
+        fs::write(&tmp, xml).map_err(|e| format!("写入预登录服务配置失败: {e}"))?;
+        let tmp_str = tmp
+            .to_str()
+            .ok_or("临时路径无法编码")?
+            .replace('\'', "'\\''");
+        let shell_cmd = format!(
+            "install -o root -g wheel -m 644 '{tmp_str}' '{MACOS_PRELOGIN_PLIST_PATH}'"
+        );
+        let applescript = format!(
+            "do shell script \"{}\" with administrator privileges",
+            shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-e", &applescript])
+            .output();
+        let _ = fs::remove_file(&tmp);
+        let output = output.map_err(|e| format!("无法调用系统授权安装预登录服务: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "已取消安装开机锁屏前解锁服务".into()
+            } else {
+                format!("安装开机锁屏前解锁服务失败: {err}")
+            });
+        }
+        // Ensure Aqua LaunchAgent is enabled so normal HomeLook takes over immediately after login.
+        let _ = set_autostart_enabled(true);
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = enabled;
+        Err("仅 macOS 支持开机未登录前远程解锁服务".into())
+    }
 }
 
 #[cfg(windows)]
@@ -283,5 +420,19 @@ mod tests {
             "        <string>--autostart</string>\n    </array>",
         )));
         assert!(xml.contains("<key>RunAtLoad</key>\n    <true/>"));
+    }
+
+    #[test]
+    fn prelogin_plist_limits_load_to_loginwindow_only() {
+        let xml = render_macos_prelogin_plist(
+            "/Applications/HomeLook.app/Contents/MacOS/homelook",
+            "chell64",
+        );
+        assert!(xml.contains("<string>io.homelook.prelogin</string>"));
+        assert!(xml.contains("<key>LimitLoadToSessionType</key>"));
+        assert!(xml.contains("<string>LoginWindow</string>"));
+        assert!(!xml.contains("<string>Aqua</string>"));
+        assert!(xml.contains("<string>--prelogin-host</string>"));
+        assert!(xml.contains("<string>chell64</string>"));
     }
 }

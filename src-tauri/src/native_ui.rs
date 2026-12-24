@@ -76,6 +76,37 @@ pub async fn apply_main_window_effects(app: &AppHandle, dark: bool) -> Result<()
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    Unlocked,
+    WrongPassword,
+    Failed(String),
+}
+
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        platform::lockscreen::is_screen_locked()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn unlock_macos_screen(password: &str, target_user: Option<&str>) -> UnlockOutcome {
+    #[cfg(target_os = "macos")]
+    {
+        platform::lockscreen::unlock_screen(password, target_user)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (password, target_user);
+        UnlockOutcome::Failed("仅支持 macOS 锁屏解锁".to_string())
+    }
+}
+
 pub fn is_privacy_curtain_active() -> bool {
     CURTAIN_ACTIVE.load(Ordering::Acquire)
 }
@@ -3316,5 +3347,535 @@ mod platform {
             send!(ns_window as Id, c"setAlphaValue:", alpha => f64; ());
         }
         Ok(())
+    }
+
+    pub(super) mod lockscreen {
+        use super::super::UnlockOutcome;
+        use super::{objc_getClass, objc_msgSend, sel_registerName, Id, ObjcBool, Sel};
+        use std::collections::VecDeque;
+        use std::ffi::{c_char, c_void, CString};
+        use std::ptr::{null, null_mut};
+        use std::time::{Duration, Instant};
+
+        const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+        const IOHID_PARAM_CONNECT_TYPE: u32 = 1;
+        const IOHID_CAPS_LOCK_STATE: i32 = 1;
+        const OD_NODE_TYPE_LOCAL_NODES: u32 = 0x2200;
+        const CG_HID_EVENT_TAP: u32 = 0;
+        const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+        const VK_A: u16 = 0;
+        const VK_RETURN: u16 = 36;
+        const VK_DELETE: u16 = 51;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+            fn CFStringCreateWithBytes(
+                alloc: *const c_void,
+                bytes: *const u8,
+                num_bytes: isize,
+                encoding: u32,
+                is_external_representation: u8,
+            ) -> *const c_void;
+            fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+            fn CFGetTypeID(cf: *const c_void) -> usize;
+            fn CFBooleanGetTypeID() -> usize;
+            fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+            fn CFArrayGetTypeID() -> usize;
+            fn CFArrayGetCount(array: *const c_void) -> isize;
+            fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+            fn CFStringGetTypeID() -> usize;
+            fn CFStringGetCString(
+                the_string: *const c_void,
+                buffer: *mut c_char,
+                buffer_size: isize,
+                encoding: u32,
+            ) -> u8;
+            static kCFBooleanTrue: *const c_void;
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGSessionCopyCurrentDictionary() -> *const c_void;
+            fn CGEventCreateKeyboardEvent(
+                source: *const c_void,
+                virtual_key: u16,
+                key_down: bool,
+            ) -> *mut c_void;
+            fn CGEventKeyboardSetUnicodeString(
+                event: *mut c_void,
+                string_length: usize,
+                unicode_string: *const u16,
+            );
+            fn CGEventSetFlags(event: *mut c_void, flags: u64);
+            fn CGEventPost(tap: u32, event: *mut c_void);
+        }
+
+        #[link(name = "IOKit", kind = "framework")]
+        extern "C" {
+            fn IOPMAssertionDeclareUserActivity(
+                assertion_name: *const c_void,
+                user_type: u32,
+                assertion_id: *mut u32,
+            ) -> i32;
+            fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+            fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
+            fn IOServiceOpen(
+                service: u32,
+                owning_task: u32,
+                connect_type: u32,
+                connect: *mut u32,
+            ) -> i32;
+            fn IOServiceClose(connect: u32) -> i32;
+            fn IOObjectRelease(object: u32) -> i32;
+            fn IOHIDGetModifierLockState(handle: u32, selector: i32, state: *mut bool) -> i32;
+            fn IOHIDSetModifierLockState(handle: u32, selector: i32, state: bool) -> i32;
+        }
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+            fn AXUIElementCopyAttributeValue(
+                element: *mut c_void,
+                attribute: *const c_void,
+                value: *mut *mut c_void,
+            ) -> i32;
+            fn AXUIElementSetAttributeValue(
+                element: *mut c_void,
+                attribute: *const c_void,
+                value: *const c_void,
+            ) -> i32;
+            fn AXUIElementPerformAction(element: *mut c_void, action: *const c_void) -> i32;
+        }
+
+        #[link(name = "Foundation", kind = "framework")]
+        extern "C" {
+            fn NSUserName() -> Id;
+        }
+
+        #[link(name = "OpenDirectory", kind = "framework")]
+        extern "C" {}
+
+        extern "C" {
+            static mach_task_self_: u32;
+        }
+
+        macro_rules! send {
+            ($object:expr, $selector:literal $(, $arg:expr => $ty:ty)* ; $ret:ty) => {{
+                let f: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                f($object, sel_registerName($selector.as_ptr()) $(, $arg)*)
+            }};
+        }
+
+        struct CfGuard(*const c_void);
+        impl Drop for CfGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+
+        unsafe fn cf_string(text: &str) -> Option<CfGuard> {
+            let ptr = CFStringCreateWithBytes(
+                null(),
+                text.as_ptr(),
+                text.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            (!ptr.is_null()).then_some(CfGuard(ptr))
+        }
+
+        unsafe fn ns_string(text: &str) -> Option<Id> {
+            let cstr = CString::new(text).ok()?;
+            let cls = objc_getClass(c"NSString".as_ptr());
+            let obj = send!(cls, c"stringWithUTF8String:", cstr.as_ptr() => *const c_char; Id);
+            (!obj.is_null()).then_some(obj)
+        }
+
+        unsafe fn cf_string_to_rust(cf: *const c_void) -> Option<String> {
+            if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
+                return None;
+            }
+            let mut buf = [0u8; 256];
+            if CFStringGetCString(
+                cf,
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+            ) == 0
+            {
+                return None;
+            }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8(buf[..len].to_vec()).ok()
+        }
+
+        pub(crate) fn is_screen_locked() -> bool {
+            unsafe {
+                let dict = CGSessionCopyCurrentDictionary();
+                if dict.is_null() {
+                    return false;
+                }
+                let _dict_guard = CfGuard(dict);
+                let Some(key) = cf_string("CGSSessionScreenIsLocked") else {
+                    return false;
+                };
+                let val = CFDictionaryGetValue(dict, key.0);
+                !val.is_null()
+                    && CFGetTypeID(val) == CFBooleanGetTypeID()
+                    && CFBooleanGetValue(val) != 0
+            }
+        }
+
+        fn verify_user_password(password: &str, target_user: Option<&str>) -> Result<bool, String> {
+            unsafe {
+                let session_cls = objc_getClass(c"ODSession".as_ptr());
+                let node_cls = objc_getClass(c"ODNode".as_ptr());
+                if session_cls.is_null() || node_cls.is_null() {
+                    return Err("无法加载 OpenDirectory 验证服务".into());
+                }
+                let session = send!(session_cls, c"defaultSession"; Id);
+                if session.is_null() {
+                    return Err("无法打开 OpenDirectory 会话".into());
+                }
+                let mut err: Id = null_mut();
+                let node = send!(
+                    node_cls,
+                    c"nodeWithSession:type:error:",
+                    session => Id,
+                    OD_NODE_TYPE_LOCAL_NODES => u32,
+                    (&mut err as *mut Id) => *mut Id;
+                    Id
+                );
+                if node.is_null() {
+                    return Err("无法访问本机用户目录".into());
+                }
+                let Some(rec_type) = ns_string("dsRecTypeStandard:Users") else {
+                    return Err("创建用户查询类型失败".into());
+                };
+                let user_ns = match target_user {
+                    Some(u) if !u.trim().is_empty() => match ns_string(u.trim()) {
+                        Some(s) => s,
+                        None => return Err("用户名无效".into()),
+                    },
+                    _ => NSUserName(),
+                };
+                if user_ns.is_null() {
+                    return Err("无法获取当前 macOS 用户名".into());
+                }
+                err = null_mut();
+                let record = send!(
+                    node,
+                    c"recordWithRecordType:name:attributes:error:",
+                    rec_type => Id,
+                    user_ns => Id,
+                    null_mut() => Id,
+                    (&mut err as *mut Id) => *mut Id;
+                    Id
+                );
+                if record.is_null() {
+                    return Err("未找到对应的 macOS 用户账号".into());
+                }
+                let Some(pw_ns) = ns_string(password) else {
+                    return Ok(false);
+                };
+                err = null_mut();
+                let valid = send!(
+                    record,
+                    c"verifyPassword:error:",
+                    pw_ns => Id,
+                    (&mut err as *mut Id) => *mut Id;
+                    ObjcBool
+                );
+                Ok(valid != false as ObjcBool)
+            }
+        }
+
+        fn wake_display() {
+            unsafe {
+                if let Some(name) = cf_string("HomeLookRemoteUnlock") {
+                    let mut assertion_id = 0u32;
+                    let _ = IOPMAssertionDeclareUserActivity(
+                        name.0,
+                        IOPM_USER_ACTIVE_LOCAL,
+                        &mut assertion_id,
+                    );
+                }
+            }
+        }
+
+        fn clear_caps_lock() {
+            unsafe {
+                let matching = IOServiceMatching(c"IOHIDSystem".as_ptr());
+                if matching.is_null() {
+                    return;
+                }
+                let service = IOServiceGetMatchingService(0, matching);
+                if service == 0 {
+                    return;
+                }
+                let mut connect = 0u32;
+                if IOServiceOpen(service, mach_task_self_, IOHID_PARAM_CONNECT_TYPE, &mut connect)
+                    == 0
+                {
+                    let mut locked = false;
+                    if IOHIDGetModifierLockState(connect, IOHID_CAPS_LOCK_STATE, &mut locked) == 0
+                        && locked
+                    {
+                        let _ =
+                            IOHIDSetModifierLockState(connect, IOHID_CAPS_LOCK_STATE, false);
+                    }
+                    let _ = IOServiceClose(connect);
+                }
+                let _ = IOObjectRelease(service);
+            }
+        }
+
+        unsafe fn post_key(virtual_key: u16, flags: u64) {
+            for down in [true, false] {
+                let ev = CGEventCreateKeyboardEvent(null(), virtual_key, down);
+                if !ev.is_null() {
+                    if flags != 0 {
+                        CGEventSetFlags(ev, flags);
+                    }
+                    CGEventPost(CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+
+        unsafe fn loginwindow_pid() -> Option<i32> {
+            let cls = objc_getClass(c"NSRunningApplication".as_ptr());
+            let bundle = ns_string("com.apple.loginwindow")?;
+            let apps = send!(cls, c"runningApplicationsWithBundleIdentifier:", bundle => Id; Id);
+            if apps.is_null() {
+                return None;
+            }
+            let count = send!(apps, c"count"; usize);
+            if count == 0 {
+                return None;
+            }
+            let app = send!(apps, c"objectAtIndex:", 0usize => usize; Id);
+            if app.is_null() {
+                return None;
+            }
+            let pid = send!(app, c"processIdentifier"; i32);
+            (pid > 0).then_some(pid)
+        }
+
+        unsafe fn ax_attr_string(element: *mut c_void, attr_name: &str) -> Option<String> {
+            let attr = cf_string(attr_name)?;
+            let mut val: *mut c_void = null_mut();
+            if AXUIElementCopyAttributeValue(element, attr.0, &mut val) != 0 || val.is_null() {
+                return None;
+            }
+            let _guard = CfGuard(val.cast());
+            cf_string_to_rust(val.cast())
+        }
+
+        unsafe fn find_secure_field_in_app(app_el: *mut c_void) -> Option<CfGuard> {
+            // Try AXFocusedUIElement first (fastest when loginwindow already focused password field).
+            let attr = cf_string("AXFocusedUIElement")?;
+            let mut focused: *mut c_void = null_mut();
+            if AXUIElementCopyAttributeValue(app_el, attr.0, &mut focused) == 0
+                && !focused.is_null()
+            {
+                let subrole = ax_attr_string(focused, "AXSubrole").unwrap_or_default();
+                let role = ax_attr_string(focused, "AXRole").unwrap_or_default();
+                if subrole == "AXSecureTextField" || role == "AXTextField" {
+                    return Some(CfGuard(focused.cast()));
+                }
+                CFRelease(focused.cast());
+            }
+            None
+        }
+
+        fn inject_password_by_ax(password: &str) -> bool {
+            unsafe {
+                let Some(pid) = loginwindow_pid() else {
+                    return false;
+                };
+                let app_el = AXUIElementCreateApplication(pid);
+                if app_el.is_null() {
+                    return false;
+                }
+                let _app_guard = CfGuard(app_el.cast());
+                let Some(pw_cf) = cf_string(password) else {
+                    return false;
+                };
+                let Some(val_attr) = cf_string("AXValue") else {
+                    return false;
+                };
+                let Some(focus_attr) = cf_string("AXFocused") else {
+                    return false;
+                };
+                let Some(confirm_action) = cf_string("AXConfirm") else {
+                    return false;
+                };
+
+                // Try direct focused element first.
+                if let Some(focused) = find_secure_field_in_app(app_el) {
+                    let _ = AXUIElementSetAttributeValue(
+                        focused.0 as *mut c_void,
+                        focus_attr.0,
+                        kCFBooleanTrue,
+                    );
+                    if AXUIElementSetAttributeValue(
+                        focused.0 as *mut c_void,
+                        val_attr.0,
+                        pw_cf.0,
+                    ) == 0
+                    {
+                        let _ = AXUIElementPerformAction(
+                            focused.0 as *mut c_void,
+                            confirm_action.0,
+                        );
+                        std::thread::sleep(Duration::from_millis(60));
+                        post_key(VK_RETURN, 0);
+                        return true;
+                    }
+                }
+
+                // BFS over AXWindows -> AXChildren and inject directly while parent arrays stay alive.
+                let Some(windows_attr) = cf_string("AXWindows") else {
+                    return false;
+                };
+                let Some(children_attr) = cf_string("AXChildren") else {
+                    return false;
+                };
+                let mut win_arr: *mut c_void = null_mut();
+                if AXUIElementCopyAttributeValue(app_el, windows_attr.0, &mut win_arr) != 0
+                    || win_arr.is_null()
+                {
+                    return false;
+                }
+                let _win_guard = CfGuard(win_arr.cast());
+                if CFGetTypeID(win_arr.cast()) != CFArrayGetTypeID() {
+                    return false;
+                }
+                let mut owned_arrays: Vec<CfGuard> = Vec::new();
+                let mut queue: VecDeque<*mut c_void> = VecDeque::new();
+                for i in 0..CFArrayGetCount(win_arr.cast()) {
+                    let item = CFArrayGetValueAtIndex(win_arr.cast(), i);
+                    if !item.is_null() {
+                        queue.push_back(item as *mut c_void);
+                    }
+                }
+                let mut visited = 0usize;
+                while let Some(node) = queue.pop_front() {
+                    visited += 1;
+                    if visited > 140 {
+                        break;
+                    }
+                    let subrole = ax_attr_string(node, "AXSubrole").unwrap_or_default();
+                    let role = ax_attr_string(node, "AXRole").unwrap_or_default();
+                    if subrole == "AXSecureTextField" || role == "AXTextField" {
+                        let _ = AXUIElementSetAttributeValue(node, focus_attr.0, kCFBooleanTrue);
+                        if AXUIElementSetAttributeValue(node, val_attr.0, pw_cf.0) == 0 {
+                            let _ = AXUIElementPerformAction(node, confirm_action.0);
+                            std::thread::sleep(Duration::from_millis(60));
+                            post_key(VK_RETURN, 0);
+                            return true;
+                        }
+                    }
+                    let mut kids: *mut c_void = null_mut();
+                    if AXUIElementCopyAttributeValue(node, children_attr.0, &mut kids) == 0
+                        && !kids.is_null()
+                    {
+                        if CFGetTypeID(kids.cast()) == CFArrayGetTypeID() {
+                            for i in 0..CFArrayGetCount(kids.cast()) {
+                                let child = CFArrayGetValueAtIndex(kids.cast(), i);
+                                if !child.is_null() {
+                                    queue.push_back(child as *mut c_void);
+                                }
+                            }
+                        }
+                        owned_arrays.push(CfGuard(kids.cast()));
+                    }
+                }
+                false
+            }
+        }
+
+        fn inject_password_by_events(password: &str) {
+            unsafe {
+                // Clear any stale characters in the password box before typing.
+                post_key(VK_A, CG_EVENT_FLAG_MASK_COMMAND);
+                post_key(VK_DELETE, 0);
+                std::thread::sleep(Duration::from_millis(40));
+                let utf16: Vec<u16> = password.encode_utf16().collect();
+                for &unit in &utf16 {
+                    for down in [true, false] {
+                        let ev = CGEventCreateKeyboardEvent(null(), 0, down);
+                        if !ev.is_null() {
+                            CGEventKeyboardSetUnicodeString(ev, 1, &unit);
+                            CGEventPost(CG_HID_EVENT_TAP, ev);
+                            CFRelease(ev.cast());
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                post_key(VK_RETURN, 0);
+            }
+        }
+
+        fn wait_until_unlocked(timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if !is_screen_locked() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            !is_screen_locked()
+        }
+
+        pub(crate) fn unlock_screen(password: &str, target_user: Option<&str>) -> UnlockOutcome {
+            if password.is_empty() || password.contains('\0') {
+                return UnlockOutcome::WrongPassword;
+            }
+            match verify_user_password(password, target_user) {
+                Ok(false) => return UnlockOutcome::WrongPassword,
+                Err(error) => return UnlockOutcome::Failed(error),
+                Ok(true) => {}
+            }
+            let prelogin = target_user.is_some();
+            if !prelogin && !is_screen_locked() {
+                return UnlockOutcome::Unlocked;
+            }
+            wake_display();
+            std::thread::sleep(Duration::from_millis(400));
+            clear_caps_lock();
+
+            if inject_password_by_ax(password) {
+                if prelogin {
+                    std::thread::sleep(Duration::from_millis(600));
+                    return UnlockOutcome::Unlocked;
+                }
+                if wait_until_unlocked(Duration::from_millis(1800)) {
+                    return UnlockOutcome::Unlocked;
+                }
+            }
+
+            // Stage B: fallback to Unicode HID keyboard events + Return.
+            inject_password_by_events(password);
+            if prelogin {
+                std::thread::sleep(Duration::from_millis(600));
+                return UnlockOutcome::Unlocked;
+            }
+            if wait_until_unlocked(Duration::from_millis(3200)) {
+                return UnlockOutcome::Unlocked;
+            }
+            UnlockOutcome::Failed(
+                "密码已验证，但未能触发锁屏解锁（请确认 Mac 端已授予 HomeLook 辅助功能权限）"
+                    .into(),
+            )
+        }
     }
 }

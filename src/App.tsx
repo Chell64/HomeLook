@@ -52,10 +52,10 @@ const MACOS_PERMISSIONS = [
   },
 ] as const;
 const DEFAULT_PEERS = [
-  "tcp://easytier.weiai.org.cn:11010",
-  "tcp://et1.fuis.top:11010",
+  "udp://183.230.36.171:11010",
   "tcp://183.230.36.171:11010",
-  "tcp://225284.xyz:11010",
+  "udp://easytier.weiai.org.cn:11010",
+  "tcp://easytier.weiai.org.cn:11010",
 ];
 const CLASH_DIRECT_RULES = [
   "# HomeLook Direct Rules (Clash / Mihomo)",
@@ -104,7 +104,7 @@ function osShortLabel(os?: string): string {
 }
 
 function probeFailureLabel(error: PeerProbeResult["error"]) {
-  if (error === "不支持TCP测速") return "不支持";
+  if (error === "不支持TCP测速" || error === "不支持测速") return "不支持";
   if (error === "连接超时") return "超时";
   return "连接失败";
 }
@@ -487,6 +487,18 @@ export default function App() {
   const handleToggleAutostart = () =>
     saveSettings(() => invoke("set_autostart", { enabled: !state?.autostart_enabled }));
 
+  const handleTogglePreloginUnlock = () =>
+    saveSettings(() =>
+      invoke("set_prelogin_unlock", { enabled: !state?.prelogin_unlock_enabled })
+    );
+
+  const handleToggleQuitStopsServices = () =>
+    saveSettings(() =>
+      invoke("set_quit_stops_services", {
+        enabled: !(state?.quit_stops_services ?? true),
+      })
+    );
+
   const updateSecuritySettings = (
     nextAutoLock: boolean,
     nextDefaultPrivacy: boolean,
@@ -669,6 +681,18 @@ export default function App() {
   const isMac = state
     ? state.os === "macos"
     : typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
+
+  useEffect(() => {
+    if (isMac) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
+        e.preventDefault();
+        void invoke("request_app_quit").catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMac]);
 
   const missingPermissions =
     state?.os === "macos" &&
@@ -1562,6 +1586,30 @@ export default function App() {
                   disabled={!state || savingSettings}
                   onChange={() => void handleToggleAutostart()}
                   ariaLabel="开机自启动"
+                />
+              </div>
+              {state?.prelogin_unlock_supported && (
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    开机锁屏前可远程解锁
+                  </span>
+                  <Switch
+                    checked={Boolean(state?.prelogin_unlock_enabled)}
+                    disabled={!state || savingSettings}
+                    onChange={() => void handleTogglePreloginUnlock()}
+                    ariaLabel="开机锁屏前可远程解锁"
+                  />
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-4 py-3">
+                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  退出时停止后台服务
+                </span>
+                <Switch
+                  checked={state?.quit_stops_services ?? true}
+                  disabled={!state || savingSettings}
+                  onChange={() => void handleToggleQuitStopsServices()}
+                  ariaLabel="退出时停止后台服务"
                 />
               </div>
               <div className="flex items-center justify-between gap-4 py-3">

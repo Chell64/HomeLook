@@ -1241,9 +1241,8 @@ mod platform {
                     continue;
                 }
                 for (index, item) in list.iter().enumerate() {
-                    if item.handle != 0 {
-                        visit(&monitor.device_name, index, item.handle);
-                    }
+                    // dxva2 physical monitor handles are 0-based indices (0 is valid for the first monitor).
+                    visit(&monitor.device_name, index, item.handle);
                 }
                 unsafe {
                     let _ = DestroyPhysicalMonitors(count, list.as_mut_ptr());

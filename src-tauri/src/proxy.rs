@@ -718,7 +718,24 @@ fn parse_tunnel_route(peers: &[u8], host_ip: &str) -> Option<Value> {
         _ if cost.parse::<u32>().is_ok_and(|hops| hops > 1) => "relay",
         _ => return None,
     };
-    Some(json!({ "path": path, "rttMs": peer["lat_ms"], "loss": peer["loss_rate"] }))
+    let raw_proto = peer["tunnel_proto"]
+        .as_str()
+        .or_else(|| peer["tunnel"].as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let proto = if raw_proto.contains("udp") {
+        Some("udp")
+    } else if raw_proto.contains("quic") {
+        Some("quic")
+    } else if raw_proto.contains("wg") {
+        Some("wg")
+    } else if raw_proto.contains("tcp") {
+        Some("tcp")
+    } else {
+        None
+    };
+    Some(json!({ "path": path, "proto": proto, "rttMs": peer["lat_ms"], "loss": peer["loss_rate"] }))
 }
 
 struct ClientTunnel {
@@ -782,6 +799,7 @@ fn spawn_easytier_client(
         "-i", &format!("{client_ip}/24"),
         "--network-name", network_name,
         "--network-secret", network_secret,
+        "--default-protocol", "udp",
         "--latency-first", "--multi-thread",
         "--bind-device", "false", "--no-tun", "--use-smoltcp",
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
@@ -2761,11 +2779,14 @@ mod tests {
 
     #[test]
     fn checks_target_route_and_vdd_refresh_bounds() {
-        let peers = br#"[{"ipv4":"10.1.1.10","cost":"p2p"},{"ipv4":"10.1.1.1/24","cost":"Relay(2)","lat_ms":210}]"#;
+        let peers = br#"[{"ipv4":"10.1.1.10","cost":"p2p","tunnel_proto":"udp"},{"ipv4":"10.1.1.1/24","cost":"Relay(2)","lat_ms":210,"tunnel_proto":"tcp"}]"#;
         let route = parse_tunnel_route(peers, "10.1.1.1").unwrap();
         assert_eq!(route["path"], "relay");
+        assert_eq!(route["proto"], "tcp");
         assert_eq!(route["rttMs"], 210);
-        assert_eq!(parse_tunnel_route(peers, "10.1.1.10").unwrap()["path"], "direct");
+        let direct = parse_tunnel_route(peers, "10.1.1.10").unwrap();
+        assert_eq!(direct["path"], "direct");
+        assert_eq!(direct["proto"], "udp");
         assert!(parse_tunnel_route(peers, "10.1.1.2").is_none());
         for rate in [29, 30, 120, 144, 240, 241] {
             assert_eq!(valid_vdd_enter_action(&format!("vdd_enter:1920x1080@{rate}")), (30..=240).contains(&rate));

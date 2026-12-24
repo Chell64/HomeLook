@@ -46,10 +46,51 @@ const PRIVACY_ACTION_TIMEOUT: Duration = Duration::from_millis(3600);
 const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
 const APP_IDENTIFIER: &str = "io.homelook.app";
 
+fn normalize_detected_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(".local").trim();
+    if trimmed.is_empty() || trimmed.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn local_hostname() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(output) = std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", key])
+                .output()
+            {
+                if output.status.success() {
+                    if let Some(name) =
+                        normalize_detected_hostname(&String::from_utf8_lossy(&output.stdout))
+                    {
+                        return name;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(contents) = std::fs::read_to_string("/etc/hostname") {
+            if let Some(name) = normalize_detected_hostname(&contents) {
+                return name;
+            }
+        }
+    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "HomeLook-PC".to_string())
+        .ok()
+        .and_then(|value| normalize_detected_hostname(&value))
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "HomeLook-Mac".to_string()
+            } else {
+                "HomeLook-PC".to_string()
+            }
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -284,6 +325,8 @@ pub struct PersistedConfig {
     pub migrated_v023_defaults: bool,
     #[serde(default)]
     pub migrated_v028_defaults: bool,
+    #[serde(default)]
+    pub migrated_v032_udp_peers: bool,
 }
 
 impl Default for PersistedConfig {
@@ -300,6 +343,7 @@ impl Default for PersistedConfig {
             default_virtual_display: false,
             migrated_v023_defaults: false,
             migrated_v028_defaults: false,
+            migrated_v032_udp_peers: false,
         }
     }
 }
@@ -329,6 +373,26 @@ fn apply_v028_config_migration(config: &mut PersistedConfig) {
         }
         config.migrated_v028_defaults = true;
     }
+}
+
+fn apply_v032_udp_peers_migration(config: &mut PersistedConfig) {
+    if config.migrated_v032_udp_peers {
+        return;
+    }
+    let sanitized = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
+    // If the remaining peers are only the legacy TCP-only built-in servers, upgrade them
+    // to the new UDP+TCP defaults while preserving any user-added custom relays.
+    let only_legacy_builtin_tcp = !sanitized.is_empty()
+        && sanitized.iter().all(|peer| {
+            let lower = peer.to_ascii_lowercase();
+            lower == "tcp://easytier.weiai.org.cn:11010" || lower == "tcp://183.230.36.171:11010"
+        });
+    if only_legacy_builtin_tcp {
+        config.bootstrap_peers = DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect();
+    } else {
+        config.bootstrap_peers = sanitized;
+    }
+    config.migrated_v032_udp_peers = true;
 }
 
 fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
@@ -419,6 +483,7 @@ fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> Pe
         .unwrap_or_else(|| PersistedConfig {
             migrated_v023_defaults: true,
             migrated_v028_defaults: true,
+            migrated_v032_udp_peers: true,
             ..PersistedConfig::default()
         });
     for peer in &mut config.recent_peers {
@@ -651,6 +716,7 @@ impl HostManager {
         let mut config = load_state(&config_path, credentials::load_peer_passcode);
         apply_v023_config_migration(&mut config);
         apply_v028_config_migration(&mut config);
+        apply_v032_udp_peers_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -1527,8 +1593,8 @@ async fn resolve_probe_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, S
 
 async fn probe_bootstrap_peer(peer: &str) -> Result<u64, String> {
     let url = url::Url::parse(peer.trim()).map_err(|e| e.to_string())?;
-    if !matches!(url.scheme(), "tcp" | "ws" | "wss" | "http" | "https") {
-        return Err("不支持TCP测速".into());
+    if !matches!(url.scheme(), "tcp" | "udp" | "ws" | "wss" | "http" | "https") {
+        return Err("不支持测速".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("中继地址无效".into());
@@ -3510,6 +3576,7 @@ fn spawn_easytier_host(
         "-i", &format!("{}/24", creds.host_ip),
         "--network-name", &creds.network_name,
         "--network-secret", &creds.network_secret,
+        "--default-protocol", "udp",
         "--latency-first", "--multi-thread",
         "--bind-device", "false",
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
@@ -6539,8 +6606,8 @@ mod tests {
     async fn probes_preserve_order_and_time_only_tcp_transports() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let supported = ["tcp", "ws", "wss", "http", "https"];
-        let unsupported = ["udp", "quic", "wg", "faketcp"];
+        let supported = ["tcp", "udp", "ws", "wss", "http", "https"];
+        let unsupported = ["quic", "wg", "faketcp"];
         let mut peers: Vec<_> = supported.iter().chain(&unsupported)
             .map(|scheme| format!("{scheme}://{addr}")).collect();
         peers.push("tcp://missing-port".into());
@@ -6553,7 +6620,7 @@ mod tests {
             let expected = if i < supported.len() {
                 None
             } else if i < supported.len() + unsupported.len() {
-                Some("不支持TCP测速")
+                Some("不支持测速")
             } else {
                 Some("中继端口无效")
             };
@@ -8123,5 +8190,44 @@ mod tests {
             true,
         );
         assert_eq!(all_targets, vec![201, 301, 302, 303, 400]);
+    }
+
+    #[test]
+    fn normalize_hostname_rejects_ips_and_strips_local_suffix() {
+        assert_eq!(normalize_detected_hostname("MacBook-Pro.local\n"), Some("MacBook-Pro".into()));
+        assert_eq!(normalize_detected_hostname("  MacBook Pro  "), Some("MacBook Pro".into()));
+        assert_eq!(normalize_detected_hostname("192.168.5.39"), None);
+        assert_eq!(normalize_detected_hostname("   "), None);
+    }
+
+    #[test]
+    fn v032_migration_upgrades_legacy_tcp_defaults_and_preserves_custom_peers() {
+        let mut legacy = PersistedConfig {
+            bootstrap_peers: vec![
+                "tcp://easytier.weiai.org.cn:11010".into(),
+                "tcp://et1.fuis.top:11010".into(),
+                "tcp://183.230.36.171:11010".into(),
+                "tcp://225284.xyz:11010".into(),
+            ],
+            migrated_v032_udp_peers: false,
+            ..PersistedConfig::default()
+        };
+        apply_v032_udp_peers_migration(&mut legacy);
+        assert!(legacy.migrated_v032_udp_peers);
+        assert_eq!(
+            legacy.bootstrap_peers,
+            DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
+
+        let mut custom = PersistedConfig {
+            bootstrap_peers: vec![
+                "tcp://my-relay.example.com:11010".into(),
+                "tcp://et1.fuis.top:11010".into(),
+            ],
+            migrated_v032_udp_peers: false,
+            ..PersistedConfig::default()
+        };
+        apply_v032_udp_peers_migration(&mut custom);
+        assert_eq!(custom.bootstrap_peers, vec!["tcp://my-relay.example.com:11010".to_string()]);
     }
 }

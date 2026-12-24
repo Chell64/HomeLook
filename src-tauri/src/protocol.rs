@@ -9,15 +9,17 @@ use std::net::IpAddr;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
-    "tcp://easytier.weiai.org.cn:11010",
-    "tcp://et1.fuis.top:11010",
+    "udp://183.230.36.171:11010",
     "tcp://183.230.36.171:11010",
-    "tcp://225284.xyz:11010",
+    "udp://easytier.weiai.org.cn:11010",
+    "tcp://easytier.weiai.org.cn:11010",
 ];
 
 pub const LEGACY_DEAD_PEERS: &[&str] = &[
     "public.easytier.cn",
     "public.easytier.top",
+    "et1.fuis.top",
+    "225284.xyz",
 ];
 
 pub fn validate_bootstrap_peers(peers: &[String]) -> Result<(), String> {
@@ -436,9 +438,12 @@ mod tests {
         let migrated = sanitize_bootstrap_peers(vec![
             "tcp://public.easytier.cn:11010".to_string(),
             "tcp://public.easytier.top:11010".to_string(),
+            "tcp://et1.fuis.top:11010".to_string(),
+            "tcp://225284.xyz:11010".to_string(),
         ]);
         assert_eq!(migrated.len(), DEFAULT_BOOTSTRAP_PEERS.len());
         assert_eq!(migrated[0], DEFAULT_BOOTSTRAP_PEERS[0]);
+        assert!(DEFAULT_BOOTSTRAP_PEERS.iter().any(|p| p.starts_with("udp://")));
 
         let mixed = sanitize_bootstrap_peers(vec![
             "tcp://public.easytier.cn:11010".to_string(),

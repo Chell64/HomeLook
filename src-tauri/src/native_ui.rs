@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tauri::AppHandle;
@@ -9,16 +9,29 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CURTAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_EXCLUDED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_EXCLUSION_VERIFIED: AtomicBool = AtomicBool::new(false);
 static CURTAIN_CHANGES: OnceLock<watch::Sender<bool>> = OnceLock::new();
 static PHYSICAL_EXCLUSION_DRIFT: OnceLock<watch::Sender<u64>> = OnceLock::new();
-#[cfg(target_os = "macos")]
-const CURTAIN_PREFIX: &str = "hl-privacy-curtain-";
+const BRIGHTNESS_BACKUP_FILE: &str = "brightness_backup.json";
+
+#[cfg(any(windows, target_os = "macos"))]
+fn brightness_backup_path() -> Option<PathBuf> {
+    APP_DATA_DIR.get().map(|dir| dir.join(BRIGHTNESS_BACKUP_FILE))
+}
 
 pub fn init_display_recovery(app_data_dir: &Path) {
+    let _ = APP_DATA_DIR.set(app_data_dir.to_path_buf());
     let _ = std::fs::remove_file(app_data_dir.join("display_topology_backup.json"));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let backup_path = app_data_dir.join(BRIGHTNESS_BACKUP_FILE);
+        if backup_path.is_file() {
+            platform::recover_brightness_from_disk(&backup_path);
+        }
+    }
 }
 
 pub fn init_main_window_effects(app: &AppHandle, dark: bool) {
@@ -511,50 +524,21 @@ pub async fn apply_privacy_curtain_detailed(
     }
 }
 
-#[cfg(target_os = "macos")]
-const CRT_CURTAIN_INIT_JS: &str = r#"
-(() => {
-  function start() {
-    const body = document.body;
-    if (!body) return;
-    Object.assign(document.documentElement.style, { background: '#000000', overflow: 'hidden' });
-    Object.assign(body.style, { margin: '0', background: '#000000', overflow: 'hidden' });
-    const phosphor = document.createElement('div');
-    Object.assign(phosphor.style, {
-      position: 'fixed', inset: '0', pointerEvents: 'none', opacity: '0',
-      background: 'radial-gradient(ellipse at center, #fff 0%, #dcffe8 35%, #73ab91 85%, #233832 100%)',
-      willChange: 'transform, opacity',
-    });
-    body.append(phosphor);
-    requestAnimationFrame(() => {
-      const collapse = phosphor.animate([
-        { transform: 'scale(1, 1)', opacity: 0.9, offset: 0 },
-        { transform: 'scale(1, 0.004)', opacity: 1, offset: 0.52 },
-        { transform: 'scale(0.008, 0.004)', opacity: 1, offset: 0.83 },
-        { transform: 'scale(0.008, 0.004)', opacity: 0, offset: 1 },
-      ], { duration: 400, fill: 'forwards' });
-      collapse.onfinish = () => phosphor.remove();
-    });
-  }
-  if (document.body) start();
-  else document.addEventListener('DOMContentLoaded', start, { once: true });
-})();
-"#;
-
 #[cfg(windows)]
 mod platform {
     use super::{
-        is_privacy_curtain_active, set_curtain_active, CurtainGeneration, PrivacyCurtainOutcome,
+        brightness_backup_path, is_privacy_curtain_active, set_curtain_active, CurtainGeneration,
+        PrivacyCurtainOutcome,
     };
     use std::collections::VecDeque;
     use std::ffi::c_void;
+    use std::path::Path;
     use std::ptr::null;
     use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::Duration;
     use tauri::WebviewWindow;
 
     const GWL_EXSTYLE: i32 = -20;
-    const GWLP_USERDATA: i32 = -21;
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
@@ -598,11 +582,9 @@ mod platform {
     const WM_TIMER: u32 = 0x0113;
     const WM_APP_APPLY: u32 = 0x8001;
     const WM_APP_RESYNC: u32 = 0x8002;
-    const CRT_TIMER_ID: usize = 1;
     const RESYNC_TIMER_ID: usize = 2;
     const GUARD_TIMER_ID: usize = 4;
     const COMMAND_TIMEOUT: Duration = Duration::from_millis(3200);
-    const CRT_DURATION_MS: u64 = 420;
     const GUARD_INTERVAL_MS: u32 = 1500;
 
     static CURTAIN_WORKER: OnceLock<Result<isize, &'static str>> = OnceLock::new();
@@ -645,13 +627,14 @@ mod platform {
         bottom: i32,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct ActiveMonitorInfo {
         hmonitor: isize,
         rect: Rect,
         work: Rect,
         is_primary: bool,
         is_virtual: bool,
+        device_name: String,
     }
 
     #[derive(Default)]
@@ -752,15 +735,57 @@ mod platform {
     #[link(name = "gdi32")]
     extern "system" {
         fn GetStockObject(index: i32) -> isize;
-        fn CreateSolidBrush(color: u32) -> isize;
-        fn DeleteObject(obj: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(module_name: *const u16) -> isize;
-        fn GetTickCount64() -> u64;
         fn SetThreadExecutionState(es_flags: u32) -> u32;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            device: isize,
+            io_control_code: u32,
+            in_buffer: *const c_void,
+            in_buffer_size: u32,
+            out_buffer: *mut c_void,
+            out_buffer_size: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    #[repr(C)]
+    struct PhysicalMonitor {
+        handle: isize,
+        description: [u16; 128],
+    }
+
+    #[link(name = "dxva2")]
+    extern "system" {
+        fn GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor: isize, count: *mut u32) -> i32;
+        fn GetPhysicalMonitorsFromHMONITOR(
+            hmonitor: isize,
+            array_size: u32,
+            array: *mut PhysicalMonitor,
+        ) -> i32;
+        fn DestroyPhysicalMonitors(array_size: u32, array: *mut PhysicalMonitor) -> i32;
+        fn GetVCPFeatureAndVCPFeatureReply(
+            monitor: isize,
+            vcp_code: u8,
+            vcp_type: *mut u32,
+            current_value: *mut u32,
+            maximum_value: *mut u32,
+        ) -> i32;
+        fn SetVCPFeature(monitor: isize, vcp_code: u8, new_value: u32) -> i32;
     }
 
     #[link(name = "user32")]
@@ -974,6 +999,7 @@ mod platform {
                 work: info.work,
                 is_primary: (info.flags & MONITORINFOF_PRIMARY) != 0,
                 is_virtual,
+                device_name: wide_slice_to_string(&info.device),
             });
         }
         1
@@ -1023,7 +1049,6 @@ mod platform {
 
     fn destroy_curtain_window(hwnd: isize) {
         unsafe {
-            let _ = KillTimer(hwnd, CRT_TIMER_ID);
             let _ = DestroyWindow(hwnd);
         }
     }
@@ -1038,64 +1063,338 @@ mod platform {
         }
     }
 
-    fn rgb(r: u8, g: u8, b: u8) -> u32 {
-        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+    mod brightness {
+        use super::{
+            brightness_backup_path, collect_active_monitors, is_privacy_curtain_active, wide,
+            CloseHandle, CreateFileW, DestroyPhysicalMonitors, DeviceIoControl,
+            GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
+            GetVCPFeatureAndVCPFeatureReply, PhysicalMonitor, SetVCPFeature,
+        };
+        use serde::{Deserialize, Serialize};
+        use std::ffi::c_void;
+        use std::path::Path;
+        use std::ptr::{null, null_mut};
+        use std::sync::Mutex;
+
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+        const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+        const DISPLAYPOLICY_BOTH: u8 = 3;
+        // DDC/CI VCP 0x10 = Luminance (Brightness). Never send 0xD6 (DPMS off) so DP HPD never drops.
+        const VCP_LUMINANCE: u8 = 0x10;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub(super) struct LcdBrightness {
+            pub policy: u8,
+            pub ac: u8,
+            pub dc: u8,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub(super) struct DdcEntry {
+            pub device_name: String,
+            pub monitor_index: usize,
+            pub brightness: u32,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub(super) struct WindowsBrightnessBackup {
+            pub lcd: Option<LcdBrightness>,
+            pub ddc: Vec<DdcEntry>,
+        }
+
+        static BRIGHTNESS_OP_LOCK: Mutex<()> = Mutex::new(());
+        static SAVED_BRIGHTNESS: Mutex<Option<WindowsBrightnessBackup>> = Mutex::new(None);
+
+        fn open_lcd_handle() -> Option<isize> {
+            let path = wide(r"\\.\LCD");
+            let handle = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null(),
+                    OPEN_EXISTING,
+                    0,
+                    0,
+                )
+            };
+            if handle == 0 || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(handle)
+            }
+        }
+
+        fn query_lcd_brightness() -> Option<LcdBrightness> {
+            let handle = open_lcd_handle()?;
+            let mut value = LcdBrightness {
+                policy: 0,
+                ac: 0,
+                dc: 0,
+            };
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+                    null(),
+                    0,
+                    (&mut value as *mut LcdBrightness).cast::<c_void>(),
+                    std::mem::size_of::<LcdBrightness>() as u32,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            (ok != 0 && returned >= 3).then_some(value)
+        }
+
+        fn set_lcd_brightness(ac: u8, dc: u8) -> bool {
+            let Some(handle) = open_lcd_handle() else {
+                return false;
+            };
+            let target = LcdBrightness {
+                policy: DISPLAYPOLICY_BOTH,
+                ac: ac.min(100),
+                dc: dc.min(100),
+            };
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle,
+                    IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                    (&target as *const LcdBrightness).cast::<c_void>(),
+                    std::mem::size_of::<LcdBrightness>() as u32,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            ok != 0
+        }
+
+        fn with_physical_ddc_monitors(mut visit: impl FnMut(&str, usize, isize)) {
+            let Ok(monitors) = collect_active_monitors() else {
+                return;
+            };
+            for monitor in monitors.into_iter().filter(|m| !m.is_virtual) {
+                let mut count = 0u32;
+                let got_count =
+                    unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor.hmonitor, &mut count) };
+                if got_count == 0 || count == 0 || count > 16 {
+                    continue;
+                }
+                let mut list: Vec<PhysicalMonitor> = (0..count)
+                    .map(|_| PhysicalMonitor {
+                        handle: 0,
+                        description: [0u16; 128],
+                    })
+                    .collect();
+                let got_list = unsafe {
+                    GetPhysicalMonitorsFromHMONITOR(monitor.hmonitor, count, list.as_mut_ptr())
+                };
+                if got_list == 0 {
+                    continue;
+                }
+                for (index, item) in list.iter().enumerate() {
+                    if item.handle != 0 {
+                        visit(&monitor.device_name, index, item.handle);
+                    }
+                }
+                unsafe {
+                    let _ = DestroyPhysicalMonitors(count, list.as_mut_ptr());
+                }
+            }
+        }
+
+        fn save_backup_to_disk(backup: &WindowsBrightnessBackup) {
+            let Some(path) = brightness_backup_path() else {
+                return;
+            };
+            if let Ok(bytes) = serde_json::to_vec(backup) {
+                let _ = std::fs::write(&path, bytes);
+            }
+        }
+
+        fn remove_backup_from_disk(path: Option<&Path>) {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            } else if let Some(path) = brightness_backup_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        fn apply_restore(backup: &WindowsBrightnessBackup) {
+            if let Some(lcd) = backup.lcd {
+                let _ = set_lcd_brightness(lcd.ac, lcd.dc);
+            }
+            if !backup.ddc.is_empty() {
+                with_physical_ddc_monitors(|device_name, index, handle| {
+                    if let Some(entry) = backup
+                        .ddc
+                        .iter()
+                        .find(|e| e.device_name == device_name && e.monitor_index == index)
+                    {
+                        unsafe {
+                            let _ = SetVCPFeature(handle, VCP_LUMINANCE, entry.brightness);
+                        }
+                    }
+                });
+            }
+        }
+
+        pub(super) fn dim_for_privacy() {
+            if cfg!(test) {
+                return;
+            }
+            let _guard = BRIGHTNESS_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if !is_privacy_curtain_active() {
+                return;
+            }
+            {
+                let saved = SAVED_BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner());
+                if saved.is_some() {
+                    // Never overwrite the original pre-privacy brightness backup with 0.
+                    return;
+                }
+            }
+            let mut backup = WindowsBrightnessBackup::default();
+            if let Some(lcd) = query_lcd_brightness() {
+                if lcd.ac > 0 || lcd.dc > 0 {
+                    backup.lcd = Some(lcd);
+                }
+            }
+            with_physical_ddc_monitors(|device_name, index, handle| {
+                let mut vcp_type = 0u32;
+                let mut current = 0u32;
+                let mut max_val = 0u32;
+                let ok = unsafe {
+                    GetVCPFeatureAndVCPFeatureReply(
+                        handle,
+                        VCP_LUMINANCE,
+                        &mut vcp_type,
+                        &mut current,
+                        &mut max_val,
+                    )
+                };
+                if ok != 0 && current > 0 && max_val > 0 {
+                    backup.ddc.push(DdcEntry {
+                        device_name: device_name.to_string(),
+                        monitor_index: index,
+                        brightness: current,
+                    });
+                }
+            });
+            if backup.lcd.is_none() && backup.ddc.is_empty() {
+                return;
+            }
+            save_backup_to_disk(&backup);
+            *SAVED_BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()) = Some(backup.clone());
+            // Re-check after potentially slow DDC reads so a rapid disable never gets stuck at 0.
+            if !is_privacy_curtain_active() {
+                let restore = SAVED_BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(restore) = restore {
+                    apply_restore(&restore);
+                }
+                remove_backup_from_disk(None);
+                return;
+            }
+            if backup.lcd.is_some() {
+                let _ = set_lcd_brightness(0, 0);
+            }
+            if !backup.ddc.is_empty() {
+                with_physical_ddc_monitors(|device_name, index, handle| {
+                    if backup
+                        .ddc
+                        .iter()
+                        .any(|e| e.device_name == device_name && e.monitor_index == index)
+                    {
+                        unsafe {
+                            let _ = SetVCPFeature(handle, VCP_LUMINANCE, 0);
+                        }
+                    }
+                });
+            }
+        }
+
+        pub(super) fn restore_sync() {
+            if cfg!(test) {
+                return;
+            }
+            let _guard = BRIGHTNESS_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut backup = SAVED_BRIGHTNESS.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if backup.is_none() {
+                if let Some(path) = brightness_backup_path() {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        backup = serde_json::from_slice::<WindowsBrightnessBackup>(&bytes).ok();
+                    }
+                }
+            }
+            if let Some(backup) = backup {
+                apply_restore(&backup);
+            }
+            remove_backup_from_disk(None);
+        }
+
+        pub(super) fn recover_from_disk(path: &Path) {
+            if cfg!(test) {
+                let _ = std::fs::remove_file(path);
+                return;
+            }
+            let _guard = BRIGHTNESS_OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(backup) = serde_json::from_slice::<WindowsBrightnessBackup>(&bytes) {
+                    apply_restore(&backup);
+                }
+            }
+            remove_backup_from_disk(Some(path));
+        }
+
+        pub(super) fn schedule_dim() {
+            if cfg!(test) {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("homelook-brightness-dim".to_string())
+                .spawn(dim_for_privacy);
+        }
+
+        pub(super) fn schedule_restore() {
+            if cfg!(test) {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("homelook-brightness-restore".to_string())
+                .spawn(restore_sync);
+        }
     }
 
-    fn paint_crt_frame(hwnd: isize, hdc: isize, width: i32, height: i32) {
+    pub(super) fn recover_brightness_from_disk(path: &Path) {
+        brightness::recover_from_disk(path);
+    }
+
+    fn paint_true_black(hdc: isize, width: i32, height: i32) {
         let black = unsafe { GetStockObject(BLACK_BRUSH) };
         let full = Rect {
             left: 0,
             top: 0,
-            right: width,
-            bottom: height,
+            right: width.max(0),
+            bottom: height.max(0),
         };
         unsafe { FillRect(hdc, &full, black) };
-
-        let start = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as u64;
-        if start == 0 || width <= 0 || height <= 0 {
-            return;
-        }
-        let elapsed = unsafe { GetTickCount64() }.saturating_sub(start);
-        if elapsed >= CRT_DURATION_MS {
-            return;
-        }
-
-        let t = (elapsed as f32) / (CRT_DURATION_MS as f32);
-        let (bw, bh, intensity) = if t < 0.52 {
-            let p = t / 0.52;
-            let k = (1.0 - p).powi(2);
-            let h = ((height as f32) * k).round().max(4.0) as i32;
-            (width, h, 0.92f32)
-        } else if t < 0.83 {
-            let p = (t - 0.52) / 0.31;
-            let k = (1.0 - p).powf(1.8);
-            let w = ((width as f32) * k).round().max(12.0) as i32;
-            (w, 4, 1.0f32)
-        } else {
-            let p = (t - 0.83) / 0.17;
-            let w = (12.0 * (1.0 - p)).round().max(2.0) as i32;
-            (w, 3, (1.0 - p).max(0.0))
-        };
-
-        let left = (width - bw) / 2;
-        let top = (height - bh) / 2;
-        let core = Rect {
-            left,
-            top,
-            right: left + bw,
-            bottom: top + bh,
-        };
-        let r = (220.0 * intensity).round().clamp(0.0, 255.0) as u8;
-        let g = (255.0 * intensity).round().clamp(0.0, 255.0) as u8;
-        let b = (232.0 * intensity).round().clamp(0.0, 255.0) as u8;
-        unsafe {
-            let brush = CreateSolidBrush(rgb(r, g, b));
-            if brush != 0 {
-                FillRect(hdc, &core, brush);
-                DeleteObject(brush);
-            }
-        }
     }
 
     unsafe extern "system" fn curtain_wnd_proc(
@@ -1123,17 +1422,9 @@ mod platform {
                     )
                 };
                 if hdc != 0 {
-                    paint_crt_frame(hwnd, hdc, width, height);
+                    paint_true_black(hdc, width, height);
                 }
                 EndPaint(hwnd, &ps);
-                0
-            }
-            WM_TIMER if wparam == CRT_TIMER_ID => {
-                let start = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u64;
-                if start == 0 || GetTickCount64().saturating_sub(start) >= CRT_DURATION_MS {
-                    let _ = KillTimer(hwnd, CRT_TIMER_ID);
-                }
-                let _ = InvalidateRect(hwnd, null(), 0);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1312,7 +1603,7 @@ mod platform {
         }
     }
 
-    fn sync_curtain_windows(monitors: &[Rect], start_ms: u64) -> Result<(), &'static str> {
+    fn sync_curtain_windows(monitors: &[Rect], initial_enable: bool) -> Result<(), &'static str> {
         let mut remaining = {
             let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut state.windows)
@@ -1325,7 +1616,7 @@ mod platform {
                 .position(|&hwnd| curtain_covers_monitor(hwnd, rect));
             let hwnd = if let Some(index) = existing {
                 let hwnd = remaining.swap_remove(index);
-                if start_ms == 0 {
+                if !initial_enable {
                     reassert_curtain_topmost(hwnd);
                     windows.push(hwnd);
                     continue;
@@ -1341,12 +1632,8 @@ mod platform {
                 }
             };
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, start_ms as isize);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 reassert_curtain_topmost(hwnd);
-                if start_ms != 0 {
-                    SetTimer(hwnd, CRT_TIMER_ID, 16, null());
-                }
                 InvalidateRect(hwnd, null(), 0);
                 UpdateWindow(hwnd);
             }
@@ -1371,8 +1658,8 @@ mod platform {
             .unwrap_or_else(|p| p.into_inner())
             .windows = windows;
         // Only switch host IME to alphanumeric once when the privacy curtain turns on;
-        // never override the user's host IME periodically on GUARD_TIMER_ID ticks (start_ms == 0).
-        if has_windows && start_ms != 0 {
+        // never override the user's host IME periodically on GUARD_TIMER_ID ticks.
+        if has_windows && initial_enable {
             close_foreground_ime();
         }
         result
@@ -1403,7 +1690,7 @@ mod platform {
             if unsafe { SetTimer(hwnd, GUARD_TIMER_ID, GUARD_INTERVAL_MS, null()) } == 0 {
                 return Err("could not monitor privacy curtain coverage");
             }
-            sync_curtain_windows(&monitors, unsafe { GetTickCount64().max(1) })
+            sync_curtain_windows(&monitors, true)
         });
         if let Err(error) = result {
             cancel_curtain_gen(gen);
@@ -1418,6 +1705,7 @@ mod platform {
             state.generation.status(true)
         };
         install_foreground_hook();
+        brightness::schedule_dim();
         Ok(outcome)
     }
 
@@ -1436,12 +1724,13 @@ mod platform {
         uninstall_foreground_hook();
         stop_curtain_timers(hwnd);
         destroy_all_curtain_windows();
+        brightness::schedule_restore();
         Ok(curtain_status())
     }
 
     fn resync_curtain() {
         let covered = collect_privacy_monitors()
-            .and_then(|monitors| sync_curtain_windows(&monitors, 0))
+            .and_then(|monitors| sync_curtain_windows(&monitors, false))
             .is_ok();
         set_curtain_active(covered);
     }
@@ -1516,6 +1805,7 @@ mod platform {
                 uninstall_foreground_hook();
                 stop_curtain_timers(hwnd);
                 destroy_all_curtain_windows();
+                brightness::restore_sync();
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1695,6 +1985,7 @@ mod platform {
         if let Err(error) = set_curtain(false, bump_curtain_gen()) {
             eprintln!("清除 Windows 隐私遮罩失败: {error}");
         }
+        brightness::restore_sync();
     }
 
     mod dpi_scale {
@@ -2262,7 +2553,7 @@ mod platform {
 
     fn relocate_windows_to_virtual_display() -> Result<usize, String> {
         let monitors = collect_active_monitors().map_err(str::to_string)?;
-        let Some(&vdd) = monitors.iter().find(|m| m.is_virtual) else {
+        let Some(vdd) = monitors.iter().find(|m| m.is_virtual).cloned() else {
             return Ok(0);
         };
         if monitors.iter().all(|m| m.is_virtual) {
@@ -2337,6 +2628,7 @@ mod platform {
                 work: Rect { left: -3840, top: 0, right: 0, bottom: 2112 },
                 is_primary: false,
                 is_virtual: false,
+                device_name: r"\\.\DISPLAY1".to_string(),
             };
             let vdd = ActiveMonitorInfo {
                 hmonitor: 2,
@@ -2344,10 +2636,27 @@ mod platform {
                 work: Rect { left: 0, top: 0, right: 3024, bottom: 1850 },
                 is_primary: true,
                 is_virtual: true,
+                device_name: r"\\.\DISPLAY37".to_string(),
             };
-            assert_eq!(select_privacy_monitor_rects(&[phys, vdd]), vec![phys.rect]);
+            assert_eq!(
+                select_privacy_monitor_rects(&[phys.clone(), vdd.clone()]),
+                vec![phys.rect]
+            );
             assert_eq!(select_privacy_monitor_rects(&[vdd]), Vec::<Rect>::new());
-            assert_eq!(select_privacy_monitor_rects(&[phys]), vec![phys.rect]);
+            assert_eq!(select_privacy_monitor_rects(&[phys.clone()]), vec![phys.rect]);
+
+            let backup = brightness::WindowsBrightnessBackup {
+                lcd: Some(brightness::LcdBrightness { policy: 2, ac: 50, dc: 50 }),
+                ddc: vec![brightness::DdcEntry {
+                    device_name: r"\\.\DISPLAY1".to_string(),
+                    monitor_index: 0,
+                    brightness: 90,
+                }],
+            };
+            let encoded = serde_json::to_vec(&backup).unwrap();
+            let decoded: brightness::WindowsBrightnessBackup =
+                serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, backup);
         }
 
         #[test]
@@ -2429,14 +2738,15 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
-        is_privacy_curtain_active, set_curtain_active, CurtainGeneration, PrivacyCurtainOutcome,
-        APP_HANDLE, CRT_CURTAIN_INIT_JS, CURTAIN_PREFIX,
+        brightness_backup_path, is_privacy_curtain_active, set_curtain_active, CurtainGeneration,
+        PrivacyCurtainOutcome, APP_HANDLE,
     };
-    use std::ffi::{c_char, c_void, CStr};
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::path::Path;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Mutex, Once};
-    use tauri::{AppHandle, Manager, Monitor, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once, OnceLock};
+    use tauri::{AppHandle, WebviewWindow};
     use tokio::sync::oneshot;
 
     type Id = *mut c_void;
@@ -2453,7 +2763,7 @@ mod platform {
     }
 
     static GENERATION: Mutex<CurtainGeneration> = Mutex::new(CurtainGeneration::new());
-    static NEXT_WINDOW_SET: AtomicU64 = AtomicU64::new(0);
+    static CURTAIN_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static RECONFIG_REGISTERED: Once = Once::new();
     static REFRESH_QUEUED: AtomicBool = AtomicBool::new(false);
     const NS_WINDOW_SHARING_NONE: usize = 0;
@@ -2467,6 +2777,16 @@ mod platform {
             callback: unsafe extern "C" fn(u32, u32, *mut c_void),
             user_info: *mut c_void,
         ) -> i32;
+        fn CGGetOnlineDisplayList(
+            max_displays: u32,
+            online_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+    }
+
+    extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
     #[link(name = "objc")]
@@ -2512,25 +2832,168 @@ mod platform {
         }
     }
 
-    unsafe fn native_screen(monitor: &Monitor) -> Option<Id> {
-        let class = objc_getClass(c"NSScreen".as_ptr());
-        let screens = send!(class, c"screens"; Id);
-        let primary = send!(screens, c"firstObject"; Id);
-        if primary.is_null() {
-            return None;
+    unsafe fn is_virtual_screen(screen: Id) -> bool {
+        let sel = sel_registerName(c"localizedName".as_ptr());
+        if send!(screen, c"respondsToSelector:", sel => Sel; ObjcBool) == false as ObjcBool {
+            return false;
         }
-        let primary_height = rect(primary, c"frame").size[1];
-        let scale = monitor.scale_factor();
-        let x = f64::from(monitor.position().x) / scale;
-        let y = f64::from(monitor.position().y) / scale;
-        let count = send!(screens, c"count"; usize);
-        (0..count)
-            .map(|index| send!(screens, c"objectAtIndex:", index => usize; Id))
-            .find(|&screen| {
-                let frame = rect(screen, c"frame");
-                let top = primary_height - frame.origin[1] - frame.size[1];
-                (frame.origin[0] - x).abs() < 1.0 && (top - y).abs() < 1.0
+        let name_obj = send!(screen, c"localizedName"; Id);
+        if name_obj.is_null() {
+            return false;
+        }
+        let utf8 = send!(name_obj, c"UTF8String"; *const c_char);
+        if utf8.is_null() {
+            return false;
+        }
+        let name = CStr::from_ptr(utf8).to_string_lossy().to_ascii_lowercase();
+        name.contains("moonlightweb") || name.contains("virtual")
+    }
+
+    mod brightness {
+        use super::{
+            brightness_backup_path, dlopen, dlsym, is_privacy_curtain_active,
+            CGGetOnlineDisplayList,
+        };
+        use serde::{Deserialize, Serialize};
+        use std::ffi::c_int;
+        use std::path::Path;
+        use std::sync::{Mutex, OnceLock};
+
+        const RTLD_LAZY: c_int = 1;
+
+        #[derive(Clone, Copy)]
+        struct DisplayServicesApi {
+            get: unsafe extern "C" fn(u32, *mut f32) -> i32,
+            set: unsafe extern "C" fn(u32, f32) -> i32,
+        }
+
+        #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+        struct MacBrightnessBackup {
+            displays: Vec<(u32, f32)>,
+        }
+
+        static API: OnceLock<Option<DisplayServicesApi>> = OnceLock::new();
+        static OP_LOCK: Mutex<()> = Mutex::new(());
+        static SAVED: Mutex<Option<MacBrightnessBackup>> = Mutex::new(None);
+
+        fn api() -> Option<DisplayServicesApi> {
+            *API.get_or_init(|| unsafe {
+                let path =
+                    c"/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices";
+                let handle = dlopen(path.as_ptr(), RTLD_LAZY);
+                if handle.is_null() {
+                    return None;
+                }
+                let get_sym = dlsym(handle, c"DisplayServicesGetBrightness".as_ptr());
+                let set_sym = dlsym(handle, c"DisplayServicesSetBrightness".as_ptr());
+                if get_sym.is_null() || set_sym.is_null() {
+                    return None;
+                }
+                Some(DisplayServicesApi {
+                    get: std::mem::transmute(get_sym),
+                    set: std::mem::transmute(set_sym),
+                })
             })
+        }
+
+        fn online_displays() -> Vec<u32> {
+            let mut ids = [0u32; 16];
+            let mut count = 0u32;
+            let err = unsafe {
+                CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
+            };
+            if err != 0 {
+                return Vec::new();
+            }
+            ids[..(count as usize).min(ids.len())].to_vec()
+        }
+
+        fn apply_restore(api: DisplayServicesApi, backup: &MacBrightnessBackup) {
+            for &(display_id, level) in &backup.displays {
+                let clamped = level.clamp(0.05, 1.0);
+                unsafe {
+                    let _ = (api.set)(display_id, clamped);
+                }
+            }
+        }
+
+        pub(super) fn dim_for_privacy() {
+            if cfg!(test) {
+                return;
+            }
+            let Some(api) = api() else {
+                return;
+            };
+            let _guard = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if !is_privacy_curtain_active() {
+                return;
+            }
+            if SAVED.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return;
+            }
+            let mut entries = Vec::new();
+            for display_id in online_displays() {
+                let mut current = 0.0f32;
+                let rc = unsafe { (api.get)(display_id, &mut current) };
+                if rc == 0 && current.is_finite() && current > 0.01 {
+                    entries.push((display_id, current.clamp(0.05, 1.0)));
+                }
+            }
+            if entries.is_empty() {
+                return;
+            }
+            let backup = MacBrightnessBackup { displays: entries };
+            if let Some(path) = brightness_backup_path() {
+                if let Ok(bytes) = serde_json::to_vec(&backup) {
+                    let _ = std::fs::write(path, bytes);
+                }
+            }
+            *SAVED.lock().unwrap_or_else(|p| p.into_inner()) = Some(backup.clone());
+            for &(display_id, _) in &backup.displays {
+                unsafe {
+                    let _ = (api.set)(display_id, 0.0);
+                }
+            }
+        }
+
+        pub(super) fn restore_sync() {
+            if cfg!(test) {
+                return;
+            }
+            let _guard = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let mut backup = SAVED.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if backup.is_none() {
+                if let Some(path) = brightness_backup_path() {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        backup = serde_json::from_slice::<MacBrightnessBackup>(&bytes).ok();
+                    }
+                }
+            }
+            if let (Some(api), Some(backup)) = (api(), backup) {
+                apply_restore(api, &backup);
+            }
+            if let Some(path) = brightness_backup_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        pub(super) fn recover_from_disk(path: &Path) {
+            if cfg!(test) {
+                let _ = std::fs::remove_file(path);
+                return;
+            }
+            let _guard = OP_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            if let Ok(bytes) = std::fs::read(path) {
+                if let (Some(api), Ok(backup)) = (api(), serde_json::from_slice(&bytes)) {
+                    apply_restore(api, &backup);
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn recover_brightness_from_disk(path: &Path) {
+        brightness::recover_from_disk(path);
     }
 
     unsafe fn has_backdrop(content: Id, tag: Id) -> bool {
@@ -2618,108 +3081,109 @@ mod platform {
             .status(is_privacy_curtain_active())
     }
 
-    fn close_curtain_windows(app: &AppHandle, should_close: impl Fn(&str) -> bool) {
-        for (label, window) in app.webview_windows() {
-            if label.starts_with(CURTAIN_PREFIX) && should_close(&label) {
-                let _ = window.hide();
-                if window.destroy().is_err() {
-                    let _ = window.close();
+    unsafe fn release_curtain_windows(handles: Vec<usize>) {
+        for ptr in handles {
+            let ns_window = ptr as Id;
+            if !ns_window.is_null() {
+                send!(ns_window, c"orderOut:", null_mut() => Id; ());
+                send!(ns_window, c"close"; ());
+                send!(ns_window, c"release"; ());
+            }
+        }
+    }
+
+    unsafe fn create_native_black_curtain(frame: Rect) -> Result<usize, &'static str> {
+        let win_cls = objc_getClass(c"NSWindow".as_ptr());
+        let allocated = send!(win_cls, c"alloc"; Id);
+        if allocated.is_null() {
+            return Err("could not allocate macOS privacy curtain");
+        }
+        // NSWindowStyleMaskBorderless = 0, NSBackingStoreBuffered = 2
+        let ns_window = send!(
+            allocated,
+            c"initWithContentRect:styleMask:backing:defer:",
+            frame => Rect,
+            0usize => usize,
+            2usize => usize,
+            false as ObjcBool => ObjcBool;
+            Id
+        );
+        if ns_window.is_null() {
+            return Err("could not create macOS privacy curtain");
+        }
+        let color_class = objc_getClass(c"NSColor".as_ptr());
+        let black = send!(color_class, c"blackColor"; Id);
+        send!(ns_window, c"setReleasedWhenClosed:", false as ObjcBool => ObjcBool; ());
+        send!(ns_window, c"setOpaque:", true as ObjcBool => ObjcBool; ());
+        send!(ns_window, c"setHasShadow:", false as ObjcBool => ObjcBool; ());
+        send!(ns_window, c"setBackgroundColor:", black => Id; ());
+        send!(ns_window, c"setSharingType:", NS_WINDOW_SHARING_NONE => usize; ());
+        send!(ns_window, c"setIgnoresMouseEvents:", true as ObjcBool => ObjcBool; ());
+        send!(ns_window, c"setLevel:", 1000 => isize; ());
+        send!(ns_window, c"setCollectionBehavior:", (1 << 0) | (1 << 4) | (1 << 8) => usize; ());
+        send!(ns_window, c"orderFrontRegardless"; ());
+        Ok(ns_window as usize)
+    }
+
+    fn sync_curtain_windows(gen: u64, initial_enable: bool) -> Result<(), &'static str> {
+        let new_handles = unsafe {
+            let class = objc_getClass(c"NSScreen".as_ptr());
+            let screens = send!(class, c"screens"; Id);
+            let count = send!(screens, c"count"; usize);
+            if count == 0 {
+                return Err("could not enumerate macOS monitors");
+            }
+            let all_screens: Vec<Id> = (0..count)
+                .map(|index| send!(screens, c"objectAtIndex:", index => usize; Id))
+                .collect();
+            let physical_screens: Vec<Id> = all_screens
+                .iter()
+                .copied()
+                .filter(|&screen| !is_virtual_screen(screen))
+                .collect();
+            let targets = if physical_screens.is_empty() {
+                all_screens
+            } else {
+                physical_screens
+            };
+            let mut created = Vec::with_capacity(targets.len());
+            for screen in targets {
+                let frame = rect(screen, c"frame");
+                match create_native_black_curtain(frame) {
+                    Ok(handle) => created.push(handle),
+                    Err(error) => {
+                        release_curtain_windows(created);
+                        return Err(error);
+                    }
                 }
             }
-        }
-    }
-
-    fn create_curtain(
-        app: &AppHandle,
-        label: String,
-        monitor: &Monitor,
-        animate: bool,
-    ) -> Result<WebviewWindow, &'static str> {
-        let position = monitor.position();
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let mut builder = WebviewWindowBuilder::new(
-            app,
-            label,
-            WebviewUrl::External("about:blank".parse().unwrap()),
-        )
-        .decorations(false)
-        .transparent(false)
-        .shadow(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .focusable(false)
-        .resizable(false)
-        .visible(false)
-        .position(f64::from(position.x) / scale, f64::from(position.y) / scale)
-        .inner_size(
-            f64::from(size.width) / scale,
-            f64::from(size.height) / scale,
-        );
-        builder = builder.initialization_script(if animate {
-            CRT_CURTAIN_INIT_JS
-        } else {
-            "document.documentElement.style.background = '#000000';"
-        });
-        let window = builder
-            .build()
-            .map_err(|_| "could not create macOS privacy curtain")?;
-        let ns_window = window.ns_window().ok().filter(|ptr| !ptr.is_null());
-        let Some(ns_window) = ns_window else {
-            let _ = window.destroy();
-            return Err("could not find native macOS privacy curtain window");
+            created
         };
-        unsafe {
-            if let Some(screen) = native_screen(monitor) {
-                let frame = rect(screen, c"frame");
-                send!(ns_window, c"setFrame:display:", frame => Rect, false as ObjcBool => ObjcBool; ());
-            }
-            send!(ns_window, c"setSharingType:", NS_WINDOW_SHARING_NONE => usize; ());
-            send!(ns_window, c"setIgnoresMouseEvents:", true as ObjcBool => ObjcBool; ());
-            send!(ns_window, c"setLevel:", 1000 => isize; ());
-            send!(ns_window, c"setCollectionBehavior:", (1 << 0) | (1 << 4) | (1 << 8) => usize; ());
-            let color_class = objc_getClass(c"NSColor".as_ptr());
-            let black = send!(color_class, c"blackColor"; Id);
-            send!(ns_window, c"setBackgroundColor:", black => Id; ());
-        }
-        Ok(window)
-    }
 
-    fn sync_curtain_windows(app: &AppHandle, gen: u64, animate: bool) -> Result<(), &'static str> {
-        let monitors = app
-            .available_monitors()
-            .map_err(|_| "could not enumerate macOS monitors")?;
-        let set = NEXT_WINDOW_SET.fetch_add(1, Ordering::Relaxed);
-        let prefix = format!("{CURTAIN_PREFIX}{gen}-{set}-");
-        let result = (|| {
-            let windows = monitors
-                .iter()
-                .enumerate()
-                .map(|(index, monitor)| {
-                    create_curtain(app, format!("{prefix}{index}"), monitor, animate)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for window in windows {
-                window
-                    .show()
-                    .map_err(|_| "could not show macOS privacy curtain")?;
-            }
+        let current = {
             let mut state = GENERATION.lock().unwrap_or_else(|p| p.into_inner());
-            let current = if animate {
+            if initial_enable {
                 state.apply(gen)
             } else {
                 state.applied == gen
-            };
-            if !current {
-                return Err("privacy curtain update was superseded");
             }
-            set_curtain_active(true);
-            Ok(())
-        })();
-        // Keep the previous windows until every replacement has been shown.
-        close_curtain_windows(app, |label| label.starts_with(&prefix) != result.is_ok());
-        result
+        };
+        if !current {
+            unsafe {
+                release_curtain_windows(new_handles);
+            }
+            return Err("privacy curtain update was superseded");
+        }
+        let previous = {
+            let mut guard = CURTAIN_WINDOWS.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut *guard, new_handles)
+        };
+        unsafe {
+            release_curtain_windows(previous);
+        }
+        set_curtain_active(true);
+        brightness::dim_for_privacy();
+        Ok(())
     }
 
     unsafe extern "C" fn display_reconfig_cb(_display: u32, flags: u32, _user: *mut c_void) {
@@ -2731,12 +3195,11 @@ mod platform {
             return;
         }
         if let Some(app) = APP_HANDLE.get() {
-            let handle = app.clone();
             if app
                 .run_on_main_thread(move || {
                     REFRESH_QUEUED.store(false, Ordering::Release);
                     let gen = curtain_status().privacy_gen;
-                    if gen != 0 && sync_curtain_windows(&handle, gen, false).is_err() {
+                    if gen != 0 && sync_curtain_windows(gen, false).is_err() {
                         set_curtain_active(false);
                     }
                 })
@@ -2748,7 +3211,7 @@ mod platform {
         REFRESH_QUEUED.store(false, Ordering::Release);
     }
 
-    fn disable_curtain(app: &AppHandle, gen: u64, guarded: bool) {
+    fn disable_curtain(gen: u64, guarded: bool) {
         {
             let mut state = GENERATION.lock().unwrap_or_else(|p| p.into_inner());
             if !state.disable(gen, guarded) {
@@ -2756,7 +3219,14 @@ mod platform {
             }
             set_curtain_active(false);
         }
-        close_curtain_windows(app, |_| true);
+        let handles = {
+            let mut guard = CURTAIN_WINDOWS.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        unsafe {
+            release_curtain_windows(handles);
+        }
+        brightness::restore_sync();
     }
 
     struct CancelEnable<'a> {
@@ -2772,10 +3242,9 @@ mod platform {
                     .unwrap_or_else(|p| p.into_inner())
                     .cancel(gen);
                 if let Some(gen) = cleanup {
-                    let handle = self.app.clone();
                     let _ = self
                         .app
-                        .run_on_main_thread(move || disable_curtain(&handle, gen, false));
+                        .run_on_main_thread(move || disable_curtain(gen, false));
                 }
             }
         }
@@ -2797,7 +3266,6 @@ mod platform {
             gen: enabled.then_some(gen),
         };
         let (sent, received) = oneshot::channel();
-        let handle = app.clone();
         app.run_on_main_thread(move || {
             let result = if enabled {
                 if sent.is_closed()
@@ -2813,9 +3281,9 @@ mod platform {
                 RECONFIG_REGISTERED.call_once(|| unsafe {
                     CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, null_mut());
                 });
-                sync_curtain_windows(&handle, gen, true)
+                sync_curtain_windows(gen, true)
             } else {
-                disable_curtain(&handle, gen, expected_gen.is_some());
+                disable_curtain(gen, expected_gen.is_some());
                 Ok(())
             };
             let _ = sent.send(result.map(|()| curtain_status()));
@@ -2833,9 +3301,9 @@ mod platform {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .request();
+        brightness::restore_sync();
         if let Some(app) = APP_HANDLE.get() {
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || disable_curtain(&handle, gen, false));
+            let _ = app.run_on_main_thread(move || disable_curtain(gen, false));
         }
     }
 

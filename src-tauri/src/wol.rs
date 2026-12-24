@@ -62,9 +62,16 @@ pub fn primary_lan_ip() -> Option<Ipv4Addr> {
     preferred
 }
 
+fn is_valid_hardware_mac(bytes: [u8; 6]) -> bool {
+    // Reject all-zero, multicast, and Apple's privacy-redacted placeholder 02:00:00:00:00:00.
+    bytes != [0; 6]
+        && (bytes[0] & 1) == 0
+        && bytes != [0x02, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
 pub fn detect_primary_mac() -> Option<String> {
     let bytes = primary_adapter_mac()?;
-    if bytes == [0; 6] || bytes[0] & 1 != 0 {
+    if !is_valid_hardware_mac(bytes) {
         return None;
     }
     Some(bytes.map(|b| format!("{b:02X}")).join(":"))
@@ -101,7 +108,7 @@ fn select_windows_adapter(text: &str, preferred: Option<Ipv4Addr>) -> Option<(Ip
             continue;
         };
         if let Ok(bytes) = parse_mac(value) {
-            if bytes != [0; 6] && bytes[0] & 1 == 0 {
+            if is_valid_hardware_mac(bytes) {
                 mac = Some(bytes);
             }
         }
@@ -132,14 +139,60 @@ fn primary_adapter_mac() -> Option<[u8; 6]> {
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok());
     let interface = route.as_deref().and_then(macos_default_interface).unwrap_or("en0");
-    let output = std::process::Command::new("/sbin/ifconfig")
+    if let Some(mac) = std::process::Command::new("/sbin/ifconfig")
         .arg(interface)
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| macos_interface_mac(&String::from_utf8_lossy(&output.stdout)))
+        .filter(|&bytes| is_valid_hardware_mac(bytes))
+    {
+        return Some(mac);
     }
-    macos_interface_mac(&String::from_utf8_lossy(&output.stdout))
+    // VPN utun routes lack a hardware MAC and macOS GUI apps may receive redacted 02:00:00:00:00:00
+    // from ifconfig; fall back to hardware port table matching the interface or en0.
+    let ports = std::process::Command::new("/usr/sbin/networksetup")
+        .arg("-listallhardwareports")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())?;
+    macos_hardware_port_mac(&ports, interface)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_hardware_port_mac(output: &str, preferred_iface: &str) -> Option<[u8; 6]> {
+    let mut current_device: Option<&str> = None;
+    let mut en0_mac = None;
+    let mut fallback_mac = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Hardware Port:") {
+            current_device = None;
+            continue;
+        }
+        if let Some(dev) = trimmed.strip_prefix("Device:") {
+            current_device = Some(dev.trim());
+            continue;
+        }
+        if let Some(addr) = trimmed.strip_prefix("Ethernet Address:") {
+            let Ok(bytes) = parse_mac(addr.trim()) else {
+                continue;
+            };
+            if !is_valid_hardware_mac(bytes) {
+                continue;
+            }
+            if current_device == Some(preferred_iface) {
+                return Some(bytes);
+            }
+            if current_device == Some("en0") {
+                en0_mac.get_or_insert(bytes);
+            } else if current_device.is_some_and(|d| d.starts_with("en")) {
+                fallback_mac.get_or_insert(bytes);
+            }
+        }
+    }
+    en0_mac.or(fallback_mac)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -194,6 +247,24 @@ mod tests {
         );
         assert_eq!(macos_default_interface("interface: utun2"), Some("utun2"));
         assert_eq!(macos_interface_mac("utun2: flags=8051\n\tinet 10.0.0.1"), None);
+        assert!(!is_valid_hardware_mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]));
+        assert!(is_valid_hardware_mac([0xb0, 0xf1, 0xd8, 0x74, 0x56, 0x00]));
+
+        let ports = "\
+Hardware Port: Ethernet Adapter (en4)\n\
+Device: en4\n\
+Ethernet Address: 62:a9:84:34:bb:2d\n\n\
+Hardware Port: Wi-Fi\n\
+Device: en0\n\
+Ethernet Address: b0:f1:d8:74:56:00\n";
+        assert_eq!(
+            macos_hardware_port_mac(ports, "utun7"),
+            Some([0xb0, 0xf1, 0xd8, 0x74, 0x56, 0x00])
+        );
+        assert_eq!(
+            macos_hardware_port_mac(ports, "en4"),
+            Some([0x62, 0xa9, 0x84, 0x34, 0xbb, 0x2d])
+        );
     }
 
     #[test]

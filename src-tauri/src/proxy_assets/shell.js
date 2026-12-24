@@ -43,9 +43,12 @@
     return { swap: saved?.swap === true, mic: saved?.mic === true, gamepad: saved?.gamepad !== false };
   }
   let inputPrefs = controllerInputs(readStored(inputKey));
+  const isRemoteMac = ctx.remoteOs === "macos";
+  const usesInprocessVdd = isRemoteMac;
   function streamInputs({ mic, gamepad } = inputPrefs) {
+    const effectiveMic = isRemoteMac ? false : mic;
     return {
-      ...(mic === undefined ? {} : { mic_chosen: mic, mic_enabled: mic, mic }),
+      ...(effectiveMic === undefined ? {} : { mic_chosen: effectiveMic, mic_enabled: effectiveMic, mic: effectiveMic }),
       ...(gamepad === undefined ? {} : { gamepad_enabled: gamepad })
     };
   }
@@ -186,6 +189,11 @@
   function isMttVirtualDisplay(app, card, model = findAppModel(app, card?.id)) {
     if (!card?.virtual) return false;
     if (card.id === "1000") {
+      if (usesInprocessVdd) {
+        return model?.device?.key === "moonlightweb-virtual-display"
+          || model?.device?.display === "virtual"
+          || model?.device?.os === "macos";
+      }
       // MoonlightWeb 0.5+ maps Root\MttVDD exclusively to id 1000 ("moonlightweb-virtual-display")
       // and populates device.gpu only while MTT1337 is actually active on a GPU.
       return Boolean(
@@ -831,8 +839,8 @@
     // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
     prepareLaunch = (settings, targetId) => {
       // MoonlightWeb checks browser support before launch. Preserve its veto.
-      const mic = inputPrefs.mic && settings.mic_enabled !== false;
-      settings = { ...settings, ...streamInputs(), mic, mic_enabled: mic };
+      const mic = !isRemoteMac && inputPrefs.mic && settings.mic_enabled !== false;
+      settings = { ...settings, ...streamInputs(), mic, mic_enabled: mic, mic_chosen: mic };
       const app = window.__HOMELOOK_APP__;
       const targetCard = targetId != null
         ? cachedDisplays.find(card => String(card.id) === String(targetId))
@@ -901,7 +909,10 @@
       const configured = codecName(draftStreamSettings.video_codec) || "自动";
       const codec = live ? "实况 " + live : "配置 " + configured;
       const path = connectionPath();
-      const pathLabel = path === "relay" ? "中继" : path === "direct" ? "直连" : "路径未知";
+      const rawProto = typeof route?.proto === "string" ? route.proto.trim().toUpperCase() : "";
+      const protoSuffix = rawProto && icePath !== "direct" ? " " + rawProto : "";
+      const pathLabel = (path === "relay" ? "中继" : path === "direct" ? "直连" : "路径未知")
+        + (path === "direct" || path === "relay" ? protoSuffix : "");
       const { requested, effective } = streamRate(app);
       const rate = effective / 1000 + "M";
       const bitrate = effective < requested
@@ -1407,7 +1418,7 @@
         return;
       }
 
-      if (vddState === "active") {
+      if (vddState === "active" && !usesInprocessVdd) {
         const nextVddMode = computeVddTargetMode(app);
         const modeChanged = !activeVddMode
           || activeVddMode.width !== nextVddMode.width
@@ -1922,6 +1933,14 @@
       const needsExit = vddState === "active" || vddState === "exiting" || vddTransition?.requested;
       clearTimeout(vddTransition?.timeout);
       vddTransition = null;
+      if (usesInprocessVdd) {
+        physicalExcludedActive = false;
+        activeVddMode = null;
+        pendingVddReexclude = false;
+        pendingDpiReapply = false;
+        setVddState("off");
+        return;
+      }
       setVddState(needsExit ? "exiting" : "off");
       if (!needsExit) return;
       vddCleanup = postWindowAction("vdd_exit", {}, true).then(result => {
@@ -1997,6 +2016,27 @@
       defaultVddPending = false;
       const transition = vddTransition = {};
       setVddState("entering");
+      if (usesInprocessVdd) {
+        transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), connectTimeout);
+        try {
+          let entry = null;
+          try { entry = await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          if (vddTransition !== transition) return;
+          const cards = queryDisplayCards(app);
+          const models = new Map((entry?.fromCache === true ? [] : entry?.apps ?? [])
+            .map(model => [String(model.id), model]));
+          const display = cards.find(card => card.id === "1000" || card.virtual)
+            || (models.has("1000") ? { id: "1000", label: "虚拟屏", virtual: true, off: false, el: null } : null);
+          if (!display || !canSwitch(app)) return failVirtualDisplay(app, transition, true);
+          const current = cachedDisplays[currentDisplayIdx];
+          previousPhysicalDisplayId = current && !current.virtual ? current.id : physicalDisplaysOf(cards)[0]?.id;
+          const nextCards = cards.some(c => c.id === display.id) ? cards : [...cards, display];
+          switchVddStream(app, nextCards, display);
+          return;
+        } catch (_) {
+          return failVirtualDisplay(app, transition);
+        }
+      }
       await new Promise(resolve => setTimeout(resolve, 350));
       if (vddTransition !== transition) return;
       transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), vddDiscoveryTimeout);
@@ -2230,7 +2270,33 @@
     (window.navigator?.mediaDevices || globalThis.navigator?.mediaDevices)?.addEventListener?.("devicechange", () => {
       if (!popover.hidden) void refreshMicDevices();
     });
+    function formatMicRefusal(raw) {
+      const text = String(raw || "").trim();
+      if (!text) return "";
+      if (/cannot be played into a mac host/i.test(text)) {
+        return "macOS 被控端暂不支持麦克风透传";
+      }
+      if (/virtual.*(mic|audio|cable)|no virtual/i.test(text)) {
+        return "被控端缺少虚拟声卡（如 VB-CABLE）";
+      }
+      if (/denied|permission|not allowed/i.test(text)) {
+        return "麦克风权限未授权";
+      }
+      return text;
+    }
+    const micDevRow = document.getElementById("hl-mic-dev-row");
     function refreshMicField(keepDraft = false) {
+      if (isRemoteMac) {
+        micChecked = false;
+        micField.indeterminate = false;
+        micField.checked = false;
+        micField.disabled = true;
+        if (micDevRow) micDevRow.hidden = true;
+        micLabel.textContent = "麦克风透传（macOS 暂不支持）";
+        return;
+      }
+      micField.disabled = false;
+      if (micDevRow) micDevRow.hidden = false;
       const state = inputPrefs.mic ? micCapture?.state ?? "waiting" : "off";
       const edited = keepDraft && !popover.hidden && micField.checked !== micChecked;
       micChecked = Boolean(inputPrefs.mic);
@@ -2250,7 +2316,7 @@
         })[state] || "麦克风透传";
     }
     function micUplink(app, view) {
-      return view?._mic ?? view?._micUplink ?? app?._micUplink;
+      return view?._mic ?? view?._micUplink ?? app?._micUplink ?? null;
     }
     function muteMic(mic) {
       if (!mic) return;
@@ -2272,11 +2338,11 @@
       }
     }
     async function syncMicCapture(app, view) {
-      if (!inputPrefs.mic || closingSent || view._standby) return;
+      if (isRemoteMac || !inputPrefs.mic || closingSent || view._standby) return;
       const mic = micUplink(app, view);
       // A pre-existing view started before mic opt-in cannot add an uplink until relaunch finishes.
       if (!mic && (view === preMicView || app?._relaunching || app?._standbyLaunching)) return;
-      if (micCapture?.view === view && micCapture.mic === mic) {
+      if (micCapture?.view === view && (micCapture.mic ?? null) === mic) {
         // Respect later mutes from Moonlight's own shortcut. Never re-open on every tick.
         if (micCapture.state !== "pending" && mic?.state && mic.state !== micCapture.observed) {
           setMicState(micCapture, mic.state);
@@ -2286,7 +2352,7 @@
       if (!mic) {
         const refusedWhy = micRefusedReasons.get(view) || view._micWhy || app?._lastMicWhy;
         const reason = refusedWhy
-          ? String(refusedWhy)
+          ? formatMicRefusal(refusedWhy)
           : (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)
             ? "当前窗口不支持麦克风采集"
             : "被控端缺少虚拟声卡（如 VB-CABLE）或未授权";
@@ -3500,7 +3566,7 @@
           pendingVddReexclude = false;
           if (privacyModeActive && !privacyChanging) {
             void setPrivacyCurtain(app, true);
-          } else if (!privacyModeActive) {
+          } else if (!privacyModeActive && !usesInprocessVdd) {
             void postWindowAction("exclude_physical").then(res => {
               if (res?.ok === true && res.physical_excluded === true) physicalExcludedActive = true;
             });
@@ -3537,12 +3603,12 @@
             clearTimeout(vddTransition.timeout);
             vddTransition = null;
             setVddState("active");
-            if (draftStreamSettings.remote_dpi_scale > 0) {
+            if (draftStreamSettings.remote_dpi_scale > 0 && !isRemoteMac) {
               void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
             }
             if (privacyModeActive && !privacyChanging) {
               void setPrivacyCurtain(app, true);
-            } else if (!privacyModeActive) {
+            } else if (!privacyModeActive && !usesInprocessVdd) {
               void postWindowAction("exclude_physical").then(res => {
                 if (res?.ok === true && res.physical_excluded === true) {
                   physicalExcludedActive = true;

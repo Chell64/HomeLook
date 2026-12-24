@@ -2752,6 +2752,79 @@ async function checkLanIceMacImeAndHdrHint() {
   await miniSim.elements.get("hl-mini-opacity").onclick();
   assert.deepEqual(opacityReqs, [0.85]);
   assert.equal(miniSim.elements.get("hl-mini-opacity").textContent, "85%");
+
+  // 11. Regression tests: missing mic uplink must toast ONCE and auto-hide (no null===undefined 250ms loop);
+  // macOS remote host disables mic cleanly, uses in-process CGVirtualDisplay without Windows vdd_enter,
+  // and EasyTier UDP route displays "直连 UDP".
+  const winNoMicStorage = new Map([["mw-hl-input", JSON.stringify({ mic: true })]]);
+  const winNoMic = setup({
+    state: "streaming",
+    storage: winNoMicStorage,
+    context: { controllerOs: "windows", remoteOs: "windows", route: { path: "direct", proto: "udp" } },
+  });
+  winNoMic.app._startStreamView({ _firstFrameRendered: true, _micWhy: "no virtual microphone installed" });
+  await winNoMic.runTo(500);
+  assert.equal(winNoMic.elements.get("hl-toast").hidden, false);
+  assert.match(winNoMic.elements.get("hl-toast").textContent, /虚拟声卡/);
+  assert.match(winNoMic.elements.get("hl-cap-status").textContent, /直连 UDP/);
+  // Toast must auto-hide after 2200ms rather than looping forever every 250ms tick.
+  await winNoMic.runTo(3500);
+  assert.equal(winNoMic.elements.get("hl-toast").hidden, true);
+
+  const macHostStorage = new Map([["mw-hl-input", JSON.stringify({ mic: true })]]);
+  const macVddCards = [
+    { id: "1", name: "Display 1", art: "host" },
+    { id: "1000", name: "MoonlightWeb Virtual Display", art: "host" },
+  ];
+  const macVddModels = [
+    { id: 1, device: { display: "builtin", os: "macos" } },
+    { id: 1000, device: { display: "virtual", key: "moonlightweb-virtual-display", os: "macos", owned: true } },
+  ];
+  const macActions = [];
+  const macHostSim = setup({
+    state: "streaming",
+    storage: macHostStorage,
+    appCards: macVddCards,
+    hostCards: macVddCards,
+    apps: macVddModels,
+    context: {
+      controllerOs: "windows",
+      remoteOs: "macos",
+      virtualDisplayReady: true,
+      route: { path: "direct", proto: "udp" },
+    },
+    onAction(req) {
+      macActions.push(req.action);
+      return { ok: true };
+    },
+  });
+  const macRelaunchedIds = [];
+  macHostSim.app.hostListView._refreshApps = async () => ({ apps: macVddModels });
+  macHostSim.app._relaunchTransport = function() {
+    macRelaunchedIds.push(this._lastStreamApp?.id);
+    this._startStreamView({ _firstFrameRendered: true });
+  };
+  macHostSim.app._startStreamView({ _firstFrameRendered: true, _micWhy: "a microphone cannot be played into a Mac host yet" });
+  await macHostSim.runTo(600);
+  // macOS host must never show mic error toast and must disable mic toggle in popover.
+  assert.equal(macHostSim.elements.get("hl-toast").hidden, true);
+  macHostSim.elements.get("hl-cap-host").onclick();
+  assert.equal(macHostSim.elements.get("hl-sp-mic").disabled, true);
+  assert.equal(macHostSim.elements.get("hl-sp-mic").checked, false);
+  assert.match(macHostSim.elements.get("hl-mic-state").textContent, /macOS 暂不支持/);
+  macHostSim.elements.get("hl-sp-cancel").onclick();
+  // Clicking VDD on macOS switches directly to id 1000 without calling Windows vdd_enter/vdd_exit.
+  await macHostSim.elements.get("hl-cap-vdd").onclick();
+  await macHostSim.runTo(1200);
+  assert.deepEqual(macRelaunchedIds, [1000]);
+  assert.ok(!macActions.some(a => a.startsWith("vdd_enter:") || a === "vdd_exit" || a === "exclude_physical"));
+  assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), true);
+  // Exiting VDD on macOS restores physical display 1 without calling Windows vdd_exit.
+  await macHostSim.elements.get("hl-cap-vdd").onclick();
+  await macHostSim.runTo(1800);
+  assert.deepEqual(macRelaunchedIds, [1000, 1]);
+  assert.ok(!macActions.some(a => a === "vdd_exit"));
+  assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), false);
 }
 
 let simulationCompleted = false;

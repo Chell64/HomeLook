@@ -1089,10 +1089,12 @@ impl HostManager {
         self.screen_recording_ok = caps.screen_recording_ok;
         self.accessibility_ok = caps.accessibility_ok;
         if !crate::vdd_client::is_supported() {
-            let vdd_changed = self.set_vdd_capabilities(
-                caps.virtual_display_supported,
-                Some(caps.virtual_display_installed),
-            );
+            let (supported, installed) = if crate::native_ui::is_macos_vdd_supported() {
+                (true, true)
+            } else {
+                (caps.virtual_display_supported, caps.virtual_display_installed)
+            };
+            let vdd_changed = self.set_vdd_capabilities(supported, Some(installed));
             return changed || vdd_changed;
         }
         changed
@@ -1155,6 +1157,15 @@ impl HostManager {
 
     async fn release_active_vdd_lease(&mut self) -> Result<(), String> {
         self.cancel_active_vdd_lease();
+        #[cfg(target_os = "macos")]
+        {
+            if self.vdd_pending_release.is_some() || crate::native_ui::macos_vdd_is_active() {
+                let _ = tokio::task::spawn_blocking(crate::native_ui::macos_vdd_exit).await;
+                self.vdd_pending_release = None;
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(lease_id) = self.vdd_pending_release.clone() {
             if crate::native_ui::is_physical_display_excluded() {
                 let restore_id = lease_id.clone();
@@ -1394,6 +1405,8 @@ impl HostManager {
 
     pub fn stop_children_sync(&mut self) {
         self.request_shutdown();
+        #[cfg(target_os = "macos")]
+        crate::native_ui::macos_vdd_exit();
         if !self.has_vdd_lease() && self.pending_disconnect.is_none() {
             crate::native_ui::clear_privacy_curtain_sync();
         }
@@ -5454,11 +5467,12 @@ async fn enter_vdd(
     width: u32,
     height: u32,
     refresh_hz: u32,
+    scale_percent: u32,
 ) -> Result<Value, String> {
     let (generation, owner_session) = {
         let mut mgr = state.lock().await;
         let owner_session = mgr.authorized_vdd_session(req_session)?.map(str::to_owned);
-        if !crate::vdd_client::is_supported() {
+        if !crate::vdd_client::is_supported() && !crate::native_ui::is_macos_vdd_supported() {
             return Err("当前系统不支持虚拟显示器服务".into());
         }
         if mgr.shutting_down || mgr.host_status != "ready" {
@@ -5467,7 +5481,42 @@ async fn enter_vdd(
         mgr.cancel_active_vdd_lease();
         (mgr.lifecycle_generation, owner_session)
     };
-    acquire_vdd_lease(state, generation, owner_session, width, height, refresh_hz).await
+    #[cfg(target_os = "macos")]
+    {
+        let layout = tokio::task::spawn_blocking(move || {
+            crate::native_ui::macos_vdd_enter(width, height, refresh_hz, scale_percent)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let mut mgr = state.lock().await;
+        if mgr.shutting_down || mgr.lifecycle_generation != generation {
+            let _ = tokio::task::spawn_blocking(crate::native_ui::macos_vdd_exit).await;
+            return Err("被控服务状态已更新".into());
+        }
+        let lease_id = hex::encode(rand::random::<[u8; 16]>());
+        mgr.vdd_lease_id = Some(lease_id.clone());
+        mgr.vdd_lease_owner_session = owner_session;
+        mgr.vdd_pending_release = None;
+        return Ok(json!({
+            "ok": true,
+            "virtual_active": true,
+            "hidpi": true,
+            "lease_id": lease_id,
+            "width": layout.base_width,
+            "height": layout.base_height,
+            "refresh_hz": layout.refresh_hz,
+            "scale_percent": layout.scale_percent,
+            "logical_width": layout.logical_width,
+            "logical_height": layout.logical_height,
+            "pixel_width": layout.pixel_width,
+            "pixel_height": layout.pixel_height,
+        }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = scale_percent;
+        acquire_vdd_lease(state, generation, owner_session, width, height, refresh_hz).await
+    }
 }
 
 fn append_vdd_diagnostic(base_dir: &Path, line: &str) {
@@ -5993,10 +6042,10 @@ async fn serve_host_action(
                 }
                 (false, privacy_action)
             }
-            HostAction::VddEnter { width, height, refresh_hz } => {
+            HostAction::VddEnter { width, height, refresh_hz, scale_percent } => {
                 mgr.last_remote_activity = Some(Instant::now());
                 drop(mgr);
-                return Ok(enter_vdd(state, req_session, width, height, refresh_hz)
+                return Ok(enter_vdd(state, req_session, width, height, refresh_hz, scale_percent)
                     .await
                     .unwrap_or_else(vdd_fallback));
             }
@@ -6935,11 +6984,15 @@ mod tests {
     fn vdd_actions_parse_and_sanitize_dimensions() {
         assert_eq!(
             parse_host_action("vdd_enter:3024x1898@120"),
-            Ok(HostAction::VddEnter { width: 3024, height: 1898, refresh_hz: 120 })
+            Ok(HostAction::VddEnter { width: 3024, height: 1898, refresh_hz: 120, scale_percent: 0 })
+        );
+        assert_eq!(
+            parse_host_action("vdd_enter:3840x2160@120s200"),
+            Ok(HostAction::VddEnter { width: 3840, height: 2160, refresh_hz: 120, scale_percent: 200 })
         );
         assert_eq!(
             parse_host_action("vdd_enter:1999x3001@12"),
-            Ok(HostAction::VddEnter { width: 1998, height: 2560, refresh_hz: 30 })
+            Ok(HostAction::VddEnter { width: 1998, height: 2560, refresh_hz: 30, scale_percent: 0 })
         );
         assert_eq!(parse_host_action("vdd_exit"), Ok(HostAction::VddExit));
     }
@@ -7252,7 +7305,7 @@ mod tests {
         mgr.vdd_heartbeat_cancel = Some(cancel);
         let state = Arc::new(Mutex::new(mgr));
 
-        let response = enter_vdd(&state, Some("caller"), 1920, 1080, 60)
+        let response = enter_vdd(&state, Some("caller"), 1920, 1080, 60, 0)
             .await
             .unwrap_or_else(vdd_fallback);
         assert_eq!(

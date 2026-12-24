@@ -44,7 +44,7 @@
   }
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
-  const usesInprocessVdd = isRemoteMac;
+  const usesInprocessVdd = false;
   function streamInputs({ mic, gamepad } = inputPrefs) {
     const effectiveMic = isRemoteMac ? false : mic;
     return {
@@ -146,7 +146,7 @@
     return splitOpen;
   }
 
-  const vddNamePattern = /mtt1337|vdd\s+by\s+mtt|moonlightweb\s+virtual|mttvdd/i;
+  const vddNamePattern = /mtt1337|vdd\s+by\s+mtt|moonlightweb\s+virtual|homelook\s+virtual|mttvdd/i;
 
   function displayNameText(model, name) {
     return [name, model?.displayName, model?.name, model?.device?.model, model?.device?.key]
@@ -162,6 +162,7 @@
       || model?.device?.display === "virtual"
       || model?.device?.virtual === true
       || model?.device?.key === "moonlightweb-virtual-display"
+      || model?.device?.key === "18508-1-1"
       || vddNamePattern.test(text)
       || /idddesk|iddesk|iddsample|iddcx|parsecvda|amyuni|gameviewer|virtual[\s_-]*(desktop|display|monitor|screen|adapter|driver)|虚拟(?:桌面|显示器|屏幕|屏)|串流专属/i.test(text);
   }
@@ -199,12 +200,12 @@
 
   function isMttVirtualDisplay(app, card, model = findAppModel(app, card?.id)) {
     if (!card?.virtual) return false;
+    if (isRemoteMac) {
+      if (card.id === "1000") return false;
+      return model?.device?.key === "18508-1-1"
+        || /homelook\s+virtual/i.test(displayNameText(model, card.label));
+    }
     if (card.id === "1000") {
-      if (usesInprocessVdd) {
-        return model?.device?.key === "moonlightweb-virtual-display"
-          || model?.device?.display === "virtual"
-          || model?.device?.os === "macos";
-      }
       // MoonlightWeb 0.5+ maps Root\MttVDD exclusively to id 1000 ("moonlightweb-virtual-display")
       // and populates device.gpu only while MTT1337 is actually active on a GPU.
       return Boolean(
@@ -801,7 +802,7 @@
     const micDevField = document.getElementById("hl-sp-mic-dev");
     const padField = document.getElementById("hl-sp-gamepad");
     const dpiFieldWrap = document.getElementById("hl-sp-dpi-field");
-    if (dpiFieldWrap && (ctx.remoteOs === "macos" || isSplitWindow)) dpiFieldWrap.hidden = true;
+    if (dpiFieldWrap && isSplitWindow) dpiFieldWrap.hidden = true;
     const applyButton = document.getElementById("hl-sp-apply");
     popover.onkeydown = popover.onkeyup = keys.onkeydown = keys.onkeyup = clipPopover.onkeydown = clipPopover.onkeyup = event => {
       event.stopPropagation();
@@ -1404,7 +1405,11 @@
       if (!applyButton.disabled) closePopover();
     };
     async function applyRemoteDpiScale(percent, silent = false) {
-      if (isSplitWindow || ctx.remoteOs === "macos" || closingSent) return true;
+      if (isSplitWindow || closingSent) return true;
+      if (isRemoteMac && vddState !== "active") {
+        if (!silent && percent > 0) showToast("已保存缩放偏好，开启虚拟屏后生效");
+        return true;
+      }
       const res = await postWindowAction("set_dpi_scale", { percent: clampDpiScale(percent) });
       if (res?.ok === true) return true;
       if (!silent) showToast(res?.error || "设置远程系统缩放失败");
@@ -1440,7 +1445,7 @@
       const scaleModeChanged = nextSettings.scale_mode !== displayScale;
       const scalePctChanged = nextSettings.scale_percent !== displayScalePercent;
       const scaleChanged = scaleModeChanged || scalePctChanged;
-      const dpiChanged = !isSplitWindow && ctx.remoteOs !== "macos"
+      const dpiChanged = !isSplitWindow
         && nextSettings.remote_dpi_scale !== draftStreamSettings.remote_dpi_scale;
       if (!coreChanged && !scaleChanged && !dpiChanged && !micChanged && !micDevChanged && !padChanged) return closePopover();
       const app = window.__HOMELOOK_APP__;
@@ -1506,13 +1511,14 @@
         const modeChanged = !activeVddMode
           || activeVddMode.width !== nextVddMode.width
           || activeVddMode.height !== nextVddMode.height
-          || activeVddMode.fps !== nextVddMode.fps;
+          || activeVddMode.fps !== nextVddMode.fps
+          || (isRemoteMac && activeVddMode.scale !== nextVddMode.scale);
         if (modeChanged) {
-          const vddRes = await postWindowAction(`vdd_enter:${nextVddMode.width}x${nextVddMode.height}@${nextVddMode.fps}`);
+          const vddRes = await postWindowAction(formatVddEnterAction(nextVddMode));
           if (vddRes?.ok === true) {
             activeVddMode = nextVddMode;
-            pendingVddReexclude = true;
-            if (draftStreamSettings.remote_dpi_scale > 0) pendingDpiReapply = true;
+            pendingVddReexclude = !isRemoteMac;
+            if (!isRemoteMac && draftStreamSettings.remote_dpi_scale > 0) pendingDpiReapply = true;
             try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
           }
         }
@@ -2135,28 +2141,47 @@
       const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
       const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
       const res = draftStreamSettings.resolution;
+      let width, height;
       if (res === "custom") {
-        return {
-          width: clampCustomWidth(draftStreamSettings.custom_width),
-          height: clampCustomHeight(draftStreamSettings.custom_height),
-          fps,
-        };
-      }
-      if (res === "1080p") return { width: 1920, height: 1080, fps };
-      if (res === "1440p") return { width: 2560, height: 1440, fps };
-      if (res === "2160p") return { width: 3840, height: 2160, fps };
-      const ratio = window.devicePixelRatio || 1;
-      const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
-      let width = evenClamped(window.innerWidth, 1280, 3840);
-      let height = evenClamped(window.innerHeight, 720, 2400);
-      if (draftStreamSettings.performance_mode === "latency") {
-        const capH = fps >= 100 ? 1080 : 1200;
-        if (height > capH) {
-          width = Math.max(640, Math.round((width * capH) / height) & ~1);
-          height = capH & ~1;
+        width = clampCustomWidth(draftStreamSettings.custom_width);
+        height = clampCustomHeight(draftStreamSettings.custom_height);
+      } else if (res === "1080p") {
+        width = 1920; height = 1080;
+      } else if (res === "1440p") {
+        width = 2560; height = 1440;
+      } else if (res === "2160p") {
+        width = 3840; height = 2160;
+      } else {
+        const ratio = window.devicePixelRatio || 1;
+        const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
+        width = evenClamped(window.innerWidth, 1280, 3840);
+        height = evenClamped(window.innerHeight, 720, 2400);
+        if (draftStreamSettings.performance_mode === "latency") {
+          const capH = fps >= 100 ? 1080 : 1200;
+          if (height > capH) {
+            width = Math.max(640, Math.round((width * capH) / height) & ~1);
+            height = capH & ~1;
+          }
         }
       }
-      return { width, height, fps };
+      let scale = clampDpiScale(draftStreamSettings.remote_dpi_scale);
+      if (isRemoteMac && scale === 0) {
+        const dpr = window.devicePixelRatio || 1;
+        if (dpr >= 1.15) {
+          scale = clampDpiScale(Math.round(dpr * 100));
+        } else if (width >= 3200) {
+          scale = 200;
+        } else if (width >= 2400) {
+          scale = 150;
+        } else {
+          scale = 100;
+        }
+      }
+      return { width, height, fps, scale };
+    }
+    function formatVddEnterAction(mode) {
+      const base = `vdd_enter:${mode.width}x${mode.height}@${mode.fps}`;
+      return isRemoteMac && mode.scale > 0 ? `${base}s${mode.scale}` : base;
     }
 
     async function enterVirtualDisplay(app) {
@@ -2188,12 +2213,12 @@
       await new Promise(resolve => setTimeout(resolve, 350));
       if (vddTransition !== transition) return;
       transition.timeout = setTimeout(() => failVirtualDisplay(app, transition), vddDiscoveryTimeout);
-      const { width, height, fps } = computeVddTargetMode(app);
+      const targetMode = computeVddTargetMode(app);
       try {
         transition.requested = true;
-        const result = await postWindowAction(`vdd_enter:${width}x${height}@${fps}`);
+        const result = await postWindowAction(formatVddEnterAction(targetMode));
         if (result?.ok !== true) return failVirtualDisplay(app, transition, result?.ok === false);
-        activeVddMode = { width, height, fps };
+        activeVddMode = targetMode;
         while (vddTransition === transition) {
           const entry = await app.hostListView?._refreshApps?.(nativeHostUuid);
           if (vddTransition !== transition) return;
@@ -3772,7 +3797,7 @@
             }
             if (privacyModeActive && !privacyChanging) {
               void setPrivacyCurtain(app, true);
-            } else if (!privacyModeActive && !usesInprocessVdd) {
+            } else if (!privacyModeActive && !usesInprocessVdd && !isRemoteMac) {
               void postWindowAction("exclude_physical").then(res => {
                 if (res?.ok === true && res.physical_excluded === true) {
                   physicalExcludedActive = true;

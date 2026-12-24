@@ -2788,7 +2788,10 @@ async function checkLanIceMacImeAndHdrHint() {
     { id: 1, device: { display: "builtin", os: "macos" } },
     { id: 1000, device: { display: "virtual", key: "moonlightweb-virtual-display", os: "macos", owned: true } },
   ];
+  const macHiDpiCard = { id: "3", name: "Display 3", art: "host" };
+  const macHiDpiModel = { id: 3, device: { display: "external", key: "18508-1-1", model: "HomeLook Virtual Display", os: "macos" } };
   const macActions = [];
+  let macVddCreated = false;
   const macHostSim = setup({
     state: "streaming",
     storage: macHostStorage,
@@ -2803,35 +2806,62 @@ async function checkLanIceMacImeAndHdrHint() {
     },
     onAction(req) {
       macActions.push(req.action);
+      if (req.action.startsWith("vdd_enter:")) {
+        macVddCreated = true;
+        return { ok: true, virtual_active: true, hidpi: true };
+      }
+      if (req.action === "vdd_exit") {
+        macVddCreated = false;
+        return { ok: true, virtual_active: false };
+      }
+      if (req.action === "set_dpi_scale") {
+        return { ok: true, dpi_scale: req.percent };
+      }
       return { ok: true };
     },
   });
+  macHostSim.window.innerWidth = 1920;
+  macHostSim.window.innerHeight = 1080;
+  macHostSim.window.devicePixelRatio = 2;
   const macRelaunchedIds = [];
-  macHostSim.app.hostListView._refreshApps = async () => ({ apps: macVddModels });
+  macHostSim.app._selectedHost = { uuid: "moonlightweb-native-host" };
+  macHostSim.app._lastStreamingSettings = { stream_fps: 120 };
+  macHostSim.app.hostListView._refreshApps = async () => {
+    const list = macVddCreated ? [...macVddModels, macHiDpiModel] : macVddModels;
+    macHostSim.app.hostListView.appsByHost["moonlightweb-native-host"] = { apps: list };
+    return { apps: list };
+  };
   macHostSim.app._relaunchTransport = function() {
     macRelaunchedIds.push(this._lastStreamApp?.id);
     this._startStreamView({ _firstFrameRendered: true });
   };
   macHostSim.app._startStreamView({ _firstFrameRendered: true, _micWhy: "a microphone cannot be played into a Mac host yet" });
   await macHostSim.runTo(600);
-  // macOS host must never show mic error toast and must disable mic toggle in popover.
+  // macOS host must never show mic error toast, disables mic toggle, and exposes HiDPI remote scale.
   assert.equal(macHostSim.elements.get("hl-toast").hidden, true);
   macHostSim.elements.get("hl-cap-host").onclick();
   assert.equal(macHostSim.elements.get("hl-sp-mic").disabled, true);
   assert.equal(macHostSim.elements.get("hl-sp-mic").checked, false);
+  assert.equal(macHostSim.elements.get("hl-sp-dpi-field").hidden, false);
   assert.match(macHostSim.elements.get("hl-mic-state").textContent, /macOS 暂不支持/);
   macHostSim.elements.get("hl-sp-cancel").onclick();
-  // Clicking VDD on macOS switches directly to id 1000 without calling Windows vdd_enter/vdd_exit.
-  await macHostSim.elements.get("hl-cap-vdd").onclick();
-  await macHostSim.runTo(1200);
-  assert.deepEqual(macRelaunchedIds, [1000]);
-  assert.ok(!macActions.some(a => a.startsWith("vdd_enter:") || a === "vdd_exit" || a === "exclude_physical"));
-  assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), true);
-  // Exiting VDD on macOS restores physical display 1 without calling Windows vdd_exit.
-  await macHostSim.elements.get("hl-cap-vdd").onclick();
+  // Clicking VDD on macOS calls HiDPI vdd_enter with controller DPR (3840x2160@120s200) and switches to 18508-1-1 (id 3), NOT 1x id 1000.
+  void macHostSim.elements.get("hl-cap-vdd").onclick();
   await macHostSim.runTo(1800);
-  assert.deepEqual(macRelaunchedIds, [1000, 1]);
-  assert.ok(!macActions.some(a => a === "vdd_exit"));
+  assert.ok(macActions.includes("vdd_enter:3840x2160@120s200"), `expected HiDPI vdd_enter, got ${macActions}`);
+  assert.deepEqual(macRelaunchedIds, [3]);
+  assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), true);
+  // Changing remote DPI scale to 150% while macOS HiDPI VDD is active calls set_dpi_scale live without reconnecting.
+  macHostSim.elements.get("hl-cap-host").onclick();
+  macHostSim.elements.get("hl-sp-dpi").value = "150";
+  await macHostSim.elements.get("hl-sp-apply").onclick();
+  assert.ok(macActions.includes("set_dpi_scale"));
+  assert.deepEqual(macRelaunchedIds, [3]);
+  // Exiting VDD on macOS restores physical display 1 and sends vdd_exit.
+  await macHostSim.elements.get("hl-cap-vdd").onclick();
+  await macHostSim.runTo(2400);
+  assert.deepEqual(macRelaunchedIds, [3, 1]);
+  assert.ok(macActions.includes("vdd_exit"));
   assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), false);
 
   // 12. macOS lock-screen remote unlock: initial locked state acknowledges first_frame immediately,

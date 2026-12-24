@@ -2370,16 +2370,27 @@ async fn handle_window_control_action(
 }
 
 fn valid_vdd_enter_action(action: &str) -> bool {
-    let Some((size, fps)) = action.strip_prefix("vdd_enter:").and_then(|mode| mode.split_once('@')) else {
+    let Some((size, rate_and_scale)) = action.strip_prefix("vdd_enter:").and_then(|mode| mode.split_once('@')) else {
         return false;
     };
     let Some((width, height)) = size.split_once('x') else { return false };
+    let (fps, scale_ok) = match rate_and_scale.split_once('s') {
+        Some((fps, scale)) => {
+            let ok = scale.bytes().all(|byte| byte.is_ascii_digit())
+                && scale.parse::<u32>().is_ok_and(crate::protocol::is_valid_remote_dpi_scale);
+            (fps, ok)
+        }
+        None => (rate_and_scale, true),
+    };
     let in_range = |value: &str, min: u32, max: u32, even: bool| -> bool {
         value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|value| {
             (min..=max).contains(&value) && (!even || value % 2 == 0)
         })
     };
-    in_range(width, 640, 4096, true) && in_range(height, 480, 2560, true) && in_range(fps, 30, 240, false)
+    scale_ok
+        && in_range(width, 640, 4096, true)
+        && in_range(height, 480, 2560, true)
+        && in_range(fps, 30, 240, false)
 }
 
 #[cfg(windows)]
@@ -2898,6 +2909,9 @@ mod tests {
         for rate in [29, 30, 120, 144, 240, 241] {
             assert_eq!(valid_vdd_enter_action(&format!("vdd_enter:1920x1080@{rate}")), (30..=240).contains(&rate));
         }
+        assert!(valid_vdd_enter_action("vdd_enter:3840x2160@120s200"));
+        assert!(valid_vdd_enter_action("vdd_enter:2560x1440@120s150"));
+        assert!(!valid_vdd_enter_action("vdd_enter:2560x1440@120s133"));
     }
 
     #[test]

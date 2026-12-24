@@ -214,7 +214,7 @@ pub(crate) enum HostAction {
     SessionEndGen(Option<u64>),
     PrivacyStatus,
     Privacy(PrivacyAction),
-    VddEnter { width: u32, height: u32, refresh_hz: u32 },
+    VddEnter { width: u32, height: u32, refresh_hz: u32, scale_percent: u32 },
     VddExit,
     VddExcludePhysical,
     VddRestorePhysical,
@@ -266,12 +266,22 @@ pub(crate) fn parse_host_action(action: &str) -> Result<HostAction, &'static str
             Ok(Privacy(PrivacyAction::Exclude(generation(value)?)))
         }
         ("vdd_enter", Some(mode)) => {
-            let (dimensions, refresh_hz) = mode.split_once('@').ok_or(BAD_REQUEST)?;
+            let (dimensions, rate_and_scale) = mode.split_once('@').ok_or(BAD_REQUEST)?;
             let (width, height) = dimensions.split_once('x').ok_or(BAD_REQUEST)?;
+            let (refresh_hz, scale_percent) = match rate_and_scale.split_once('s') {
+                Some((fps, scale)) => {
+                    let scale = decimal::<u32>(scale)?;
+                    if !is_valid_remote_dpi_scale(scale) {
+                        return Err(BAD_REQUEST);
+                    }
+                    (fps, scale)
+                }
+                None => (rate_and_scale, 0),
+            };
             let (width, height, refresh_hz) = crate::vdd_protocol::sanitize_dimensions(
                 decimal(width)?, decimal(height)?, decimal(refresh_hz)?,
             );
-            Ok(HostAction::VddEnter { width, height, refresh_hz })
+            Ok(HostAction::VddEnter { width, height, refresh_hz, scale_percent })
         }
         ("vdd_exit", None) => Ok(HostAction::VddExit),
         ("exclude_physical", None) => Ok(HostAction::VddExcludePhysical),

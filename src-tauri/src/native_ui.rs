@@ -168,17 +168,126 @@ pub(crate) fn compute_dpi_scale_rel(target_percent: u32, min_rel: i32, max_rel: 
     (desired_rel, DPI_SCALE_STEPS[applied_idx])
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacVirtualDisplayLayout {
+    pub base_width: u32,
+    pub base_height: u32,
+    pub refresh_hz: u32,
+    pub scale_percent: u32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn compute_macos_hidpi_layout(
+    base_width: u32,
+    base_height: u32,
+    refresh_hz: u32,
+    scale_percent: u32,
+) -> MacVirtualDisplayLayout {
+    let base_w = base_width.clamp(640, 4096) & !1;
+    let base_h = base_height.clamp(480, 2560) & !1;
+    let hz = refresh_hz.clamp(30, 240);
+    let effective_scale = if scale_percent == 0 {
+        if base_w >= 3200 {
+            200
+        } else if base_w >= 2400 {
+            150
+        } else {
+            100
+        }
+    } else {
+        crate::protocol::sanitize_remote_dpi_scale(scale_percent).clamp(100, 300)
+    };
+    // Apple Silicon CGVirtualDisplay HiDPI 2x safe ceiling: 3072x1728 logical -> 6144x3456 px.
+    let max_logical_w = 3072u32;
+    let max_logical_h = 1728u32;
+    let mut lw = ((base_w as f64 * 100.0) / effective_scale as f64).round() as u32;
+    let mut lh = ((base_h as f64 * 100.0) / effective_scale as f64).round() as u32;
+    if lw > max_logical_w || lh > max_logical_h {
+        let ratio = (max_logical_w as f64 / lw.max(1) as f64)
+            .min(max_logical_h as f64 / lh.max(1) as f64);
+        lw = ((lw as f64 * ratio).round() as u32).max(640);
+        lh = ((lh as f64 * ratio).round() as u32).max(480);
+    }
+    lw = ((lw.clamp(640, max_logical_w)) + 1) & !1;
+    if lw > max_logical_w {
+        lw = max_logical_w & !1;
+    }
+    lh = ((lh.clamp(480, max_logical_h)) + 1) & !1;
+    if lh > max_logical_h {
+        lh = max_logical_h & !1;
+    }
+    MacVirtualDisplayLayout {
+        base_width: base_w,
+        base_height: base_h,
+        refresh_hz: hz,
+        scale_percent: effective_scale,
+        logical_width: lw,
+        logical_height: lh,
+        pixel_width: lw * 2,
+        pixel_height: lh * 2,
+    }
+}
+
+pub fn is_macos_vdd_supported() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_vdd_enter(
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    scale_percent: u32,
+) -> Result<MacVirtualDisplayLayout, String> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::vdisplay::enter(width, height, refresh_hz, scale_percent)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, refresh_hz, scale_percent);
+        Err("仅 macOS 支持 CGVirtualDisplay HiDPI 虚拟屏".to_string())
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_vdd_exit() {
+    #[cfg(target_os = "macos")]
+    platform::vdisplay::destroy();
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_vdd_is_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        platform::vdisplay::is_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn set_remote_dpi_scale(percent: u32) -> Result<u32, String> {
     #[cfg(windows)]
     {
         platform::set_remote_dpi_scale(percent)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        platform::vdisplay::set_dpi_scale(percent)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if percent == 0 {
             return Ok(0);
         }
-        Err("仅 Windows 被控端支持远程系统 DPI 缩放".to_string())
+        Err("当前系统暂不支持远程系统 DPI 缩放".to_string())
     }
 }
 
@@ -357,7 +466,25 @@ fn startup_removes_only_the_legacy_display_backup() {
     std::fs::remove_dir(dir).unwrap();
 }
 
-pub fn clear_privacy_curtain_sync() {
+    #[cfg(test)]
+    #[test]
+    fn macos_hidpi_layout_computes_retina_modes_and_caps_gpu_bounds() {
+        let k4_auto = compute_macos_hidpi_layout(3840, 2160, 120, 0);
+        assert_eq!((k4_auto.scale_percent, k4_auto.logical_width, k4_auto.logical_height, k4_auto.pixel_width, k4_auto.pixel_height),
+            (200, 1920, 1080, 3840, 2160));
+        let k2_auto = compute_macos_hidpi_layout(2560, 1440, 120, 0);
+        assert_eq!((k2_auto.scale_percent, k2_auto.logical_width, k2_auto.logical_height, k2_auto.pixel_width, k2_auto.pixel_height),
+            (150, 1708, 960, 3416, 1920));
+        let k2_200 = compute_macos_hidpi_layout(2560, 1440, 120, 200);
+        assert_eq!((k2_200.logical_width, k2_200.logical_height, k2_200.pixel_width, k2_200.pixel_height),
+            (1280, 720, 2560, 1440));
+        let k4_100 = compute_macos_hidpi_layout(3840, 2160, 60, 100);
+        assert!(k4_100.pixel_width <= 6144 && k4_100.pixel_height <= 3456);
+        assert_eq!(k4_100.pixel_width % 2, 0);
+        assert_eq!(k4_100.pixel_height % 2, 0);
+    }
+
+    pub fn clear_privacy_curtain_sync() {
     #[cfg(any(windows, target_os = "macos"))]
     platform::clear_curtain_sync();
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -3875,6 +4002,242 @@ mod platform {
                 "密码已验证，但未能触发锁屏解锁（请确认 Mac 端已授予 HomeLook 辅助功能权限）"
                     .into(),
             )
+        }
+    }
+
+    pub(super) mod vdisplay {
+        use super::super::{compute_macos_hidpi_layout, MacVirtualDisplayLayout};
+        use super::{objc_getClass, objc_msgSend, sel_registerName, string, Id, ObjcBool, Sel};
+        use std::ffi::{c_char, c_void};
+        use std::ptr::null_mut;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Size {
+            width: f64,
+            height: f64,
+        }
+
+        // 0x484C = "HL" ("HomeLook"). MoonlightWeb reports this as device.key = "18508-1-1".
+        const HOMELOOK_VENDOR_ID: u32 = 0x484C;
+        const HOMELOOK_PRODUCT_ID: u32 = 0x0001;
+        const HOMELOOK_SERIAL_NUM: u32 = 0x0001;
+        const MAX_PIXELS_WIDE: u32 = 6144;
+        const MAX_PIXELS_HIGH: u32 = 3456;
+        const CG_CONFIGURE_FOR_SESSION: u32 = 1;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+            fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
+            fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+            fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+        }
+
+        extern "C" {
+            fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+            fn dispatch_release(object: *mut c_void);
+        }
+
+        macro_rules! send {
+            ($object:expr, $selector:literal $(, $arg:expr => $ty:ty)* ; $ret:ty) => {{
+                let f: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                f($object, sel_registerName($selector.as_ptr()) $(, $arg)*)
+            }};
+        }
+
+        struct ActiveMacVdd {
+            display_ptr: usize,
+            queue_ptr: usize,
+            display_id: u32,
+            layout: MacVirtualDisplayLayout,
+        }
+
+        static VDD_STATE: Mutex<Option<ActiveMacVdd>> = Mutex::new(None);
+
+        unsafe fn apply_hidpi_mode(display: Id, layout: MacVirtualDisplayLayout) -> bool {
+            let settings_cls = objc_getClass(c"CGVirtualDisplaySettings".as_ptr());
+            let mode_cls = objc_getClass(c"CGVirtualDisplayMode".as_ptr());
+            let array_cls = objc_getClass(c"NSArray".as_ptr());
+            if settings_cls.is_null() || mode_cls.is_null() || array_cls.is_null() {
+                return false;
+            }
+            let mode_alloc = send!(mode_cls, c"alloc"; Id);
+            let mode = send!(
+                mode_alloc,
+                c"initWithWidth:height:refreshRate:",
+                layout.logical_width => u32,
+                layout.logical_height => u32,
+                layout.refresh_hz as f64 => f64;
+                Id
+            );
+            if mode.is_null() {
+                return false;
+            }
+            let mode_ptr = mode;
+            let modes = send!(
+                array_cls,
+                c"arrayWithObjects:count:",
+                (&mode_ptr as *const Id) => *const Id,
+                1usize => usize;
+                Id
+            );
+            let settings_alloc = send!(settings_cls, c"alloc"; Id);
+            let settings = send!(settings_alloc, c"init"; Id);
+            if settings.is_null() || modes.is_null() {
+                send!(mode, c"release"; ());
+                if !settings.is_null() {
+                    send!(settings, c"release"; ());
+                }
+                return false;
+            }
+            send!(settings, c"setHiDPI:", 1u32 => u32; ());
+            send!(settings, c"setModes:", modes => Id; ());
+            let ok = send!(display, c"applySettings:", settings => Id; ObjcBool) != false as ObjcBool;
+            send!(settings, c"release"; ());
+            send!(mode, c"release"; ());
+            ok
+        }
+
+        unsafe fn promote_to_main_display(display_id: u32) {
+            let mut cfg: *mut c_void = null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                return;
+            }
+            if CGConfigureDisplayOrigin(cfg, display_id, 0, 0) == 0 {
+                let _ = CGCompleteDisplayConfiguration(cfg, CG_CONFIGURE_FOR_SESSION);
+            } else {
+                let _ = CGCancelDisplayConfiguration(cfg);
+            }
+        }
+
+        pub(crate) fn is_active() -> bool {
+            VDD_STATE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+        }
+
+        pub(crate) fn enter(
+            width: u32,
+            height: u32,
+            refresh_hz: u32,
+            scale_percent: u32,
+        ) -> Result<MacVirtualDisplayLayout, String> {
+            let layout = compute_macos_hidpi_layout(width, height, refresh_hz, scale_percent);
+            let mut guard = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(active) = guard.as_mut() {
+                let ok = unsafe { apply_hidpi_mode(active.display_ptr as Id, layout) };
+                if !ok {
+                    return Err("更新 macOS HiDPI 虚拟屏参数失败".to_string());
+                }
+                active.layout = layout;
+                let did = active.display_id;
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(120));
+                unsafe { promote_to_main_display(did) };
+                return Ok(layout);
+            }
+
+            unsafe {
+                let desc_cls = objc_getClass(c"CGVirtualDisplayDescriptor".as_ptr());
+                let disp_cls = objc_getClass(c"CGVirtualDisplay".as_ptr());
+                if desc_cls.is_null() || disp_cls.is_null() {
+                    return Err("当前 macOS 版本不支持 CGVirtualDisplay".to_string());
+                }
+                let queue = dispatch_queue_create(c"io.homelook.vdd".as_ptr(), std::ptr::null());
+                if queue.is_null() {
+                    return Err("创建 macOS 虚拟屏调度队列失败".to_string());
+                }
+                let desc_alloc = send!(desc_cls, c"alloc"; Id);
+                let desc = send!(desc_alloc, c"init"; Id);
+                if desc.is_null() {
+                    dispatch_release(queue);
+                    return Err("初始化 macOS 虚拟屏描述符失败".to_string());
+                }
+                let width_mm = 597.0_f64;
+                let height_mm =
+                    (width_mm * (layout.base_height as f64 / layout.base_width.max(1) as f64))
+                        .clamp(200.0, 600.0);
+                let name = string(c"HomeLook Virtual Display");
+                send!(desc, c"setVendorID:", HOMELOOK_VENDOR_ID => u32; ());
+                send!(desc, c"setProductID:", HOMELOOK_PRODUCT_ID => u32; ());
+                send!(desc, c"setSerialNum:", HOMELOOK_SERIAL_NUM => u32; ());
+                send!(desc, c"setName:", name => Id; ());
+                send!(desc, c"setMaxPixelsWide:", MAX_PIXELS_WIDE => u32; ());
+                send!(desc, c"setMaxPixelsHigh:", MAX_PIXELS_HIGH => u32; ());
+                send!(
+                    desc,
+                    c"setSizeInMillimeters:",
+                    Size { width: width_mm, height: height_mm } => Size;
+                    ()
+                );
+                send!(desc, c"setQueue:", queue => *mut c_void; ());
+
+                let disp_alloc = send!(disp_cls, c"alloc"; Id);
+                let display = send!(disp_alloc, c"initWithDescriptor:", desc => Id; Id);
+                send!(desc, c"release"; ());
+                if display.is_null() {
+                    dispatch_release(queue);
+                    return Err("创建 macOS HiDPI 虚拟屏失败".to_string());
+                }
+                let applied = apply_hidpi_mode(display, layout);
+                let display_id = send!(display, c"displayID"; u32);
+                if !applied || display_id == 0 {
+                    send!(display, c"release"; ());
+                    dispatch_release(queue);
+                    return Err("应用 macOS HiDPI 虚拟屏模式失败".to_string());
+                }
+                *guard = Some(ActiveMacVdd {
+                    display_ptr: display as usize,
+                    queue_ptr: queue as usize,
+                    display_id,
+                    layout,
+                });
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(200));
+                promote_to_main_display(display_id);
+                Ok(layout)
+            }
+        }
+
+        pub(crate) fn set_dpi_scale(percent: u32) -> Result<u32, String> {
+            let mut guard = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(active) = guard.as_mut() else {
+                if percent == 0 {
+                    return Ok(0);
+                }
+                return Err("请先开启虚拟屏后再调整 macOS HiDPI 缩放".to_string());
+            };
+            let next_layout = compute_macos_hidpi_layout(
+                active.layout.base_width,
+                active.layout.base_height,
+                active.layout.refresh_hz,
+                percent,
+            );
+            let ok = unsafe { apply_hidpi_mode(active.display_ptr as Id, next_layout) };
+            if !ok {
+                return Err("切换 macOS HiDPI 缩放比例失败".to_string());
+            }
+            active.layout = next_layout;
+            Ok(next_layout.scale_percent)
+        }
+
+        pub(crate) fn destroy() {
+            let active = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(active) = active {
+                unsafe {
+                    if active.display_ptr != 0 {
+                        send!(active.display_ptr as Id, c"release"; ());
+                    }
+                    if active.queue_ptr != 0 {
+                        dispatch_release(active.queue_ptr as *mut c_void);
+                    }
+                }
+            }
         }
     }
 }

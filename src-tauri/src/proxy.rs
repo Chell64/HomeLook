@@ -2718,7 +2718,7 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
             )
             .replace(
                 "            } else if (this._codecAuto) {\n                // The browser is asked about its AV1 only where the answer counts.\n                const av1 = hevcFailedHere()\n                    ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n                    : {};\n                streamingSettings.video_codec = autoLaunchCodec(\n                    host.serverCodecModeSupport || 0,\n                    undefined,\n                    undefined,\n                    undefined,\n                    av1,\n                );",
-                "            } else if (this._codecAuto) {\n                if (window.__HOMELOOK_PROXY__ && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                    const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                    streamingSettings.video_codec = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, hw, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: hevcFailedHere(),\n                        av1Failed: av1FailedHere(),\n                    });\n                } else {\n                    // The browser is asked about its AV1 only where the answer counts.\n                    const av1 = hevcFailedHere()\n                        ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n                        : {};\n                    streamingSettings.video_codec = autoLaunchCodec(\n                        host.serverCodecModeSupport || 0,\n                        undefined,\n                        undefined,\n                        undefined,\n                        av1,\n                    );\n                }\n            } else if (window.__HOMELOOK_PROXY__ && streamingSettings.video_codec === 'av1' && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                if (!hw.av1) {\n                    const fallback = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, { ...hw, av1: false, av1_10bit: false }, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: hevcFailedHere(),\n                        av1Failed: true,\n                    });\n                    streamingSettings.video_codec = fallback;\n                    window.__HOMELOOK_ON_DOWNGRADE__?.(['本机不支持 AV1 硬件解码，已自动切换至 ' + (fallback === 'hevc' ? 'HEVC' : 'H.264') + ' 硬解']);\n                }",
+                "            } else if (this._codecAuto) {\n                if (window.__HOMELOOK_PROXY__ && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                    const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                    streamingSettings.video_codec = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, hw, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: typeof hevcFailedHere === 'function' && hevcFailedHere(),\n                        av1Failed: typeof av1FailedHere === 'function' && av1FailedHere(),\n                    });\n                } else {\n                    // The browser is asked about its AV1 only where the answer counts.\n                    const av1 = hevcFailedHere()\n                        ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n                        : {};\n                    streamingSettings.video_codec = autoLaunchCodec(\n                        host.serverCodecModeSupport || 0,\n                        undefined,\n                        undefined,\n                        undefined,\n                        av1,\n                    );\n                }\n            } else if (window.__HOMELOOK_PROXY__ && streamingSettings.video_codec === 'av1' && typeof window.__HOMELOOK_PROBE_HW_CODECS__ === 'function' && typeof window.__HOMELOOK_PICK_AUTO_CODEC__ === 'function') {\n                const hw = await window.__HOMELOOK_PROBE_HW_CODECS__();\n                if (!hw.av1) {\n                    const fallback = window.__HOMELOOK_PICK_AUTO_CODEC__(host.serverCodecModeSupport || 0, { ...hw, av1: false, av1_10bit: false }, {\n                        hdr: streamingSettings.hdr_enabled === true,\n                        chroma444: streamingSettings.chroma_444_enabled === true,\n                        hevcFailed: typeof hevcFailedHere === 'function' && hevcFailedHere(),\n                        av1Failed: true,\n                    });\n                    streamingSettings.video_codec = fallback;\n                    window.__HOMELOOK_ON_DOWNGRADE__?.(['本机不支持 AV1 硬件解码，已自动切换至 ' + (fallback === 'hevc' ? 'HEVC' : 'H.264') + ' 硬解']);\n                }",
             )
             .replace(
                 "        const autoInstead =\n            streamingSettings.video_codec === 'h264' || streamingSettings.video_codec === 'av1';",
@@ -2765,7 +2765,10 @@ window.__HOMELOOK_PROBE_HW_CODECS__ = function(force) {
     const mc = typeof navigator !== 'undefined' && navigator.mediaCapabilities && typeof navigator.mediaCapabilities.decodingInfo === 'function'
       ? navigator.mediaCapabilities : null;
     const isGecko = typeof IS_GECKO !== 'undefined' && IS_GECKO;
-    const isWebKit = typeof IS_WEBKIT !== 'undefined' && IS_WEBKIT;
+    const isWebKit = (typeof IS_WEBKIT !== 'undefined' && IS_WEBKIT)
+      || (typeof navigator !== 'undefined'
+        && /AppleWebKit/i.test(navigator.userAgent || '')
+        && !/Chrome|Chromium|Edg|OPR|Firefox|FxiOS|CriOS/i.test(navigator.userAgent || ''));
     const withTimeout = (p, ms = 800) => Promise.race([
       Promise.resolve(p).catch(() => false),
       new Promise(resolve => setTimeout(() => resolve(false), ms)),
@@ -3680,26 +3683,68 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
 
     #[test]
     fn auto_codec_matcher_respects_m1_av1_veto_and_prefers_high_compression_hw() {
-        let script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
+        let app_stub = concat!(
+            "async function launchApp(host, streamingSettings) {\n",
+            "            if (false) {\n",
+            "            } else if (this._codecAuto) {\n",
+            "                // The browser is asked about its AV1 only where the answer counts.\n",
+            "                const av1 = hevcFailedHere()\n",
+            "                    ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }\n",
+            "                    : {};\n",
+            "                streamingSettings.video_codec = autoLaunchCodec(\n",
+            "                    host.serverCodecModeSupport || 0,\n",
+            "                    undefined,\n",
+            "                    undefined,\n",
+            "                    undefined,\n",
+            "                    av1,\n",
+            "                );\n",
+            "            }\n",
+            "            return streamingSettings;\n",
+            "}\n",
+            "MoonlightApp.init();\n",
+        );
+        let script = rewrite_moonlight_asset("/js/app.js", app_stub.as_bytes()).unwrap();
         let script = serde_json::to_string(std::str::from_utf8(&script).unwrap()).unwrap();
         let test = r#"
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 (async () => {
   // Case 1: Apple M1 Pro (native.av1=false) connecting to RTX 5070 Ti (AV1+HEVC+H264 = 0x30301)
+  // Deliberately omit `av1FailedHere` and `IS_WEBKIT` to mirror MoonlightWeb app.js imports.
   const m1Window = {
+    __HOMELOOK_PROXY__: true,
     __HOMELOOK_CONTEXT__: { clientHardwareCodecs: { av1: false, hevc: true, h264: true } },
     __HOMELOOK_ON_DOWNGRADE__: (list) => { m1Window._downgrades = list; },
   };
   const m1Ctx = {
     window: m1Window,
     CODEC_AUTO: 'auto',
+    IS_GECKO: false,
+    hevcFailedHere: () => false,
+    av1HardwareHere: async () => false,
+    autoLaunchCodec: () => 'hevc',
+    navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15' },
     VideoDecoder: {
       isConfigSupported: async () => ({ supported: true }),
     },
     setTimeout, clearTimeout,
   };
   vm.runInNewContext(script, m1Ctx);
+  // Regression check: inline launchApp auto/manual-av1 branches must NOT throw ReferenceError
+  // when app.js does not import `av1FailedHere` or `IS_WEBKIT`.
+  const launchedAuto = await m1Ctx.launchApp.call(
+    { _codecAuto: true },
+    { serverCodecModeSupport: 0x30301 },
+    { video_codec: 'auto', hdr_enabled: false, chroma_444_enabled: false },
+  );
+  assert.equal(launchedAuto.video_codec, 'hevc');
+  const launchedManualAv1 = await m1Ctx.launchApp.call(
+    { _codecAuto: false },
+    { serverCodecModeSupport: 0x30301 },
+    { video_codec: 'av1', hdr_enabled: false, chroma_444_enabled: false },
+  );
+  assert.equal(launchedManualAv1.video_codec, 'hevc');
+  assert.ok(m1Window._downgrades.some(s => s.includes('AV1')));
   const m1Hw = await m1Window.__HOMELOOK_PROBE_HW_CODECS__();
   assert.equal(m1Hw.av1, false);
   assert.equal(m1Hw.hevc, true);

@@ -14,12 +14,10 @@ pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "udp://easytier.weiai.org.cn:11010",
 ];
 
-/// Domestic China STUN servers used to prevent overseas STUN lookups from being
-/// hijacked by Clash/Mihomo TUN into foreign VPN IPs (which poisons EasyTier P2P).
+/// Domestic China STUN server with multiple direct BGP IPv4 endpoints (all in
+/// China IP lists, avoiding Clash/Mihomo TUN hijacking to foreign proxy IPs).
 pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.chat.bilibili.com:3478",
-    "stun.miwifi.com:3478",
-    "stun.hitv.com:3478",
 ];
 
 pub const LEGACY_DEAD_PEERS: &[&str] = &[

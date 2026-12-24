@@ -4067,7 +4067,7 @@ mod platform {
                         post_key(vk, flags);
                     } else {
                         let mut buf = [0u16; 2];
-                        for &unit in ch.encode_utf16(&mut buf) {
+                        for unit in ch.encode_utf16(&mut buf).iter().copied() {
                             post_unicode_char(unit);
                         }
                     }

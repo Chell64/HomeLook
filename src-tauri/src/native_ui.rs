@@ -466,6 +466,77 @@ fn startup_removes_only_the_legacy_display_backup() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+    #[allow(dead_code)]
+    pub(crate) fn ascii_to_macos_vk(ch: char) -> Option<(u16, bool)> {
+        let pair = match ch {
+            'a' => (0, false),   'A' => (0, true),
+            's' => (1, false),   'S' => (1, true),
+            'd' => (2, false),   'D' => (2, true),
+            'f' => (3, false),   'F' => (3, true),
+            'h' => (4, false),   'H' => (4, true),
+            'g' => (5, false),   'G' => (5, true),
+            'z' => (6, false),   'Z' => (6, true),
+            'x' => (7, false),   'X' => (7, true),
+            'c' => (8, false),   'C' => (8, true),
+            'v' => (9, false),   'V' => (9, true),
+            'b' => (11, false),  'B' => (11, true),
+            'q' => (12, false),  'Q' => (12, true),
+            'w' => (13, false),  'W' => (13, true),
+            'e' => (14, false),  'E' => (14, true),
+            'r' => (15, false),  'R' => (15, true),
+            'y' => (16, false),  'Y' => (16, true),
+            't' => (17, false),  'T' => (17, true),
+            '1' => (18, false),  '!' => (18, true),
+            '2' => (19, false),  '@' => (19, true),
+            '3' => (20, false),  '#' => (20, true),
+            '4' => (21, false),  '$' => (21, true),
+            '6' => (22, false),  '^' => (22, true),
+            '5' => (23, false),  '%' => (23, true),
+            '=' => (24, false),  '+' => (24, true),
+            '9' => (25, false),  '(' => (25, true),
+            '7' => (26, false),  '&' => (26, true),
+            '-' => (27, false),  '_' => (27, true),
+            '8' => (28, false),  '*' => (28, true),
+            '0' => (29, false),  ')' => (29, true),
+            ']' => (30, false),  '}' => (30, true),
+            'o' => (31, false),  'O' => (31, true),
+            'u' => (32, false),  'U' => (32, true),
+            '[' => (33, false),  '{' => (33, true),
+            'i' => (34, false),  'I' => (34, true),
+            'p' => (35, false),  'P' => (35, true),
+            'l' => (37, false),  'L' => (37, true),
+            'j' => (38, false),  'J' => (38, true),
+            '\'' => (39, false), '"' => (39, true),
+            'k' => (40, false),  'K' => (40, true),
+            ';' => (41, false),  ':' => (41, true),
+            '\\' => (42, false), '|' => (42, true),
+            ',' => (43, false),  '<' => (43, true),
+            '/' => (44, false),  '?' => (44, true),
+            'n' => (45, false),  'N' => (45, true),
+            'm' => (46, false),  'M' => (46, true),
+            '.' => (47, false),  '>' => (47, true),
+            ' ' => (49, false),
+            '`' => (50, false),  '~' => (50, true),
+            _ => return None,
+        };
+        Some(pair)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn macos_ascii_vk_table_covers_all_printable_ascii() {
+        for byte in 0x20u8..=0x7Eu8 {
+            let ch = byte as char;
+            let mapped = ascii_to_macos_vk(ch);
+            assert!(mapped.is_some(), "missing macOS virtual key for {:?}", ch);
+        }
+        assert_eq!(ascii_to_macos_vk('0'), Some((29, false)));
+        assert_eq!(ascii_to_macos_vk('A'), Some((0, true)));
+        assert_eq!(ascii_to_macos_vk('a'), Some((0, false)));
+        assert_eq!(ascii_to_macos_vk('@'), Some((19, true)));
+        assert_eq!(ascii_to_macos_vk('你'), None);
+    }
+
     #[cfg(test)]
     #[test]
     fn macos_hidpi_layout_computes_retina_modes_and_caps_gpu_bounds() {
@@ -3476,7 +3547,7 @@ mod platform {
     }
 
     pub(super) mod lockscreen {
-        use super::super::UnlockOutcome;
+        use super::super::{ascii_to_macos_vk, UnlockOutcome};
         use super::{objc_getClass, objc_msgSend, sel_registerName, Id, ObjcBool, Sel};
         use std::collections::VecDeque;
         use std::ffi::{c_char, c_void, CString};
@@ -3489,8 +3560,8 @@ mod platform {
         const IOHID_CAPS_LOCK_STATE: i32 = 1;
         const OD_NODE_TYPE_LOCAL_NODES: u32 = 0x2200;
         const CG_HID_EVENT_TAP: u32 = 0;
-        const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
-        const VK_A: u16 = 0;
+        const CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+        const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
         const VK_RETURN: u16 = 36;
         const VK_DELETE: u16 = 51;
 
@@ -3524,6 +3595,7 @@ mod platform {
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             fn CGSessionCopyCurrentDictionary() -> *const c_void;
+            fn CGEventSourceCreate(state_id: i32) -> *const c_void;
             fn CGEventCreateKeyboardEvent(
                 source: *const c_void,
                 virtual_key: u16,
@@ -3561,6 +3633,7 @@ mod platform {
 
         #[link(name = "ApplicationServices", kind = "framework")]
         extern "C" {
+            fn AXIsProcessTrusted() -> u8;
             fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
             fn AXUIElementCopyAttributeValue(
                 element: *mut c_void,
@@ -3572,7 +3645,6 @@ mod platform {
                 attribute: *const c_void,
                 value: *const c_void,
             ) -> i32;
-            fn AXUIElementPerformAction(element: *mut c_void, action: *const c_void) -> i32;
         }
 
         #[link(name = "Foundation", kind = "framework")]
@@ -3626,7 +3698,7 @@ mod platform {
             if cf.is_null() || CFGetTypeID(cf) != CFStringGetTypeID() {
                 return None;
             }
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 512];
             if CFStringGetCString(
                 cf,
                 buf.as_mut_ptr().cast::<c_char>(),
@@ -3762,16 +3834,35 @@ mod platform {
         }
 
         unsafe fn post_key(virtual_key: u16, flags: u64) {
+            // Use an isolated private event source and explicitly set flags (including 0)
+            // so stray Command/Control/Option modifiers never leak into loginwindow events.
+            let src_ptr = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE);
+            let _src_guard = CfGuard(src_ptr);
+            let src = if src_ptr.is_null() { null() } else { src_ptr };
             for down in [true, false] {
-                let ev = CGEventCreateKeyboardEvent(null(), virtual_key, down);
+                let ev = CGEventCreateKeyboardEvent(src, virtual_key, down);
                 if !ev.is_null() {
-                    if flags != 0 {
-                        CGEventSetFlags(ev, flags);
-                    }
+                    CGEventSetFlags(ev, flags);
                     CGEventPost(CG_HID_EVENT_TAP, ev);
                     CFRelease(ev.cast());
                 }
-                std::thread::sleep(Duration::from_millis(12));
+                std::thread::sleep(Duration::from_millis(if down { 30 } else { 15 }));
+            }
+        }
+
+        unsafe fn post_unicode_char(unit: u16) {
+            let src_ptr = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE);
+            let _src_guard = CfGuard(src_ptr);
+            let src = if src_ptr.is_null() { null() } else { src_ptr };
+            for down in [true, false] {
+                let ev = CGEventCreateKeyboardEvent(src, 0, down);
+                if !ev.is_null() {
+                    CGEventSetFlags(ev, 0);
+                    CGEventKeyboardSetUnicodeString(ev, 1, &unit);
+                    CGEventPost(CG_HID_EVENT_TAP, ev);
+                    CFRelease(ev.cast());
+                }
+                std::thread::sleep(Duration::from_millis(if down { 25 } else { 15 }));
             }
         }
 
@@ -3804,21 +3895,46 @@ mod platform {
             cf_string_to_rust(val.cast())
         }
 
-        unsafe fn find_secure_field_in_app(app_el: *mut c_void) -> Option<CfGuard> {
-            // Try AXFocusedUIElement first (fastest when loginwindow already focused password field).
+        unsafe fn focused_loginwindow_element(app_el: *mut c_void) -> Option<CfGuard> {
             let attr = cf_string("AXFocusedUIElement")?;
             let mut focused: *mut c_void = null_mut();
             if AXUIElementCopyAttributeValue(app_el, attr.0, &mut focused) == 0
                 && !focused.is_null()
             {
-                let subrole = ax_attr_string(focused, "AXSubrole").unwrap_or_default();
-                let role = ax_attr_string(focused, "AXRole").unwrap_or_default();
-                if subrole == "AXSecureTextField" || role == "AXTextField" {
-                    return Some(CfGuard(focused.cast()));
-                }
-                CFRelease(focused.cast());
+                return Some(CfGuard(focused.cast()));
             }
             None
+        }
+
+        unsafe fn write_ax_password_verified(
+            element: *mut c_void,
+            focus_attr: *const c_void,
+            val_attr: *const c_void,
+            empty_cf: *const c_void,
+            pw_cf: *const c_void,
+        ) -> bool {
+            let _ = AXUIElementSetAttributeValue(element, focus_attr, kCFBooleanTrue);
+            let _ = AXUIElementSetAttributeValue(element, val_attr, empty_cf);
+            std::thread::sleep(Duration::from_millis(50));
+            if AXUIElementSetAttributeValue(element, val_attr, pw_cf) != 0 {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            // Verify the secure field actually accepted the write before pressing Return.
+            // On Touch ID / modern lock screens, writing to a hidden field returns 0 yet leaves
+            // AXValue empty, and pressing Return on an empty field opens the Password Hint UI.
+            let mut readback: *mut c_void = null_mut();
+            if AXUIElementCopyAttributeValue(element, val_attr, &mut readback) == 0
+                && !readback.is_null()
+            {
+                let _guard = CfGuard(readback.cast());
+                if let Some(value) = cf_string_to_rust(readback.cast()) {
+                    if value.is_empty() {
+                        return false;
+                    }
+                }
+            }
+            true
         }
 
         fn inject_password_by_ax(password: &str) -> bool {
@@ -3831,6 +3947,9 @@ mod platform {
                     return false;
                 }
                 let _app_guard = CfGuard(app_el.cast());
+                let Some(empty_cf) = cf_string("") else {
+                    return false;
+                };
                 let Some(pw_cf) = cf_string(password) else {
                     return false;
                 };
@@ -3840,88 +3959,91 @@ mod platform {
                 let Some(focus_attr) = cf_string("AXFocused") else {
                     return false;
                 };
-                let Some(confirm_action) = cf_string("AXConfirm") else {
-                    return false;
-                };
 
-                // Try direct focused element first.
-                if let Some(focused) = find_secure_field_in_app(app_el) {
-                    let _ = AXUIElementSetAttributeValue(
-                        focused.0 as *mut c_void,
-                        focus_attr.0,
-                        kCFBooleanTrue,
-                    );
-                    if AXUIElementSetAttributeValue(
-                        focused.0 as *mut c_void,
-                        val_attr.0,
-                        pw_cf.0,
-                    ) == 0
-                    {
-                        let _ = AXUIElementPerformAction(
+                for attempt in 0..2 {
+                    // Send Delete (kVK_Delete=51) FIRST to unhide the Touch ID lock screen's
+                    // password box and dismiss any password-hint overlay without submitting or
+                    // inserting a character, then re-fetch AXFocusedUIElement.
+                    post_key(VK_DELETE, 0);
+                    std::thread::sleep(Duration::from_millis(220));
+
+                    if let Some(focused) = focused_loginwindow_element(app_el) {
+                        if write_ax_password_verified(
                             focused.0 as *mut c_void,
-                            confirm_action.0,
-                        );
-                        std::thread::sleep(Duration::from_millis(60));
-                        post_key(VK_RETURN, 0);
-                        return true;
-                    }
-                }
-
-                // BFS over AXWindows -> AXChildren and inject directly while parent arrays stay alive.
-                let Some(windows_attr) = cf_string("AXWindows") else {
-                    return false;
-                };
-                let Some(children_attr) = cf_string("AXChildren") else {
-                    return false;
-                };
-                let mut win_arr: *mut c_void = null_mut();
-                if AXUIElementCopyAttributeValue(app_el, windows_attr.0, &mut win_arr) != 0
-                    || win_arr.is_null()
-                {
-                    return false;
-                }
-                let _win_guard = CfGuard(win_arr.cast());
-                if CFGetTypeID(win_arr.cast()) != CFArrayGetTypeID() {
-                    return false;
-                }
-                let mut owned_arrays: Vec<CfGuard> = Vec::new();
-                let mut queue: VecDeque<*mut c_void> = VecDeque::new();
-                for i in 0..CFArrayGetCount(win_arr.cast()) {
-                    let item = CFArrayGetValueAtIndex(win_arr.cast(), i);
-                    if !item.is_null() {
-                        queue.push_back(item as *mut c_void);
-                    }
-                }
-                let mut visited = 0usize;
-                while let Some(node) = queue.pop_front() {
-                    visited += 1;
-                    if visited > 140 {
-                        break;
-                    }
-                    let subrole = ax_attr_string(node, "AXSubrole").unwrap_or_default();
-                    let role = ax_attr_string(node, "AXRole").unwrap_or_default();
-                    if subrole == "AXSecureTextField" || role == "AXTextField" {
-                        let _ = AXUIElementSetAttributeValue(node, focus_attr.0, kCFBooleanTrue);
-                        if AXUIElementSetAttributeValue(node, val_attr.0, pw_cf.0) == 0 {
-                            let _ = AXUIElementPerformAction(node, confirm_action.0);
+                            focus_attr.0,
+                            val_attr.0,
+                            empty_cf.0,
+                            pw_cf.0,
+                        ) {
                             std::thread::sleep(Duration::from_millis(60));
                             post_key(VK_RETURN, 0);
                             return true;
                         }
                     }
-                    let mut kids: *mut c_void = null_mut();
-                    if AXUIElementCopyAttributeValue(node, children_attr.0, &mut kids) == 0
-                        && !kids.is_null()
+
+                    // Fallback: BFS over AXWindows -> AXChildren for AXSecureTextField/AXTextField.
+                    let (Some(windows_attr), Some(children_attr)) =
+                        (cf_string("AXWindows"), cf_string("AXChildren"))
+                    else {
+                        return false;
+                    };
+                    let mut win_arr: *mut c_void = null_mut();
+                    if AXUIElementCopyAttributeValue(app_el, windows_attr.0, &mut win_arr) == 0
+                        && !win_arr.is_null()
                     {
-                        if CFGetTypeID(kids.cast()) == CFArrayGetTypeID() {
-                            for i in 0..CFArrayGetCount(kids.cast()) {
-                                let child = CFArrayGetValueAtIndex(kids.cast(), i);
-                                if !child.is_null() {
-                                    queue.push_back(child as *mut c_void);
+                        let _win_guard = CfGuard(win_arr.cast());
+                        if CFGetTypeID(win_arr.cast()) == CFArrayGetTypeID() {
+                            let mut owned_arrays: Vec<CfGuard> = Vec::new();
+                            let mut queue: VecDeque<*mut c_void> = VecDeque::new();
+                            for i in 0..CFArrayGetCount(win_arr.cast()) {
+                                let item = CFArrayGetValueAtIndex(win_arr.cast(), i);
+                                if !item.is_null() {
+                                    queue.push_back(item as *mut c_void);
+                                }
+                            }
+                            let mut visited = 0usize;
+                            while let Some(node) = queue.pop_front() {
+                                visited += 1;
+                                if visited > 140 {
+                                    break;
+                                }
+                                let subrole =
+                                    ax_attr_string(node, "AXSubrole").unwrap_or_default();
+                                let role = ax_attr_string(node, "AXRole").unwrap_or_default();
+                                if subrole == "AXSecureTextField" || role == "AXTextField" {
+                                    if write_ax_password_verified(
+                                        node,
+                                        focus_attr.0,
+                                        val_attr.0,
+                                        empty_cf.0,
+                                        pw_cf.0,
+                                    ) {
+                                        std::thread::sleep(Duration::from_millis(60));
+                                        post_key(VK_RETURN, 0);
+                                        return true;
+                                    }
+                                }
+                                let mut kids: *mut c_void = null_mut();
+                                if AXUIElementCopyAttributeValue(node, children_attr.0, &mut kids)
+                                    == 0
+                                    && !kids.is_null()
+                                {
+                                    if CFGetTypeID(kids.cast()) == CFArrayGetTypeID() {
+                                        for i in 0..CFArrayGetCount(kids.cast()) {
+                                            let child = CFArrayGetValueAtIndex(kids.cast(), i);
+                                            if !child.is_null() {
+                                                queue.push_back(child as *mut c_void);
+                                            }
+                                        }
+                                    }
+                                    owned_arrays.push(CfGuard(kids.cast()));
                                 }
                             }
                         }
-                        owned_arrays.push(CfGuard(kids.cast()));
+                    }
+
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(160));
                     }
                 }
                 false
@@ -3930,23 +4052,27 @@ mod platform {
 
         fn inject_password_by_events(password: &str) {
             unsafe {
-                // Clear any stale characters in the password box before typing.
-                post_key(VK_A, CG_EVENT_FLAG_MASK_COMMAND);
+                // Reveal password box (and dismiss any hint overlay) using neutral Delete,
+                // never Cmd+A (which could leak Command modifier flags on lock screen).
                 post_key(VK_DELETE, 0);
-                std::thread::sleep(Duration::from_millis(40));
-                let utf16: Vec<u16> = password.encode_utf16().collect();
-                for &unit in &utf16 {
-                    for down in [true, false] {
-                        let ev = CGEventCreateKeyboardEvent(null(), 0, down);
-                        if !ev.is_null() {
-                            CGEventKeyboardSetUnicodeString(ev, 1, &unit);
-                            CGEventPost(CG_HID_EVENT_TAP, ev);
-                            CFRelease(ev.cast());
+                std::thread::sleep(Duration::from_millis(220));
+                for _ in 0..2 {
+                    post_key(VK_DELETE, 0);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+
+                for ch in password.chars() {
+                    if let Some((vk, shifted)) = ascii_to_macos_vk(ch) {
+                        let flags = if shifted { CG_EVENT_FLAG_MASK_SHIFT } else { 0 };
+                        post_key(vk, flags);
+                    } else {
+                        let mut buf = [0u16; 2];
+                        for &unit in ch.encode_utf16(&mut buf) {
+                            post_unicode_char(unit);
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(12));
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(80));
                 post_key(VK_RETURN, 0);
             }
         }
@@ -3975,8 +4101,14 @@ mod platform {
             if !prelogin && !is_screen_locked() {
                 return UnlockOutcome::Unlocked;
             }
+            if !prelogin && unsafe { AXIsProcessTrusted() } == 0 {
+                return UnlockOutcome::Failed(
+                    "Mac 端尚未授予 HomeLook 辅助功能权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中开启"
+                        .into(),
+                );
+            }
             wake_display();
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(350));
             clear_caps_lock();
 
             if inject_password_by_ax(password) {
@@ -3984,12 +4116,14 @@ mod platform {
                     std::thread::sleep(Duration::from_millis(600));
                     return UnlockOutcome::Unlocked;
                 }
-                if wait_until_unlocked(Duration::from_millis(1800)) {
+                if wait_until_unlocked(Duration::from_millis(2500)) {
                     return UnlockOutcome::Unlocked;
                 }
             }
 
-            // Stage B: fallback to Unicode HID keyboard events + Return.
+            // Stage B: fallback to real macOS ANSI virtual keycodes (with isolated private event
+            // source and explicit flags) + Return.
+            clear_caps_lock();
             inject_password_by_events(password);
             if prelogin {
                 std::thread::sleep(Duration::from_millis(600));

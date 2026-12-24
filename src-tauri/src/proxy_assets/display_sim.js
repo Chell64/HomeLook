@@ -2926,6 +2926,93 @@ async function checkLanIceMacImeAndHdrHint() {
   await preloginMac.runTo(3500);
   assert.equal(preloginMac.reloads(), 1);
   assert.equal(preloginMac.sessionStore.get("hl-handoff-pin"), "654321");
+
+  // 14. macOS host smoothness guards: clamp outgoing FPS <= 120 (prevents VideoToolbox 640Mbps
+  // overshoot & LinkFreeze), disable 1000Hz pointerrawupdate in desktop mode, and coalesce
+  // absolute mousemove packets to <= 120Hz while flushing immediately before clicks.
+  const launchedSettings = [];
+  const vddActions = [];
+  const sentHostMsgs = [];
+  const macSmoothStorage = new Map();
+  let macSmoothView = null;
+  const macSmooth = setup({
+    storage: macSmoothStorage,
+    context: {
+      controllerOs: "windows",
+      remoteOs: "macos",
+      virtualDisplayReady: true,
+      defaultVirtualDisplay: true,
+      rawStreamSettings: {
+        quality_preset: "custom",
+        bitrate_mbps: 120,
+        fps: 240,
+        resolution: "2160p",
+        performance_mode: "latency",
+        gaming_mode: false,
+      },
+      moonlightSettings: {
+        stream_bitrate: 120000,
+        stream_bitrate_auto: false,
+        stream_fps: 240,
+        stream_resolution: "fixed",
+        stream_height: 2160,
+        video_codec: "hevc",
+      },
+    },
+    onAction(req) {
+      if (typeof req.action === "string" && req.action.startsWith("vdd_enter:")) {
+        vddActions.push(req.action);
+        return { ok: true, virtual_active: true, hidpi: true };
+      }
+      return { ok: true };
+    },
+    launch(app, id, settings) {
+      launchedSettings.push({ id, fps: settings?.stream_fps, fpsMax: settings?.stream_fps_max });
+      macSmoothView = {
+        _firstFrameRendered: true,
+        _gamingMode: false,
+        _sendToHost(msg) { sentHostMsgs.push(msg); },
+      };
+      app._startStreamView(macSmoothView);
+    },
+  });
+  // Configure backend wrapper and invoke launchApp with 240fps to verify prepareLaunch clamp.
+  const fakeBackend = {
+    async launchApp(host, id, opts) {
+      launchedSettings.push({ backend: true, id, fps: opts.stream_fps, fpsMax: opts.stream_fps_max });
+      return { status: "ok" };
+    }
+  };
+  macSmooth.configure(fakeBackend);
+  await fakeBackend.launchApp("h", "1", { stream_fps: 240, stream_bitrate: 120000 });
+  assert.equal(macSmoothStorage.get("mw_raw_pointer"), "0");
+  assert.equal(launchedSettings[0].fps, 120);
+  assert.equal(launchedSettings[0].fpsMax, 120);
+  await macSmooth.runTo(1500);
+  assert.ok(vddActions.some(a => a.includes("@120")), "expected macOS vdd_enter capped at 120Hz, got: " + JSON.stringify(vddActions));
+  assert.ok(macSmoothView, "expected macOS streamView bound");
+  // Simulate 1000Hz burst of absolute mouse moves followed by a click.
+  sentHostMsgs.length = 0;
+  macSmoothView._sendToHost({ type: "mousemove", x: 10, y: 10, referenceWidth: 1920, referenceHeight: 1080 });
+  macSmoothView._sendToHost({ type: "mousemove", x: 12, y: 12, referenceWidth: 1920, referenceHeight: 1080 });
+  macSmoothView._sendToHost({ type: "mousemove", x: 20, y: 25, referenceWidth: 1920, referenceHeight: 1080 });
+  assert.equal(sentHostMsgs.length, 1, "burst moves within 8ms should coalesce");
+  assert.equal(sentHostMsgs[0].x, 10);
+  // Click must immediately flush latest move (20, 25) right before mousedown!
+  macSmoothView._sendToHost({ type: "mousedown", button: 0 });
+  assert.equal(sentHostMsgs.length, 3);
+  assert.deepEqual(sentHostMsgs.map(m => m.type + (m.x != null ? ":" + m.x : "")), ["mousemove:10", "mousemove:20", "mousedown"]);
+  // Trailing flush delivers resting position after 8ms.
+  macSmoothView._sendToHost({ type: "mousemove", x: 99, y: 88, referenceWidth: 1920, referenceHeight: 1080 });
+  assert.equal(sentHostMsgs.length, 3);
+  await macSmooth.runTo(1520);
+  assert.equal(sentHostMsgs.length, 4);
+  assert.equal(sentHostMsgs[3].x, 99);
+  // Relative gaming moves must pass straight through unthrottled.
+  macSmoothView._gamingMode = true;
+  macSmoothView._sendToHost({ type: "mousemove", deltaX: 3, deltaY: -2 });
+  macSmoothView._sendToHost({ type: "mousemove", deltaX: 4, deltaY: -1 });
+  assert.equal(sentHostMsgs.length, 6);
 }
 
 let simulationCompleted = false;

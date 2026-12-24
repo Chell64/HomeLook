@@ -44,7 +44,13 @@
   }
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
+  const MAC_MAX_STREAM_FPS = 120;
+  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 8;
   const usesInprocessVdd = false;
+  function clampRemoteFps(fps) {
+    const n = Number(fps) || 0;
+    return isRemoteMac && n > MAC_MAX_STREAM_FPS ? MAC_MAX_STREAM_FPS : n;
+  }
   function streamInputs({ mic, gamepad } = inputPrefs) {
     const effectiveMic = isRemoteMac ? false : mic;
     return {
@@ -55,7 +61,7 @@
   function syncPerfModeGlobals(raw) {
     const mode = raw?.performance_mode === "latency" || raw?.performance_mode === "quality"
       ? raw.performance_mode : "balanced";
-    const fps = Number(raw?.fps) || 60;
+    const fps = clampRemoteFps(Number(raw?.fps) || 60) || 60;
     globalThis.__HOMELOOK_PERF_MODE__ = mode;
     globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = fps >= 100 ? 1080 : 1200;
     try {
@@ -63,12 +69,23 @@
         localStorage.removeItem("mw_pacing");
         localStorage.removeItem("mw_jitter_auto");
       }
+      // On macOS desktop streams, Chromium pointerrawupdate (up to 1000Hz) floods WindowServer
+      // with Quartz CGEventPost calls and trips MoonlightWeb's cursor warp detector every 300ms.
+      if (isRemoteMac && raw?.gaming_mode !== true) {
+        localStorage.setItem("mw_raw_pointer", "0");
+      } else {
+        localStorage.removeItem("mw_raw_pointer");
+      }
     } catch (_) {}
   }
   syncPerfModeGlobals(ctx.rawStreamSettings);
   try {
     localStorage.setItem("mw_self_stream_warn", "off");
     const desired = { ...ctx.moonlightSettings, ...streamInputs(), quality_preset: ctx.rawStreamSettings?.quality_preset };
+    if (isRemoteMac && Number(desired.stream_fps) > MAC_MAX_STREAM_FPS) {
+      desired.stream_fps = MAC_MAX_STREAM_FPS;
+      desired.stream_fps_max = MAC_MAX_STREAM_FPS;
+    }
     if (!isSplitWindow) desired.others_off = wantsOthersOff();
     mergeStored(streamKey, desired);
     if (!isSplitWindow) {
@@ -963,6 +980,11 @@
           settings.chroma_444_enabled = false;
         }
       }
+      if (isRemoteMac && Number(settings.stream_fps) > MAC_MAX_STREAM_FPS) {
+        // macOS displays & CGVirtualDisplay cap at 120Hz; asking for 240fps makes VideoToolbox
+        // inflate per-frame bitrate budgets beyond encoder limits (-12900) and causes LinkFreezes.
+        settings = { ...settings, stream_fps: MAC_MAX_STREAM_FPS, stream_fps_max: MAC_MAX_STREAM_FPS };
+      }
       const adaptive = adaptiveBitrate(settings);
       const rate = limitedRate(settings.stream_bitrate, adaptive);
       if (rate > 0 && rate < settings.stream_bitrate) {
@@ -1547,6 +1569,10 @@
       app._fpsAuto = draftStreamSettings.fps === 0;
       delete settings.stream_fps_max;
       app._applyResolvedFps?.(settings);
+      if (isRemoteMac && Number(settings.stream_fps) > MAC_MAX_STREAM_FPS) {
+        settings.stream_fps = MAC_MAX_STREAM_FPS;
+        settings.stream_fps_max = MAC_MAX_STREAM_FPS;
+      }
       const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({
         mode: settings.stream_resolution,
         height: settings.stream_height,
@@ -2139,7 +2165,8 @@
 
     function computeVddTargetMode(app) {
       const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
-      const fps = Math.max(30, Math.min(240, Math.round(streamFps)));
+      const maxFps = isRemoteMac ? MAC_MAX_STREAM_FPS : 240;
+      const fps = Math.max(30, Math.min(maxFps, Math.round(streamFps)));
       const res = draftStreamSettings.resolution;
       let width, height;
       if (res === "custom") {
@@ -2636,6 +2663,56 @@
     function bindStreamInput(view) {
       if (!inputViews.has(view)) {
         inputViews.add(view);
+        if (isRemoteMac && typeof view._sendToHost === "function") {
+          const origSend = view._sendToHost;
+          let lastMoveAt = -Infinity;
+          let pendingMove = null;
+          let flushTimer = null;
+          const clockNow = () => Date.now();
+          const clearPending = () => {
+            if (flushTimer !== null) {
+              clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            const msg = pendingMove;
+            pendingMove = null;
+            return msg;
+          };
+          view._sendToHost = function(msg) {
+            const isAbsMove = !this._gamingMode
+              && msg && typeof msg === "object"
+              && msg.type === "mousemove"
+              && typeof msg.x === "number" && typeof msg.y === "number";
+            if (!isAbsMove) {
+              const queued = clearPending();
+              if (queued && !closingSent) {
+                lastMoveAt = clockNow();
+                origSend.call(this, queued);
+              }
+              return origSend.call(this, msg);
+            }
+            const now = clockNow();
+            const elapsed = now - lastMoveAt;
+            if (elapsed >= MAC_ABS_MOUSE_MIN_INTERVAL_MS) {
+              clearPending();
+              lastMoveAt = now;
+              return origSend.call(this, msg);
+            }
+            pendingMove = msg;
+            if (flushTimer === null) {
+              const wait = Math.max(1, Math.ceil(MAC_ABS_MOUSE_MIN_INTERVAL_MS - elapsed));
+              flushTimer = setTimeout(() => {
+                flushTimer = null;
+                const queued = pendingMove;
+                pendingMove = null;
+                if (queued && !closingSent && this === window.__HOMELOOK_APP__?.streamView) {
+                  lastMoveAt = clockNow();
+                  origSend.call(this, queued);
+                }
+              }, wait);
+            }
+          };
+        }
         if (!inputPrefs.gamepad) syncGamepad(view);
         for (const method of ["handleKeyDown", "handleKeyUp"]) {
           const handle = view[method];

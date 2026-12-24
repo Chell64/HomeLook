@@ -1150,6 +1150,7 @@ impl HostManager {
     fn cancel_active_vdd_lease(&mut self) {
         self.vdd_heartbeat_cancel.take();
         self.vdd_lease_owner_session = None;
+        crate::native_ui::set_virtual_workspace_guard(None);
         if let Some(lease_id) = self.vdd_lease_id.take() {
             self.vdd_pending_release = Some(lease_id);
         }
@@ -5599,6 +5600,7 @@ async fn acquire_vdd_lease(
     mgr.vdd_lease_id = Some(lease_id.clone());
     mgr.vdd_lease_owner_session = owner_session;
     mgr.vdd_heartbeat_cancel = Some(cancel);
+    crate::native_ui::set_virtual_workspace_guard(Some(lease_id.clone()));
     crate::native_ui::pulse_display_keep_awake();
     tokio::spawn(heartbeat_vdd(
         Arc::downgrade(state),
@@ -5658,6 +5660,7 @@ async fn heartbeat_vdd(
                 mgr.vdd_lease_owner_session = None;
                 mgr.vdd_heartbeat_cancel = None;
                 crate::native_ui::set_physical_exclusion_state(false, false);
+                crate::native_ui::set_virtual_workspace_guard(None);
             }
         }
         break;
@@ -6064,14 +6067,16 @@ async fn serve_host_action(
                 if let Err(error) = mgr.authorized_vdd_session(req_session) {
                     return Ok(json!({ "ok": false, "physical_excluded": false, "error": error }));
                 }
-                if mgr.vdd_lease_id.is_none() {
+                let Some(lease_id) = mgr.vdd_lease_id.clone() else {
                     return Ok(json!({ "ok": false, "physical_excluded": false, "error": "虚拟显示器未激活" }));
-                }
+                };
                 drop(mgr);
                 // Keep physical DP/USB-C displays attached so they never enter No-Signal DP Deep
                 // Sleep and trigger HPD reconnect loops. Instead, ensure MTT1337 is Primary (0,0)
-                // and relocate open windows from physical monitors onto MTT1337.
+                // and continuously relocate open windows (including elevated ones via the VDD
+                // service) from physical monitors onto MTT1337.
                 crate::native_ui::set_physical_exclusion_state(false, false);
+                crate::native_ui::set_virtual_workspace_guard(Some(lease_id));
                 crate::native_ui::pulse_display_keep_awake();
                 let result = tokio::task::spawn_blocking(crate::native_ui::prepare_virtual_workspace)
                     .await

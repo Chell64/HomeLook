@@ -307,6 +307,13 @@ pub fn prepare_virtual_workspace() -> Result<usize, String> {
     }
 }
 
+pub fn set_virtual_workspace_guard(lease_id: Option<String>) {
+    #[cfg(windows)]
+    platform::set_virtual_workspace_guard(lease_id);
+    #[cfg(not(windows))]
+    let _ = lease_id;
+}
+
 pub fn pulse_display_keep_awake() {
     #[cfg(windows)]
     platform::pulse_display_keep_awake();
@@ -384,7 +391,8 @@ pub async fn exclude_privacy_physical_displays(
         // (0,0), relocate visible user windows onto MTT1337, and cover physical monitors with the
         // topmost black privacy curtain.
         set_physical_exclusion_state(false, false);
-        if vdd_lease_id.is_some() {
+        if let Some(lease_id) = vdd_lease_id {
+            platform::set_virtual_workspace_guard(Some(lease_id));
             match tokio::task::spawn_blocking(platform::prepare_virtual_workspace).await {
                 Ok(Ok(_)) => {
                     platform::pulse_display_keep_awake();
@@ -763,8 +771,9 @@ mod platform {
     use std::ffi::c_void;
     use std::path::Path;
     use std::ptr::null;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tauri::WebviewWindow;
 
     const GWL_EXSTYLE: i32 = -20;
@@ -803,6 +812,13 @@ mod platform {
     const IMC_CLOSESTATUSWINDOW: usize = 0x0021;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
     const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+    const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+    const OBJID_WINDOW: i32 = 0;
+    const GA_ROOT: u32 = 2;
+    const GUI_INMOVESIZE: u32 = 0x0002;
+    const ERROR_ACCESS_DENIED: i32 = 5;
     const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
     const WM_DESTROY: u32 = 0x0002;
@@ -811,18 +827,28 @@ mod platform {
     const WM_TIMER: u32 = 0x0113;
     const WM_APP_APPLY: u32 = 0x8001;
     const WM_APP_RESYNC: u32 = 0x8002;
+    const WM_APP_WORKSPACE_GUARD: u32 = 0x8003;
     const RESYNC_TIMER_ID: usize = 2;
     const GUARD_TIMER_ID: usize = 4;
+    const WORKSPACE_GUARD_TIMER_ID: usize = 5;
+    const WORKSPACE_RESYNC_TIMER_ID: usize = 6;
     const COMMAND_TIMEOUT: Duration = Duration::from_millis(3200);
     const GUARD_INTERVAL_MS: u32 = 1500;
+    const WORKSPACE_GUARD_INTERVAL_MS: u32 = 1500;
+    const WORKSPACE_RESYNC_DELAY_MS: u32 = 250;
 
     static CURTAIN_WORKER: OnceLock<Result<isize, &'static str>> = OnceLock::new();
     static PENDING_WORKER_COMMANDS: Mutex<VecDeque<CurtainCommand>> = Mutex::new(VecDeque::new());
+    static WORKSPACE_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static WORKSPACE_GUARD_LEASE: Mutex<Option<String>> = Mutex::new(None);
+    static ELEVATED_RELOCATE_LIMITER: Mutex<ElevatedRelocateLimiter> =
+        Mutex::new(ElevatedRelocateLimiter::new());
     static CURTAIN_STATE: Mutex<CurtainState> = Mutex::new(CurtainState {
         cmd_hwnd: 0,
         generation: CurtainGeneration::new(),
         windows: Vec::new(),
         win_event_hook: 0,
+        workspace_hooks: Vec::new(),
     });
 
     struct CurtainState {
@@ -830,6 +856,70 @@ mod platform {
         generation: CurtainGeneration,
         windows: Vec<isize>,
         win_event_hook: isize,
+        workspace_hooks: Vec<isize>,
+    }
+
+    struct ElevatedRelocateLimiter {
+        in_flight: bool,
+        last_attempt_at: Option<Instant>,
+        last_sig: Vec<(isize, Rect)>,
+        same_sig_attempts: u32,
+    }
+
+    impl ElevatedRelocateLimiter {
+        const NEW_SIG_COOLDOWN: Duration = Duration::from_millis(300);
+        const SAME_SIG_COOLDOWN: Duration = Duration::from_millis(3000);
+        const MAX_SAME_SIG_ATTEMPTS: u32 = 2;
+
+        const fn new() -> Self {
+            Self {
+                in_flight: false,
+                last_attempt_at: None,
+                last_sig: Vec::new(),
+                same_sig_attempts: 0,
+            }
+        }
+
+        fn try_begin(&mut self, now: Instant, sig: &[(isize, Rect)]) -> bool {
+            if self.in_flight || sig.is_empty() {
+                return false;
+            }
+            if sig == self.last_sig.as_slice() {
+                if self.same_sig_attempts >= Self::MAX_SAME_SIG_ATTEMPTS {
+                    return false;
+                }
+                if self
+                    .last_attempt_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < Self::SAME_SIG_COOLDOWN)
+                {
+                    return false;
+                }
+                self.same_sig_attempts += 1;
+            } else {
+                if self
+                    .last_attempt_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < Self::NEW_SIG_COOLDOWN)
+                {
+                    return false;
+                }
+                self.last_sig = sig.to_vec();
+                self.same_sig_attempts = 1;
+            }
+            self.in_flight = true;
+            self.last_attempt_at = Some(now);
+            true
+        }
+
+        fn finish(&mut self) {
+            self.in_flight = false;
+        }
+
+        fn reset(&mut self) {
+            self.in_flight = false;
+            self.last_attempt_at = None;
+            self.last_sig.clear();
+            self.same_sig_attempts = 0;
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -952,6 +1042,19 @@ mod platform {
         min_position: Point,
         max_position: Point,
         normal_position: Rect,
+    }
+
+    #[repr(C)]
+    struct GuiThreadInfo {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: isize,
+        hwnd_focus: isize,
+        hwnd_capture: isize,
+        hwnd_menu_owner: isize,
+        hwnd_move_size: isize,
+        hwnd_caret: isize,
+        rc_caret: Rect,
     }
 
     #[link(name = "dwmapi")]
@@ -1118,6 +1221,8 @@ mod platform {
             dw_flags: u32,
         ) -> isize;
         fn UnhookWinEvent(h_win_event_hook: isize) -> i32;
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+        fn GetGUIThreadInfo(id_thread: u32, info: *mut GuiThreadInfo) -> i32;
     }
 
     #[link(name = "imm32")]
@@ -1817,6 +1922,147 @@ mod platform {
         }
     }
 
+    unsafe extern "system" fn workspace_win_event_hook(
+        _hook: isize,
+        event: u32,
+        hwnd: isize,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if !WORKSPACE_GUARD_ACTIVE.load(Ordering::Acquire) || hwnd == 0 {
+            return;
+        }
+        if event == EVENT_OBJECT_SHOW && (id_object != OBJID_WINDOW || id_child != 0) {
+            return;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if root != 0 { root } else { hwnd };
+        let Ok(monitors) = collect_active_monitors() else {
+            return;
+        };
+        let Some(vdd) = monitors.iter().find(|m| m.is_virtual) else {
+            return;
+        };
+        if monitors.iter().all(|m| m.is_virtual) {
+            return;
+        }
+        if let RelocateOutcome::AccessDenied(rect) =
+            relocate_single_window(target, &monitors, vdd, dragged_hwnd())
+        {
+            dispatch_elevated_relocate_if_needed(vec![(target, rect)], false);
+        }
+    }
+
+    fn install_workspace_hooks() {
+        let already = !CURTAIN_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_hooks
+            .is_empty();
+        if already {
+            return;
+        }
+        let events = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+        ];
+        let mut installed = Vec::with_capacity(events.len());
+        for (min_ev, max_ev) in events {
+            let hook = unsafe {
+                SetWinEventHook(
+                    min_ev,
+                    max_ev,
+                    0,
+                    workspace_win_event_hook,
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if hook != 0 {
+                installed.push(hook);
+            }
+        }
+        CURTAIN_STATE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_hooks = installed;
+    }
+
+    fn uninstall_workspace_hooks() {
+        let hooks = {
+            let mut state = CURTAIN_STATE.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.workspace_hooks)
+        };
+        for hook in hooks {
+            if hook != 0 {
+                unsafe {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
+        }
+    }
+
+    fn stop_workspace_timers(hwnd: isize) {
+        for id in [WORKSPACE_GUARD_TIMER_ID, WORKSPACE_RESYNC_TIMER_ID] {
+            unsafe { KillTimer(hwnd, id) };
+        }
+    }
+
+    fn workspace_guard_sweep() {
+        if !WORKSPACE_GUARD_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(monitors) = collect_active_monitors() else {
+            return;
+        };
+        let Some(vdd) = monitors.iter().find(|m| m.is_virtual) else {
+            return;
+        };
+        if monitors.iter().all(|m| m.is_virtual) {
+            return;
+        }
+        if !vdd.is_primary {
+            let _ = dpi_scale::ensure_virtual_display_primary();
+        }
+        if let Ok((_, denied)) = relocate_windows_to_virtual_display_detailed() {
+            if !denied.is_empty() {
+                dispatch_elevated_relocate_if_needed(denied, false);
+            }
+        }
+    }
+
+    pub(super) fn set_virtual_workspace_guard(lease_id: Option<String>) {
+        let active = lease_id.is_some();
+        *WORKSPACE_GUARD_LEASE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = lease_id;
+        WORKSPACE_GUARD_ACTIVE.store(active, Ordering::Release);
+        if !active {
+            ELEVATED_RELOCATE_LIMITER
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reset();
+        }
+        let hwnd = if active {
+            worker_hwnd().unwrap_or(0)
+        } else {
+            CURTAIN_STATE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cmd_hwnd
+        };
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_WORKSPACE_GUARD, usize::from(active), 0);
+            }
+        }
+    }
+
     fn reassert_curtain_topmost(hwnd: isize) {
         unsafe {
             let _ = SetWindowPos(
@@ -2010,9 +2256,38 @@ mod platform {
                 }
                 0
             }
+            WM_APP_WORKSPACE_GUARD => {
+                if WORKSPACE_GUARD_ACTIVE.load(Ordering::Acquire) {
+                    install_workspace_hooks();
+                    SetTimer(
+                        hwnd,
+                        WORKSPACE_GUARD_TIMER_ID,
+                        WORKSPACE_GUARD_INTERVAL_MS,
+                        null(),
+                    );
+                    SetTimer(
+                        hwnd,
+                        WORKSPACE_RESYNC_TIMER_ID,
+                        WORKSPACE_RESYNC_DELAY_MS,
+                        null(),
+                    );
+                } else {
+                    uninstall_workspace_hooks();
+                    stop_workspace_timers(hwnd);
+                }
+                0
+            }
             WM_DISPLAYCHANGE => {
                 if curtain_status().curtain_desired {
                     SetTimer(hwnd, RESYNC_TIMER_ID, 25, null());
+                }
+                if WORKSPACE_GUARD_ACTIVE.load(Ordering::Acquire) {
+                    SetTimer(
+                        hwnd,
+                        WORKSPACE_RESYNC_TIMER_ID,
+                        WORKSPACE_RESYNC_DELAY_MS,
+                        null(),
+                    );
                 }
                 if super::is_physical_display_excluded() {
                     super::notify_physical_exclusion_drift();
@@ -2029,9 +2304,24 @@ mod platform {
                 }
                 0
             }
+            WM_TIMER if matches!(wparam, WORKSPACE_RESYNC_TIMER_ID | WORKSPACE_GUARD_TIMER_ID) => {
+                let active = WORKSPACE_GUARD_ACTIVE.load(Ordering::Acquire);
+                if wparam == WORKSPACE_RESYNC_TIMER_ID || !active {
+                    KillTimer(hwnd, wparam);
+                }
+                if active {
+                    workspace_guard_sweep();
+                    if wparam == WORKSPACE_RESYNC_TIMER_ID && curtain_status().curtain_desired {
+                        resync_curtain();
+                    }
+                }
+                0
+            }
             WM_DESTROY => {
                 uninstall_foreground_hook();
+                uninstall_workspace_hooks();
                 stop_curtain_timers(hwnd);
+                stop_workspace_timers(hwnd);
                 destroy_all_curtain_windows();
                 brightness::restore_sync();
                 0
@@ -2666,10 +2956,34 @@ mod platform {
         )
     }
 
+    enum RelocateOutcome {
+        Skipped,
+        Moved,
+        AccessDenied(Rect),
+    }
+
+    fn dragged_hwnd() -> isize {
+        let mut info: GuiThreadInfo = unsafe { std::mem::zeroed() };
+        info.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
+        if unsafe { GetGUIThreadInfo(0, &mut info) } != 0 && (info.flags & GUI_INMOVESIZE) != 0 {
+            if info.hwnd_move_size != 0 {
+                return info.hwnd_move_size;
+            }
+            return info.hwnd_capture;
+        }
+        0
+    }
+
+    fn last_error_is_access_denied() -> bool {
+        std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED)
+    }
+
     struct RelocateCtx {
         monitors: Vec<ActiveMonitorInfo>,
         vdd: ActiveMonitorInfo,
+        drag_hwnd: isize,
         moved: usize,
+        access_denied: Vec<(isize, Rect)>,
     }
 
     fn rect_center_in(rect: Rect, bounds: Rect) -> bool {
@@ -2678,14 +2992,21 @@ mod platform {
         cx >= bounds.left && cx < bounds.right && cy >= bounds.top && cy < bounds.bottom
     }
 
-    unsafe extern "system" fn relocate_window_proc(hwnd: isize, lparam: isize) -> i32 {
-        let ctx = &mut *(lparam as *mut RelocateCtx);
+    unsafe fn relocate_single_window(
+        hwnd: isize,
+        monitors: &[ActiveMonitorInfo],
+        vdd: &ActiveMonitorInfo,
+        drag_hwnd: isize,
+    ) -> RelocateOutcome {
+        if drag_hwnd != 0 && hwnd == drag_hwnd {
+            return RelocateOutcome::Skipped;
+        }
         if IsWindowVisible(hwnd) == 0 {
-            return 1;
+            return RelocateOutcome::Skipped;
         }
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
-            return 1;
+            return RelocateOutcome::Skipped;
         }
         let mut cloaked: u32 = 0;
         if DwmGetWindowAttribute(
@@ -2696,14 +3017,14 @@ mod platform {
         ) == 0
             && cloaked != 0
         {
-            return 1;
+            return RelocateOutcome::Skipped;
         }
         let mut cls_buf = [0u16; 128];
         let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
         if cls_len > 0 {
             let class_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
             if should_skip_relocate_class(&class_name) {
-                return 1;
+                return RelocateOutcome::Skipped;
             }
         }
         if IsIconic(hwnd) != 0 {
@@ -2712,22 +3033,24 @@ mod platform {
             if GetWindowPlacement(hwnd, &mut wp) != 0
                 && wp.normal_position.right > wp.normal_position.left
                 && wp.normal_position.bottom > wp.normal_position.top
-                && !rect_center_in(wp.normal_position, ctx.vdd.rect)
+                && !rect_center_in(wp.normal_position, vdd.rect)
             {
-                let src_work = ctx
-                    .monitors
+                let orig = wp.normal_position;
+                let src_work = monitors
                     .iter()
-                    .find(|m| !m.is_virtual && rect_center_in(wp.normal_position, m.rect))
+                    .find(|m| !m.is_virtual && rect_center_in(orig, m.rect))
                     .map(|m| m.work)
-                    .unwrap_or(wp.normal_position);
-                wp.normal_position =
-                    fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                    .unwrap_or(orig);
+                wp.normal_position = fit_rect_into_work_area(orig, src_work, vdd.work);
                 wp.show_cmd = SW_SHOWMINIMIZED;
                 if SetWindowPlacement(hwnd, &wp) != 0 {
-                    ctx.moved += 1;
+                    return RelocateOutcome::Moved;
+                }
+                if last_error_is_access_denied() {
+                    return RelocateOutcome::AccessDenied(orig);
                 }
             }
-            return 1;
+            return RelocateOutcome::Skipped;
         }
 
         let mut rect = Rect::default();
@@ -2735,14 +3058,13 @@ mod platform {
             || rect.right <= rect.left
             || rect.bottom <= rect.top
         {
-            return 1;
+            return RelocateOutcome::Skipped;
         }
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if hmon == ctx.vdd.hmonitor {
-            return 1;
+        if hmon == vdd.hmonitor {
+            return RelocateOutcome::Skipped;
         }
-        let src_work = ctx
-            .monitors
+        let src_work = monitors
             .iter()
             .find(|m| m.hmonitor == hmon)
             .map(|m| m.work)
@@ -2753,44 +3075,64 @@ mod platform {
             wp.length = std::mem::size_of::<WindowPlacement>() as u32;
             if GetWindowPlacement(hwnd, &mut wp) != 0 {
                 wp.normal_position =
-                    fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                    fit_rect_into_work_area(wp.normal_position, src_work, vdd.work);
                 wp.show_cmd = SW_SHOWNOACTIVATE as u32;
                 if SetWindowPlacement(hwnd, &wp) != 0 {
                     wp.show_cmd = SW_SHOWMAXIMIZED;
                     let _ = SetWindowPlacement(hwnd, &wp);
-                    ctx.moved += 1;
+                    return RelocateOutcome::Moved;
+                }
+                if last_error_is_access_denied() {
+                    return RelocateOutcome::AccessDenied(rect);
                 }
             }
-        } else {
-            let target = fit_rect_into_work_area(rect, src_work, ctx.vdd.work);
-            if SetWindowPos(
-                hwnd,
-                0,
-                target.left,
-                target.top,
-                target.right - target.left,
-                target.bottom - target.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            ) != 0
-            {
-                ctx.moved += 1;
-            }
+            return RelocateOutcome::Skipped;
+        }
+
+        let target = fit_rect_into_work_area(rect, src_work, vdd.work);
+        if SetWindowPos(
+            hwnd,
+            0,
+            target.left,
+            target.top,
+            target.right - target.left,
+            target.bottom - target.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        ) != 0
+        {
+            return RelocateOutcome::Moved;
+        }
+        if last_error_is_access_denied() {
+            return RelocateOutcome::AccessDenied(rect);
+        }
+        RelocateOutcome::Skipped
+    }
+
+    unsafe extern "system" fn relocate_window_proc(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut RelocateCtx);
+        match relocate_single_window(hwnd, &ctx.monitors, &ctx.vdd, ctx.drag_hwnd) {
+            RelocateOutcome::Moved => ctx.moved += 1,
+            RelocateOutcome::AccessDenied(rect) => ctx.access_denied.push((hwnd, rect)),
+            RelocateOutcome::Skipped => {}
         }
         1
     }
 
-    fn relocate_windows_to_virtual_display() -> Result<usize, String> {
+    fn relocate_windows_to_virtual_display_detailed() -> Result<(usize, Vec<(isize, Rect)>), String>
+    {
         let monitors = collect_active_monitors().map_err(str::to_string)?;
         let Some(vdd) = monitors.iter().find(|m| m.is_virtual).cloned() else {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         };
         if monitors.iter().all(|m| m.is_virtual) {
-            return Ok(0);
+            return Ok((0, Vec::new()));
         }
         let mut ctx = RelocateCtx {
             monitors,
             vdd,
+            drag_hwnd: dragged_hwnd(),
             moved: 0,
+            access_denied: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(
@@ -2798,12 +3140,58 @@ mod platform {
                 (&mut ctx as *mut RelocateCtx) as isize,
             );
         }
-        Ok(ctx.moved)
+        ctx.access_denied.sort_by_key(|&(hwnd, _)| hwnd);
+        Ok((ctx.moved, ctx.access_denied))
+    }
+
+    fn dispatch_elevated_relocate_if_needed(mut denied: Vec<(isize, Rect)>, sync_call: bool) {
+        if cfg!(test) || denied.is_empty() {
+            return;
+        }
+        let Some(lease_id) = WORKSPACE_GUARD_LEASE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        denied.sort_by_key(|&(hwnd, _)| hwnd);
+        let allowed = ELEVATED_RELOCATE_LIMITER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .try_begin(Instant::now(), &denied);
+        if !allowed {
+            return;
+        }
+        let run = move || {
+            if let Err(error) = crate::vdd_client::relocate_windows(lease_id) {
+                eprintln!("提权虚拟屏窗口迁移失败: {error}");
+            }
+            ELEVATED_RELOCATE_LIMITER
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish();
+        };
+        if sync_call {
+            run();
+        } else if std::thread::Builder::new()
+            .name("homelook-vdd-relocate".to_string())
+            .spawn(run)
+            .is_err()
+        {
+            ELEVATED_RELOCATE_LIMITER
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish();
+        }
     }
 
     pub(super) fn prepare_virtual_workspace() -> Result<usize, String> {
         let _ = dpi_scale::ensure_virtual_display_primary()?;
-        let moved = relocate_windows_to_virtual_display()?;
+        let (moved, denied) = relocate_windows_to_virtual_display_detailed()?;
+        if !denied.is_empty() {
+            dispatch_elevated_relocate_if_needed(denied, true);
+        }
         if curtain_status().curtain_desired {
             request_curtain_resync();
         }
@@ -2840,6 +3228,8 @@ mod platform {
             assert_eq!(std::mem::size_of::<MonitorInfoExW>(), 104);
             assert_eq!(std::mem::size_of::<DisplayDeviceW>(), 840);
             assert_eq!(std::mem::size_of::<WindowPlacement>(), 44);
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(std::mem::size_of::<GuiThreadInfo>(), 72);
             assert_eq!(super::super::compute_dpi_scale_rel(125, -4, 2), (-3, 125));
             assert_eq!(super::super::compute_dpi_scale_rel(100, -4, 2), (-4, 100));
             assert_eq!(super::super::compute_dpi_scale_rel(200, -4, 2), (0, 200));
@@ -2901,6 +3291,31 @@ mod platform {
                 fit_rect_into_work_area(oversized, src_work, dst_work),
                 Rect { left: 0, top: 0, right: 3024, bottom: 1850 }
             );
+        }
+
+        #[test]
+        fn elevated_relocate_limiter_debounces_and_caps_retries() {
+            let mut limiter = ElevatedRelocateLimiter::new();
+            let t0 = Instant::now();
+            let sig_a = [(101isize, Rect { left: -3840, top: 0, right: -1920, bottom: 1213 })];
+            let sig_b = [(202isize, Rect { left: -3200, top: 100, right: -2000, bottom: 900 })];
+
+            assert!(!limiter.try_begin(t0, &[]));
+            assert!(limiter.try_begin(t0, &sig_a));
+            // Rejects concurrent dispatch while in flight.
+            assert!(!limiter.try_begin(t0 + Duration::from_secs(10), &sig_b));
+            limiter.finish();
+            // Rejects same signature before SAME_SIG_COOLDOWN.
+            assert!(!limiter.try_begin(t0 + Duration::from_millis(500), &sig_a));
+            // Allows second retry for same signature after SAME_SIG_COOLDOWN.
+            assert!(limiter.try_begin(t0 + Duration::from_secs(4), &sig_a));
+            limiter.finish();
+            // Caps retries for an immutable stubborn window.
+            assert!(!limiter.try_begin(t0 + Duration::from_secs(20), &sig_a));
+            // Allows immediate dispatch (after NEW_SIG_COOLDOWN) when a different window appears.
+            assert!(limiter.try_begin(t0 + Duration::from_secs(5), &sig_b));
+            limiter.reset();
+            assert!(limiter.try_begin(t0 + Duration::from_secs(5), &sig_a));
         }
 
         #[test]

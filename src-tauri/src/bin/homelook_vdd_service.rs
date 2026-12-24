@@ -478,6 +478,7 @@ mod windows {
                 VddRequest::SetPhysicalExcluded { lease_id, excluded } => {
                     self.set_physical_excluded(&lease_id, excluded)
                 }
+                VddRequest::RelocateWindows { lease_id } => self.relocate_windows(&lease_id),
                 // A successful Release already restored the device and settings.
                 VddRequest::Shutdown
                     if !self.cleanup_needed && matches!(self.lease, Lease::Idle) =>
@@ -486,6 +487,19 @@ mod windows {
                 }
                 VddRequest::CleanupOrphaned | VddRequest::Shutdown => self.cleanup_for(client),
             }
+        }
+
+        fn relocate_windows(&mut self, lease_id: &str) -> ServiceResult<()> {
+            match &self.lease {
+                Lease::Active {
+                    lease_id: id,
+                    expires_at,
+                    ..
+                } if id == lease_id && Instant::now() <= *expires_at => {}
+                _ => return Err("no matching unexpired VDD lease".into()),
+            }
+            self.display_raw(self.session, DisplayAction::RelocateWindows)
+                .map(|_| ())
         }
 
         fn set_physical_excluded(&mut self, lease_id: &str, excluded: bool) -> ServiceResult<()> {
@@ -1715,6 +1729,7 @@ mod windows {
             backup: Option<CcdBackup>,
             keep_virtual: bool,
         },
+        RelocateWindows,
     }
 
     impl DisplayAction {
@@ -1760,12 +1775,14 @@ mod windows {
                     }
                 }
                 Self::Apply(mode) => apply_display_action(mode),
+                Self::RelocateWindows => relocate_windows_helper_action(),
             }
         }
 
         fn run_in_session(self, session: u32) -> ServiceResult<(u32, String)> {
             // Allow each helper to start and exit while leaving time for device and XML updates.
             const HELPER_GRACE_SECS: u64 = 1;
+            let elevated = matches!(self, Self::RelocateWindows);
             let (args, timeout_secs) = match &self {
                 Self::Status => ("status".into(), 3),
                 Self::WaitInactive => (
@@ -1789,23 +1806,26 @@ mod windows {
                     let spec = backup.as_ref().map(CcdBackup::encode_cli).unwrap_or_else(|| "-".into());
                     (format!("restore-physical {mode} {spec}"), 8)
                 }
+                Self::RelocateWindows => ("relocate-windows".into(), 5),
             };
             let timeout = Duration::from_secs(timeout_secs).as_millis() as u32;
             if session == u32::MAX {
                 return self.without_session();
             }
-            let mut token = null_mut();
-            if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
-                let error = io::Error::last_os_error();
-                if matches!(
-                    error.raw_os_error(),
-                    Some(ERROR_NO_TOKEN | ERROR_CTX_WINSTATION_NOT_FOUND)
-                ) {
-                    return self.without_session();
+            let token = if elevated {
+                match create_system_session_token(session) {
+                    Ok(system_token) => system_token,
+                    Err(_) => match query_session_user_token(session)? {
+                        Some(user_token) => user_token,
+                        None => return self.without_session(),
+                    },
                 }
-                return Err(format!("WTSQueryUserToken({session}): {error}"));
-            }
-            let token = owned(token, "WTSQueryUserToken")?;
+            } else {
+                match query_session_user_token(session)? {
+                    Some(user_token) => user_token,
+                    None => return self.without_session(),
+                }
+            };
             let exe = std::env::current_exe()
                 .map_err(|error| format!("find service executable: {error}"))?;
             let exe = wide(exe.as_os_str());
@@ -1904,11 +1924,366 @@ mod windows {
                     | Self::SnapshotPhysical
                     | Self::ExcludePhysical(_)
                     | Self::RestorePhysical { .. }
+                    | Self::RelocateWindows
             ) {
                 return Err("lease owner has no interactive desktop session".into());
             }
             Ok((DISPLAY_INACTIVE, String::new()))
         }
+    }
+
+    fn query_session_user_token(session: u32) -> ServiceResult<Option<OwnedHandle>> {
+        let mut token = null_mut();
+        if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(ERROR_NO_TOKEN | ERROR_CTX_WINSTATION_NOT_FOUND)
+            ) {
+                return Ok(None);
+            }
+            return Err(format!("WTSQueryUserToken({session}): {error}"));
+        }
+        owned(token, "WTSQueryUserToken").map(Some)
+    }
+
+    fn create_system_session_token(session: u32) -> ServiceResult<OwnedHandle> {
+        let mut proc_token = null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_QUERY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                &mut proc_token,
+            )
+        } == 0
+        {
+            return Err(win_error("OpenProcessToken(current)"));
+        }
+        let proc_token = owned(proc_token, "OpenProcessToken(current)")?;
+        let mut dup_token = null_mut();
+        if unsafe {
+            DuplicateTokenEx(
+                proc_token.as_raw_handle(),
+                MAXIMUM_ALLOWED,
+                null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup_token,
+            )
+        } == 0
+        {
+            return Err(win_error("DuplicateTokenEx(system)"));
+        }
+        let dup_token = owned(dup_token, "DuplicateTokenEx(system)")?;
+        if unsafe {
+            SetTokenInformation(
+                dup_token.as_raw_handle(),
+                TOKEN_SESSION_ID,
+                (&session as *const u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(win_error("SetTokenInformation(TokenSessionId)"));
+        }
+        Ok(dup_token)
+    }
+
+    fn enable_per_monitor_dpi_awareness() {
+        unsafe {
+            let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+            if !user32.is_null() {
+                let proc_name = b"SetProcessDpiAwarenessContext\0";
+                let proc = GetProcAddress(user32, proc_name.as_ptr().cast());
+                if !proc.is_null() {
+                    let set_ctx: extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
+                    if set_ctx(-4) != 0 {
+                        return;
+                    }
+                }
+            }
+            let _ = SetProcessDPIAware();
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct HelperMonitorInfo {
+        hmonitor: isize,
+        rect: Rect,
+        work: Rect,
+        is_virtual: bool,
+    }
+
+    fn is_virtual_display_text_helper(id: &str, description: &str) -> bool {
+        let id = id.to_ascii_uppercase();
+        let desc = description.to_ascii_uppercase();
+        id.split(['\\', '#']).any(|part| part == "MTT1337")
+            || id.contains("MTTVDD")
+            || id.contains("RDPIDD")
+            || ["VDD BY MTT", "MOONLIGHTWEB VIRTUAL", "MTTVDD"]
+                .iter()
+                .any(|needle| desc.contains(needle))
+    }
+
+    fn is_virtual_monitor_device_helper(device_name: &[u16; 32]) -> bool {
+        for index in 0..8u32 {
+            let mut dev: DisplayDevice = unsafe { zeroed() };
+            dev.size = size_of::<DisplayDevice>() as u32;
+            let ok = unsafe {
+                EnumDisplayDevicesW(
+                    device_name.as_ptr(),
+                    index,
+                    &mut dev,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            };
+            if ok == 0 {
+                break;
+            }
+            if dev.flags & DISPLAY_DEVICE_ACTIVE == 0 {
+                continue;
+            }
+            if is_virtual_display_text_helper(
+                &wide_string(&dev.id),
+                &wide_string(&dev.description),
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    unsafe extern "system" fn helper_enum_monitor_proc(
+        monitor: isize,
+        _hdc: isize,
+        _rect: *mut Rect,
+        data: isize,
+    ) -> i32 {
+        let monitors = &mut *(data as *mut Vec<HelperMonitorInfo>);
+        let mut info: MonitorInfoExW = zeroed();
+        info.size = size_of::<MonitorInfoExW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) != 0 {
+            monitors.push(HelperMonitorInfo {
+                hmonitor: monitor,
+                rect: info.monitor,
+                work: info.work,
+                is_virtual: is_virtual_monitor_device_helper(&info.device),
+            });
+        }
+        1
+    }
+
+    fn helper_fit_rect_into_work_area(win_rect: Rect, src_work: Rect, dst_work: Rect) -> Rect {
+        let dst_w = (dst_work.right - dst_work.left).max(1);
+        let dst_h = (dst_work.bottom - dst_work.top).max(1);
+        let min_w = 160.min(dst_w);
+        let min_h = 120.min(dst_h);
+        let win_w = (win_rect.right - win_rect.left).clamp(min_w, dst_w);
+        let win_h = (win_rect.bottom - win_rect.top).clamp(min_h, dst_h);
+        let rel_x = win_rect.left.saturating_sub(src_work.left);
+        let rel_y = win_rect.top.saturating_sub(src_work.top);
+        let max_left = (dst_work.right - win_w).max(dst_work.left);
+        let max_top = (dst_work.bottom - win_h).max(dst_work.top);
+        let left = dst_work
+            .left
+            .saturating_add(rel_x)
+            .clamp(dst_work.left, max_left);
+        let top = dst_work
+            .top
+            .saturating_add(rel_y)
+            .clamp(dst_work.top, max_top);
+        Rect {
+            left,
+            top,
+            right: left + win_w,
+            bottom: top + win_h,
+        }
+    }
+
+    fn helper_rect_center_in(rect: Rect, bounds: Rect) -> bool {
+        let cx = rect.left + (rect.right - rect.left) / 2;
+        let cy = rect.top + (rect.bottom - rect.top) / 2;
+        cx >= bounds.left && cx < bounds.right && cy >= bounds.top && cy < bounds.bottom
+    }
+
+    fn helper_should_skip_relocate_class(class_name: &str) -> bool {
+        matches!(
+            class_name,
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Progman"
+                | "WorkerW"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "DV2ControlHost"
+                | "HomeLookPrivacyCurtain"
+                | "HomeLookPrivacyCmd"
+                | "IME"
+                | "MSCTFIME UI"
+                | "MsgrIMEWindowClass"
+                | "EdgeUiInputTopWndClass"
+                | "Windows.UI.Core.CoreWindow"
+        )
+    }
+
+    fn helper_dragged_hwnd() -> isize {
+        let mut info: GuiThreadInfo = unsafe { zeroed() };
+        info.cb_size = size_of::<GuiThreadInfo>() as u32;
+        if unsafe { GetGUIThreadInfo(0, &mut info) } != 0 && (info.flags & GUI_INMOVESIZE) != 0 {
+            if info.hwnd_move_size != 0 {
+                return info.hwnd_move_size;
+            }
+            return info.hwnd_capture;
+        }
+        0
+    }
+
+    struct HelperRelocateCtx {
+        monitors: Vec<HelperMonitorInfo>,
+        vdd: HelperMonitorInfo,
+        drag_hwnd: isize,
+        moved: usize,
+    }
+
+    unsafe extern "system" fn helper_relocate_window_proc(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut HelperRelocateCtx);
+        if ctx.drag_hwnd != 0 && hwnd == ctx.drag_hwnd {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if cls_len > 0 {
+            let class_name = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+            if helper_should_skip_relocate_class(&class_name) {
+                return 1;
+            }
+        }
+        if IsIconic(hwnd) != 0 {
+            let mut wp: WindowPlacement = zeroed();
+            wp.length = size_of::<WindowPlacement>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0
+                && wp.normal_position.right > wp.normal_position.left
+                && wp.normal_position.bottom > wp.normal_position.top
+                && !helper_rect_center_in(wp.normal_position, ctx.vdd.rect)
+            {
+                let src_work = ctx
+                    .monitors
+                    .iter()
+                    .find(|m| !m.is_virtual && helper_rect_center_in(wp.normal_position, m.rect))
+                    .map(|m| m.work)
+                    .unwrap_or(wp.normal_position);
+                wp.normal_position =
+                    helper_fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                wp.show_cmd = SW_SHOWMINIMIZED;
+                if SetWindowPlacement(hwnd, &wp) != 0 {
+                    ctx.moved += 1;
+                }
+            }
+            return 1;
+        }
+        let mut rect = Rect::default();
+        if GetWindowRect(hwnd, &mut rect) == 0
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return 1;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon == ctx.vdd.hmonitor {
+            return 1;
+        }
+        let src_work = ctx
+            .monitors
+            .iter()
+            .find(|m| m.hmonitor == hmon)
+            .map(|m| m.work)
+            .unwrap_or(rect);
+        if IsZoomed(hwnd) != 0 {
+            let mut wp: WindowPlacement = zeroed();
+            wp.length = size_of::<WindowPlacement>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                wp.normal_position =
+                    helper_fit_rect_into_work_area(wp.normal_position, src_work, ctx.vdd.work);
+                wp.show_cmd = SW_SHOWNOACTIVATE;
+                if SetWindowPlacement(hwnd, &wp) != 0 {
+                    wp.show_cmd = SW_SHOWMAXIMIZED;
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                    ctx.moved += 1;
+                }
+            }
+        } else {
+            let target = helper_fit_rect_into_work_area(rect, src_work, ctx.vdd.work);
+            if SetWindowPos(
+                hwnd,
+                0,
+                target.left,
+                target.top,
+                target.right - target.left,
+                target.bottom - target.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            ) != 0
+            {
+                ctx.moved += 1;
+            }
+        }
+        1
+    }
+
+    fn relocate_windows_helper_action() -> (u32, String) {
+        enable_per_monitor_dpi_awareness();
+        let mut monitors: Vec<HelperMonitorInfo> = Vec::new();
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                0,
+                null(),
+                helper_enum_monitor_proc,
+                (&mut monitors as *mut Vec<HelperMonitorInfo>) as isize,
+            )
+        };
+        if ok == 0 {
+            return (DISPLAY_ERROR, win_error("EnumDisplayMonitors"));
+        }
+        let Some(vdd) = monitors.iter().find(|m| m.is_virtual).cloned() else {
+            return (DISPLAY_ACTIVE, "moved=0".into());
+        };
+        if monitors.iter().all(|m| m.is_virtual) {
+            return (DISPLAY_ACTIVE, "moved=0".into());
+        }
+        let mut ctx = HelperRelocateCtx {
+            monitors,
+            vdd,
+            drag_hwnd: helper_dragged_hwnd(),
+            moved: 0,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                helper_relocate_window_proc,
+                (&mut ctx as *mut HelperRelocateCtx) as isize,
+            );
+        }
+        (DISPLAY_ACTIVE, format!("moved={}", ctx.moved))
     }
 
     fn read_helper_stdout(pipe: &OwnedHandle) -> String {
@@ -2061,6 +2436,7 @@ mod windows {
                     Err(_) => return DISPLAY_ERROR,
                 }
             }
+            Some("relocate-windows") => DisplayAction::RelocateWindows,
             _ => return DISPLAY_ERROR,
         };
         if args.next().is_some() {
@@ -2381,6 +2757,76 @@ mod windows {
         pub const DM_PELSWIDTH: u32 = 0x0008_0000;
         pub const DM_PELSHEIGHT: u32 = 0x0010_0000;
         pub const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+        pub const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+        pub const TOKEN_DUPLICATE: u32 = 0x0002;
+        pub const TOKEN_QUERY: u32 = 0x0008;
+        pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+        pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+        pub const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        pub const SECURITY_IMPERSONATION: u32 = 2;
+        pub const TOKEN_PRIMARY: u32 = 1;
+        pub const TOKEN_SESSION_ID: u32 = 12;
+        pub const GWL_EXSTYLE: i32 = -20;
+        pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+        pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+        pub const DWMWA_CLOAKED: u32 = 14;
+        pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        pub const SW_SHOWMINIMIZED: u32 = 2;
+        pub const SW_SHOWMAXIMIZED: u32 = 3;
+        pub const SW_SHOWNOACTIVATE: u32 = 4;
+        pub const SWP_NOZORDER: u32 = 0x0004;
+        pub const SWP_NOACTIVATE: u32 = 0x0010;
+        pub const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+        pub const GUI_INMOVESIZE: u32 = 0x0002;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Rect {
+            pub left: i32,
+            pub top: i32,
+            pub right: i32,
+            pub bottom: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct Point {
+            pub x: i32,
+            pub y: i32,
+        }
+
+        #[repr(C)]
+        pub struct MonitorInfoExW {
+            pub size: u32,
+            pub monitor: Rect,
+            pub work: Rect,
+            pub flags: u32,
+            pub device: [u16; 32],
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct WindowPlacement {
+            pub length: u32,
+            pub flags: u32,
+            pub show_cmd: u32,
+            pub min_position: Point,
+            pub max_position: Point,
+            pub normal_position: Rect,
+        }
+
+        #[repr(C)]
+        pub struct GuiThreadInfo {
+            pub cb_size: u32,
+            pub flags: u32,
+            pub hwnd_active: isize,
+            pub hwnd_focus: isize,
+            pub hwnd_capture: isize,
+            pub hwnd_menu_owner: isize,
+            pub hwnd_move_size: isize,
+            pub hwnd_caret: isize,
+            pub rc_caret: Rect,
+        }
 
         #[repr(C)]
         pub struct ServiceTableEntry {
@@ -2594,6 +3040,25 @@ mod windows {
                 data_len: u32,
             ) -> i32;
             pub fn RegCloseKey(hkey: HKey) -> i32;
+            pub fn OpenProcessToken(
+                process: Handle,
+                desired_access: u32,
+                token: *mut Handle,
+            ) -> i32;
+            pub fn DuplicateTokenEx(
+                existing_token: Handle,
+                desired_access: u32,
+                token_attributes: *const SecurityAttributes,
+                impersonation_level: u32,
+                token_type: u32,
+                new_token: *mut Handle,
+            ) -> i32;
+            pub fn SetTokenInformation(
+                token: Handle,
+                token_info_class: u32,
+                token_info: *const c_void,
+                token_info_length: u32,
+            ) -> i32;
         }
 
         #[link(name = "kernel32")]
@@ -2665,6 +3130,19 @@ mod windows {
                 size: u32,
             ) -> i32;
             pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+            pub fn GetCurrentProcess() -> Handle;
+            pub fn GetModuleHandleW(module_name: *const u16) -> Handle;
+            pub fn GetProcAddress(module: Handle, proc_name: *const i8) -> *const c_void;
+        }
+
+        #[link(name = "dwmapi")]
+        extern "system" {
+            pub fn DwmGetWindowAttribute(
+                hwnd: isize,
+                attr: u32,
+                value: *mut c_void,
+                size: u32,
+            ) -> i32;
         }
 
         #[link(name = "user32")]
@@ -2705,6 +3183,38 @@ mod windows {
             pub fn DisplayConfigGetDeviceInfo(
                 request_packet: *mut DisplayConfigDeviceInfoHeader,
             ) -> i32;
+            pub fn SetProcessDPIAware() -> i32;
+            pub fn EnumDisplayMonitors(
+                hdc: isize,
+                clip: *const Rect,
+                callback: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
+                data: isize,
+            ) -> i32;
+            pub fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfoExW) -> i32;
+            pub fn EnumWindows(
+                callback: unsafe extern "system" fn(isize, isize) -> i32,
+                lparam: isize,
+            ) -> i32;
+            pub fn IsWindowVisible(hwnd: isize) -> i32;
+            pub fn IsIconic(hwnd: isize) -> i32;
+            pub fn IsZoomed(hwnd: isize) -> i32;
+            #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
+            pub fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+            pub fn GetClassNameW(hwnd: isize, class_name: *mut u16, max_count: i32) -> i32;
+            pub fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+            pub fn GetWindowPlacement(hwnd: isize, placement: *mut WindowPlacement) -> i32;
+            pub fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
+            pub fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+            pub fn SetWindowPos(
+                hwnd: isize,
+                insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
+            pub fn GetGUIThreadInfo(id_thread: u32, info: *mut GuiThreadInfo) -> i32;
         }
 
         #[link(name = "cfgmgr32")]
@@ -3054,6 +3564,54 @@ mod windows {
                 *expires_at = Instant::now() - Duration::from_millis(1);
             }
             assert!(state.execute(heartbeat("test", owner.pid), &owner).is_err());
+        }
+
+        #[test]
+        fn relocate_windows_requires_matching_unexpired_lease_and_has_exact_layouts() {
+            test_stop_event();
+            assert_eq!(size_of::<MonitorInfoExW>(), 104);
+            assert_eq!(size_of::<WindowPlacement>(), 44);
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(size_of::<GuiThreadInfo>(), 72);
+
+            let mut state = ServiceState::new(true);
+            let owner = Client {
+                pid: 42,
+                session: 1,
+            };
+            let other = Client {
+                pid: 43,
+                session: 1,
+            };
+            assert!(state
+                .execute(VddRequest::RelocateWindows { lease_id: "test".into() }, &owner)
+                .is_err());
+            state.lease = Lease::Active {
+                lease_id: "test".into(),
+                owner_pid: owner.pid,
+                mode: (1920, 1080, 60),
+                expires_at: Instant::now() + Duration::from_secs(10),
+            };
+            assert!(state
+                .execute(VddRequest::RelocateWindows { lease_id: "test".into() }, &other)
+                .is_err());
+            assert!(state
+                .execute(VddRequest::RelocateWindows { lease_id: "wrong".into() }, &owner)
+                .is_err());
+            assert!(state
+                .execute(VddRequest::RelocateWindows { lease_id: "test".into() }, &owner)
+                .is_ok());
+
+            let src_work = Rect { left: -3840, top: 0, right: 0, bottom: 2112 };
+            let dst_work = Rect { left: 0, top: 0, right: 3024, bottom: 1850 };
+            assert_eq!(
+                helper_fit_rect_into_work_area(
+                    Rect { left: -3840, top: 0, right: -1920, bottom: 1213 },
+                    src_work,
+                    dst_work,
+                ),
+                Rect { left: 0, top: 0, right: 1920, bottom: 1213 }
+            );
         }
 
         #[test]

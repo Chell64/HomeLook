@@ -99,6 +99,9 @@ pub enum VddRequest {
         lease_id: String,
         excluded: bool,
     },
+    RelocateWindows {
+        lease_id: String,
+    },
     CleanupOrphaned,
     Shutdown,
 }
@@ -206,6 +209,7 @@ mod tests {
             json!({"op": "release", "lease_id": "demo"}),
             json!({"op": "set_physical_excluded", "lease_id": "demo", "excluded": true}),
             json!({"op": "set_physical_excluded", "lease_id": "demo", "excluded": false}),
+            json!({"op": "relocate_windows", "lease_id": "demo"}),
             json!({"op": "cleanup_orphaned"}),
             json!({"op": "shutdown"}),
         ];

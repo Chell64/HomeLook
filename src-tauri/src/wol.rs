@@ -248,22 +248,22 @@ mod tests {
         assert_eq!(macos_default_interface("interface: utun2"), Some("utun2"));
         assert_eq!(macos_interface_mac("utun2: flags=8051\n\tinet 10.0.0.1"), None);
         assert!(!is_valid_hardware_mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x00]));
-        assert!(is_valid_hardware_mac([0xb0, 0xf1, 0xd8, 0x74, 0x56, 0x00]));
+        assert!(is_valid_hardware_mac([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]));
 
         let ports = "\
 Hardware Port: Ethernet Adapter (en4)\n\
 Device: en4\n\
-Ethernet Address: 62:a9:84:34:bb:2d\n\n\
+Ethernet Address: 02:aa:bb:cc:dd:01\n\n\
 Hardware Port: Wi-Fi\n\
 Device: en0\n\
-Ethernet Address: b0:f1:d8:74:56:00\n";
+Ethernet Address: 02:aa:bb:cc:dd:02\n";
         assert_eq!(
             macos_hardware_port_mac(ports, "utun7"),
-            Some([0xb0, 0xf1, 0xd8, 0x74, 0x56, 0x00])
+            Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02])
         );
         assert_eq!(
             macos_hardware_port_mac(ports, "en4"),
-            Some([0x62, 0xa9, 0x84, 0x34, 0xbb, 0x2d])
+            Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01])
         );
     }
 

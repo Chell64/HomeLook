@@ -2350,8 +2350,8 @@ async function checkLanIceMacImeAndHdrHint() {
   });
   const pcChecking = new FakePeerConnection("checking");
   const pcConnected = new FakePeerConnection("connected");
-  pcChecking.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.168.5.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
-  pcConnected.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.168.5.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  pcChecking.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.0.2.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  pcConnected.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.0.2.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
   assert.equal(added.length, 2);
   await lanSim.runTo(100);
   assert.equal(added.length, 2);
@@ -2534,7 +2534,7 @@ async function checkLanIceMacImeAndHdrHint() {
   };
   const activeOwned = {
     id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true,
-    device: { display: "virtual", gpu: "NVIDIA GeForce RTX 5070 Ti Laptop GPU", key: "moonlightweb-virtual-display", model: "MoonlightWeb Virtual Display", owned: true }
+    device: { display: "virtual", gpu: "Test Virtual GPU", key: "moonlightweb-virtual-display", model: "MoonlightWeb Virtual Display", owned: true }
   };
   let ownedVddEnabled = false;
   const ownedSwitches = [];
@@ -2613,7 +2613,7 @@ async function checkLanIceMacImeAndHdrHint() {
       getUserMedia: async () => ({}),
       enumerateDevices: async () => [
         { kind: "audioinput", deviceId: "default", label: "Default" },
-        { kind: "audioinput", deviceId: "mic-builtin", label: "MacBook Pro 麦克风" },
+        { kind: "audioinput", deviceId: "mic-builtin", label: "内置麦克风" },
         { kind: "audioinput", deviceId: "mic-usb", label: "USB 桌面麦克风" }
       ]
     }

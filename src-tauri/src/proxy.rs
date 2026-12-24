@@ -1,9 +1,8 @@
 use crate::host::{
-    build_direct_http_client, configure_hidden_command, default_stun_servers_fallback,
-    fallback_cached_bootstrap_peers, find_easytier_cli, find_easytier_core,
-    patch_stream_settings_with_emit, resolve_bootstrap_peers_direct, resolve_stun_servers_direct,
-    unix_now, HandshakeResponse, HostManager, StreamSettings, HANDSHAKE_PORT, HOST_RPC_PORT,
-    MOONLIGHT_HTTPS_PORT,
+    build_direct_http_client, configure_hidden_command, fallback_cached_bootstrap_peers,
+    find_easytier_cli, find_easytier_core, patch_stream_settings_with_emit,
+    resolve_bootstrap_peers_direct, unix_now, HandshakeResponse, HostManager, StreamSettings,
+    HANDSHAKE_PORT, HOST_RPC_PORT, MOONLIGHT_HTTPS_PORT,
 };
 use crate::protocol::{derive_mesh_credentials, sign_handshake, sign_host_action};
 use rand::Rng;
@@ -763,7 +762,6 @@ fn spawn_easytier_client(
     network_name: &str,
     network_secret: &str,
     bootstrap_peers: &[String],
-    stun_servers: &[String],
 ) -> Result<(Child, ClientTunnel), String> {
     let (rpc, fwd_hs, fwd_https, fwd_media_udp, v4_listen, v6_listen) = (|| -> io::Result<_> {
         let rpc = StdTcpListener::bind("127.0.0.1:0")?;
@@ -818,12 +816,6 @@ fn spawn_easytier_client(
     if fwd_media_udp != 0 {
         cmd.arg("--port-forward")
             .arg(format!("udp://127.0.0.1:{fwd_media_udp}/{target_ip}:48550"));
-    }
-    if !stun_servers.is_empty() {
-        cmd.arg("--stun-servers");
-        for server in stun_servers {
-            cmd.arg(server);
-        }
     }
     for scheme in ["tcp", "udp"] {
         cmd.arg("-l").arg(format!("{scheme}://0.0.0.0:{v4_listen}"));
@@ -1005,21 +997,12 @@ pub async fn connect_to_remote(
     tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
 
     let start_tunnel = async {
-        let (resolved_peers, stun_servers) = tokio::join!(
-            async {
-                tokio::time::timeout(
-                    Duration::from_secs(8),
-                    resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
-                )
-                .await
-                .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers))
-            },
-            async {
-                tokio::time::timeout(Duration::from_secs(4), resolve_stun_servers_direct())
-                    .await
-                    .unwrap_or_else(|_| default_stun_servers_fallback())
-            },
-        );
+        let resolved_peers = tokio::time::timeout(
+            Duration::from_secs(8),
+            resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
+        )
+        .await
+        .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers));
         if resolved_peers.is_empty() {
             return Err("无法解析任何可信的 EasyTier 引导节点".into());
         }
@@ -1036,7 +1019,6 @@ pub async fn connect_to_remote(
             &creds.network_name,
             &creds.network_secret,
             &resolved_peers,
-            &stun_servers,
         )?;
         session.attach_easytier_child(child);
         Ok(tunnel)
@@ -3709,7 +3691,7 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 (async () => {
-  // Case 1: Apple M1 Pro (native.av1=false) connecting to RTX 5070 Ti (AV1+HEVC+H264 = 0x30301)
+  // Case 1: Client without AV1 HW decode (native.av1=false) connecting to AV1+HEVC+H264 host (0x30301)
   // Deliberately omit `av1FailedHere` and `IS_WEBKIT` to mirror MoonlightWeb app.js imports.
   const m1Window = {
     __HOMELOOK_PROXY__: true,
@@ -3762,7 +3744,7 @@ const vm = require('node:vm');
   assert.equal(m1ManualAv1.video_codec, 'hevc');
   assert.ok(m1ManualAv1._hlDowngrades.some(s => s.includes('AV1')));
 
-  // Case 2: Windows RTX / M3+ (HW AV1 + HW HEVC) -> RTX host (0x30301) picks AV1; -> M1 Mac host (0x0301) picks HEVC
+  // Case 2: Client with HW AV1 + HW HEVC -> AV1+HEVC host (0x30301) picks AV1; -> HEVC-only host (0x0301) picks HEVC
   const rtxWindow = {
     __HOMELOOK_CONTEXT__: { clientHardwareCodecs: { av1: null, hevc: null, h264: null } },
   };

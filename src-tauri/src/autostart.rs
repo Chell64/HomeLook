@@ -426,13 +426,13 @@ mod tests {
     fn prelogin_plist_limits_load_to_loginwindow_only() {
         let xml = render_macos_prelogin_plist(
             "/Applications/HomeLook.app/Contents/MacOS/homelook",
-            "chell64",
+            "demo_user",
         );
         assert!(xml.contains("<string>io.homelook.prelogin</string>"));
         assert!(xml.contains("<key>LimitLoadToSessionType</key>"));
         assert!(xml.contains("<string>LoginWindow</string>"));
         assert!(!xml.contains("<string>Aqua</string>"));
         assert!(xml.contains("<string>--prelogin-host</string>"));
-        assert!(xml.contains("<string>chell64</string>"));
+        assert!(xml.contains("<string>demo_user</string>"));
     }
 }

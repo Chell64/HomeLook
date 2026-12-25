@@ -207,7 +207,7 @@ function WakeButton({
         void wake();
       }}
       onDoubleClick={(e) => e.stopPropagation()}
-      className={`inline-flex items-center justify-center gap-1 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 transition cursor-pointer disabled:opacity-60 ${
+      className={`inline-flex shrink-0 whitespace-nowrap items-center justify-center gap-1 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/15 transition cursor-pointer disabled:opacity-60 ${
         compact ? "size-5 rounded" : "px-2 py-1.5 rounded-lg bg-sky-500/10"
       }`}
     >
@@ -254,7 +254,7 @@ function MobileWebButton({ showToast }: { showToast: (message: string) => void }
         aria-haspopup="dialog"
         disabled={loading}
         onClick={() => void openAccess()}
-        className="inline-flex shrink-0 items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer disabled:opacity-60"
+        className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer disabled:opacity-60"
       >
         {loading ? <LoaderCircle className="size-3.5 animate-spin" /> : <QrCode className="size-3.5" />}
         手机扫码
@@ -779,23 +779,23 @@ export default function App() {
 
       {/* Main Content */}
       {isMac && <div className="h-5" data-tauri-drag-region />}
-      <main className={`flex-1 overflow-y-auto p-6 ${isMac ? "pt-1" : ""}`}>
+      <main className={`flex-1 min-w-0 overflow-y-auto p-4 min-[840px]:p-6 ${isMac ? "pt-1" : ""}`}>
         {tab === "remote" && (
-          <div className="h-full flex flex-col justify-between gap-4">
-            <div className="grid grid-cols-2 gap-5 flex-1">
+          <div className="min-h-full flex flex-col justify-between gap-4">
+            <div className="grid grid-cols-1 min-[780px]:grid-cols-2 gap-4 min-[840px]:gap-5 flex-1">
               {/* Local Host Card */}
-              <section className="card-surface rounded-2xl p-5 flex flex-col justify-between">
+              <section className="card-surface min-w-0 overflow-hidden rounded-2xl p-5 flex flex-col justify-between gap-4">
                 <div className="flex flex-col gap-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-sm font-bold truncate">
                         {state?.hostname || "本机"}
                       </span>
-                      <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.1] text-slate-500 dark:text-slate-300">
+                      <span className="shrink-0 text-[11px] font-semibold px-1.5 py-0.5 rounded bg-black/[0.05] dark:bg-white/[0.1] text-slate-500 dark:text-slate-300">
                         {osShortLabel(state?.os)}
                       </span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
                       <span className="text-xs text-slate-500 dark:text-slate-400">
                         允许被控
                       </span>
@@ -838,8 +838,8 @@ export default function App() {
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                       本机设备码
                     </span>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="mono text-[26px] font-bold tracking-wider select-text">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <span className="mono whitespace-nowrap text-[22px] min-[880px]:text-[26px] font-bold tracking-wider select-text">
                         {state ? formatDeviceId(state.device_id) : "--- --- ---"}
                       </span>
                       <button
@@ -847,7 +847,7 @@ export default function App() {
                         onClick={() =>
                           state && void copyText(state.device_id, "设备码", "id")
                         }
-                        className="h-8 px-2.5 rounded-lg flex items-center gap-1 text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
+                        className="h-8 shrink-0 whitespace-nowrap px-2.5 rounded-lg flex items-center gap-1 text-xs font-semibold bg-black/[0.05] dark:bg-white/[0.08] hover:bg-black/[0.09] dark:hover:bg-white/[0.14] transition cursor-pointer"
                       >
                         {copiedKey === "id" ? (
                           <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -859,12 +859,12 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/[0.035] dark:bg-white/[0.06]">
-                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                  <div className="flex min-w-0 items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/[0.035] dark:bg-white/[0.06]">
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400 shrink-0 whitespace-nowrap">
                       验证码
                     </span>
                     {editingPass ? (
-                      <div className="flex items-center gap-1 flex-1 justify-end">
+                      <div className="flex min-w-0 items-center gap-1 flex-1 justify-end">
                         <input
                           type="text"
                           value={inlinePassInput}
@@ -876,34 +876,34 @@ export default function App() {
                                 .replace(/[^A-Z0-9]/g, "")
                             )
                           }
-                          className="mono w-24 px-2 py-0.5 text-sm font-bold rounded bg-white dark:bg-slate-900 border border-sky-500 outline-none"
+                          className="mono min-w-0 w-24 flex-1 max-w-28 px-2 py-0.5 text-sm font-bold rounded bg-white dark:bg-slate-900 border border-sky-500 outline-none"
                           autoFocus
                         />
                         <button
                           type="button"
                           onClick={() => void handleApplyPasscode(inlinePassInput)}
-                          className="w-7 h-7 rounded-lg flex items-center justify-center bg-sky-500 text-white cursor-pointer"
+                          className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center bg-sky-500 text-white cursor-pointer"
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"
                           onClick={() => setEditingPass(false)}
-                          className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] cursor-pointer"
+                          className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center hover:bg-black/[0.08] dark:hover:bg-white/[0.12] cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     ) : (
                       <>
-                        <span className="mono text-[16px] font-bold tracking-[0.16em] select-text">
+                        <span className="mono min-w-0 truncate text-[15px] font-bold tracking-[0.12em] select-text">
                           {state
                             ? showPass
                               ? state.passcode
                               : "••••••"
                             : "••••••"}
                         </span>
-                        <div className="flex items-center gap-0.5">
+                        <div className="flex shrink-0 items-center gap-0.5">
                           <button
                             type="button"
                             onClick={() => setShowPass((v) => !v)}
@@ -951,7 +951,7 @@ export default function App() {
                           "bundle"
                         )
                       }
-                      className="flex-1 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer"
+                      className="flex-1 whitespace-nowrap px-2.5 py-2 rounded-xl text-xs font-semibold bg-sky-500/10 text-sky-600 dark:bg-sky-500/20 dark:text-sky-400 hover:bg-sky-500/18 transition cursor-pointer"
                     >
                       复制本机连接信息
                     </button>
@@ -1010,7 +1010,7 @@ export default function App() {
               </section>
 
               {/* Remote Connect Card */}
-              <section className="card-surface rounded-2xl p-5 flex flex-col justify-between">
+              <section className="card-surface min-w-0 overflow-hidden rounded-2xl p-5 flex flex-col justify-between gap-4">
                 <form
                   onSubmit={(e) => void handleConnectSubmit(e)}
                   className="flex flex-col gap-4"
@@ -1136,22 +1136,22 @@ export default function App() {
           <div className="flex flex-col gap-4">
             <h2 className="text-base font-bold">设备列表</h2>
             {state && state.recent_peers.length > 0 ? (
-              <div className="grid grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 min-[820px]:grid-cols-2 gap-3.5">
                 {state.recent_peers.map((peer) => (
                   <div
                     key={peer.device_id}
-                    className="card-surface rounded-2xl p-4 flex items-center justify-between gap-3"
+                    className="card-surface min-w-0 overflow-hidden rounded-2xl p-4 flex items-center justify-between gap-3"
                   >
                     <div className="flex flex-col gap-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 text-[11px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400">
                           {osShortLabel(peer.os)}
                         </span>
                         <span className="text-sm font-bold truncate">
                           {peer.hostname || "未命名主机"}
                         </span>
                       </div>
-                      <span className="mono text-xs text-slate-500 dark:text-slate-400">
+                      <span className="mono whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
                         {formatDeviceId(peer.device_id)}
                       </span>
                     </div>
@@ -1162,7 +1162,7 @@ export default function App() {
                         type="button"
                         disabled={connecting}
                         onClick={() => void handleConnectPeer(peer)}
-                        className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-60 text-white transition cursor-pointer"
+                        className="shrink-0 whitespace-nowrap px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-60 text-white transition cursor-pointer"
                       >
                         连接
                       </button>
@@ -1192,7 +1192,7 @@ export default function App() {
 
             <div className="card-surface rounded-2xl p-4 flex flex-col gap-4">
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   策略
                 </span>
                 <SegmentedGroup
@@ -1218,7 +1218,7 @@ export default function App() {
               </div>
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   画质
                 </span>
                 <SegmentedGroup
@@ -1237,7 +1237,7 @@ export default function App() {
 
               {streamSettings.quality_preset === "custom" && (
                 <div className="flex items-center justify-between gap-4 pl-2">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                  <span className="shrink-0 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
                     目标码率
                   </span>
                   <div className="flex items-center gap-3 flex-1 max-w-xs">
@@ -1262,7 +1262,7 @@ export default function App() {
               )}
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   帧率
                 </span>
                 <SegmentedGroup
@@ -1280,7 +1280,7 @@ export default function App() {
               </div>
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   分辨率
                 </span>
                 <SegmentedGroup
@@ -1305,7 +1305,7 @@ export default function App() {
 
               {streamSettings.resolution === "custom" && (
                 <div className="flex items-center justify-between gap-4 pl-2">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                  <span className="shrink-0 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
                     宽高 (px)
                   </span>
                   <div className="flex items-center gap-2">
@@ -1347,7 +1347,7 @@ export default function App() {
               )}
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   本地缩放
                 </span>
                 <SegmentedGroup
@@ -1372,7 +1372,7 @@ export default function App() {
 
               {streamSettings.scale_mode === "custom" && (
                 <div className="flex items-center justify-between gap-4 pl-2">
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                  <span className="shrink-0 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
                     缩放比例
                   </span>
                   <div className="flex items-center gap-3 flex-1 max-w-xs">
@@ -1397,7 +1397,7 @@ export default function App() {
               )}
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   远程系统缩放
                 </span>
                 <SegmentedGroup
@@ -1418,7 +1418,7 @@ export default function App() {
               </div>
 
               <div className="flex items-center justify-between gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   编码
                 </span>
                 <SegmentedGroup
@@ -1436,7 +1436,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="card-surface rounded-2xl p-4 grid grid-cols-2 gap-x-8 gap-y-3.5">
+            <div className="card-surface rounded-2xl p-4 grid grid-cols-1 min-[680px]:grid-cols-2 gap-x-8 gap-y-3.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   4:4:4 真彩
@@ -1499,8 +1499,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
+            <div className="card-surface rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 shrink-0 whitespace-nowrap">
                 <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                   被控端静音
                 </span>
@@ -1515,7 +1515,7 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-3">
-                <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                   音源
                 </span>
                 <SegmentedGroup
@@ -1560,8 +1560,8 @@ export default function App() {
               </div>
             </div>
 
-            <div className="card-surface rounded-2xl p-4 flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+            <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-3">
+              <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300">
                 外观
               </span>
               <SegmentedGroup
@@ -1665,11 +1665,11 @@ export default function App() {
               )}
             </div>
 
-            <div className="card-surface rounded-2xl p-4 flex items-center justify-between gap-4">
-              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+            <div className="card-surface rounded-2xl p-4 flex min-w-0 items-center justify-between gap-4">
+              <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 shrink-0 whitespace-nowrap">
                 固定验证码
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 flex-1 justify-end items-center gap-2">
                 <input
                   type="text"
                   placeholder="4-8 位字母或数字"
@@ -1680,13 +1680,13 @@ export default function App() {
                       e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "")
                     )
                   }
-                  className="mono w-44 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
+                  className="mono min-w-0 flex-1 max-w-44 px-3 py-1.5 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900/80 border border-black/10 dark:border-white/12 outline-none focus:ring-2 focus:ring-sky-500/50"
                 />
                 <button
                   type="button"
                   disabled={customPassInput.trim().length < 4}
                   onClick={() => void handleApplyPasscode(customPassInput)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-40 disabled:cursor-not-allowed text-white transition cursor-pointer"
+                  className="shrink-0 whitespace-nowrap px-3 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 hover:bg-sky-600 disabled:opacity-40 disabled:cursor-not-allowed text-white transition cursor-pointer"
                 >
                   应用
                 </button>

@@ -48,7 +48,7 @@
   const RELAY_MAX_STREAM_FPS = 60;
   const RELAY_ADAPTIVE_BITRATE_KBPS = 12000;
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
-  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 8;
+  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 16;
   const usesInprocessVdd = false;
   function clampRemoteFps(fps) {
     const n = Number(fps) || 0;

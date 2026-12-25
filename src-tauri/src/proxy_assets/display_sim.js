@@ -3023,16 +3023,16 @@ async function checkLanIceMacImeAndHdrHint() {
   macSmoothView._sendToHost({ type: "mousemove", x: 10, y: 10, referenceWidth: 1920, referenceHeight: 1080 });
   macSmoothView._sendToHost({ type: "mousemove", x: 12, y: 12, referenceWidth: 1920, referenceHeight: 1080 });
   macSmoothView._sendToHost({ type: "mousemove", x: 20, y: 25, referenceWidth: 1920, referenceHeight: 1080 });
-  assert.equal(sentHostMsgs.length, 1, "burst moves within 8ms should coalesce");
+  assert.equal(sentHostMsgs.length, 1, "burst moves within 16ms should coalesce");
   assert.equal(sentHostMsgs[0].x, 10);
   // Click must immediately flush latest move (20, 25) right before mousedown!
   macSmoothView._sendToHost({ type: "mousedown", button: 0 });
   assert.equal(sentHostMsgs.length, 3);
   assert.deepEqual(sentHostMsgs.map(m => m.type + (m.x != null ? ":" + m.x : "")), ["mousemove:10", "mousemove:20", "mousedown"]);
-  // Trailing flush delivers resting position after 8ms.
+  // Trailing flush delivers resting position after 16ms.
   macSmoothView._sendToHost({ type: "mousemove", x: 99, y: 88, referenceWidth: 1920, referenceHeight: 1080 });
   assert.equal(sentHostMsgs.length, 3);
-  await macSmooth.runTo(1520);
+  await macSmooth.runTo(1525);
   assert.equal(sentHostMsgs.length, 4);
   assert.equal(sentHostMsgs[3].x, 99);
   // Relative gaming moves must pass straight through unthrottled.

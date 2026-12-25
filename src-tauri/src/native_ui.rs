@@ -3605,7 +3605,14 @@ mod platform {
             if !is_privacy_curtain_active() {
                 return;
             }
-            if SAVED.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            if let Some(existing) = SAVED.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                // Re-enforce 0.0 nits after display mode/mirror reconfigurations without
+                // clobbering the user's pre-privacy brightness backup.
+                for &(display_id, _) in &existing.displays {
+                    unsafe {
+                        let _ = (api.set)(display_id, 0.0);
+                    }
+                }
                 return;
             }
             let mut entries = Vec::new();
@@ -4610,13 +4617,27 @@ mod platform {
         const MAX_PIXELS_WIDE: u32 = 6144;
         const MAX_PIXELS_HIGH: u32 = 3456;
         const CG_CONFIGURE_FOR_SESSION: u32 = 1;
+        const K_CG_NULL_DIRECT_DISPLAY: u32 = 0;
 
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
             fn CGConfigureDisplayOrigin(config: *mut c_void, display: u32, x: i32, y: i32) -> i32;
+            fn CGConfigureDisplayMirrorOfDisplay(
+                config: *mut c_void,
+                display: u32,
+                master: u32,
+            ) -> i32;
             fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
             fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+            fn CGGetOnlineDisplayList(
+                max_displays: u32,
+                online_displays: *mut u32,
+                display_count: *mut u32,
+            ) -> i32;
+            fn CGDisplayMirrorsDisplay(display: u32) -> u32;
+            fn CGDisplayVendorNumber(display: u32) -> u32;
+            fn CGMainDisplayID() -> u32;
         }
 
         extern "C" {
@@ -4685,16 +4706,90 @@ mod platform {
             ok
         }
 
-        unsafe fn promote_to_main_display(display_id: u32) {
+        unsafe fn online_display_ids() -> Vec<u32> {
+            let mut ids = [0u32; 16];
+            let mut count = 0u32;
+            if CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 {
+                return Vec::new();
+            }
+            ids[..(count as usize).min(ids.len())].to_vec()
+        }
+
+        /// Mirrors all online physical displays onto `display_id` (master = HomeLook Virtual Display)
+        /// so macOS collapses all Spaces, open windows, Dock, Menu Bar, and pointer bounds into one
+        /// unified HiDPI virtual workspace instead of creating an empty extended secondary desktop.
+        unsafe fn unify_workspace_on_virtual_display(display_id: u32) {
+            let mut online = Vec::new();
+            for _ in 0..10 {
+                online = online_display_ids();
+                if online.contains(&display_id) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let physicals: Vec<u32> = online
+                .into_iter()
+                .filter(|&d| d != display_id && CGDisplayVendorNumber(d) != HOMELOOK_VENDOR_ID)
+                .collect();
+
+            if !physicals.is_empty()
+                && CGMainDisplayID() == display_id
+                && physicals
+                    .iter()
+                    .all(|&d| CGDisplayMirrorsDisplay(d) == display_id)
+            {
+                return;
+            }
+
+            for attempt in 0..2 {
+                let mut cfg: *mut c_void = null_mut();
+                if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                    return;
+                }
+                let mut ok = CGConfigureDisplayOrigin(cfg, display_id, 0, 0) == 0;
+                for &phys in &physicals {
+                    if CGConfigureDisplayMirrorOfDisplay(cfg, phys, display_id) != 0 {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    let _ = CGCompleteDisplayConfiguration(cfg, CG_CONFIGURE_FOR_SESSION);
+                } else {
+                    let _ = CGCancelDisplayConfiguration(cfg);
+                    return;
+                }
+                if physicals.is_empty() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                if physicals
+                    .iter()
+                    .all(|&d| CGDisplayMirrorsDisplay(d) == display_id)
+                {
+                    return;
+                }
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        unsafe fn unmirror_from_virtual_display(display_id: u32) {
+            let mirrored: Vec<u32> = online_display_ids()
+                .into_iter()
+                .filter(|&d| d != display_id && CGDisplayMirrorsDisplay(d) == display_id)
+                .collect();
+            if mirrored.is_empty() {
+                return;
+            }
             let mut cfg: *mut c_void = null_mut();
             if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
                 return;
             }
-            if CGConfigureDisplayOrigin(cfg, display_id, 0, 0) == 0 {
-                let _ = CGCompleteDisplayConfiguration(cfg, CG_CONFIGURE_FOR_SESSION);
-            } else {
-                let _ = CGCancelDisplayConfiguration(cfg);
+            for phys in mirrored {
+                let _ = CGConfigureDisplayMirrorOfDisplay(cfg, phys, K_CG_NULL_DIRECT_DISPLAY);
             }
+            let _ = CGCompleteDisplayConfiguration(cfg, CG_CONFIGURE_FOR_SESSION);
         }
 
         pub(crate) fn is_active() -> bool {
@@ -4721,7 +4816,7 @@ mod platform {
                 let did = active.display_id;
                 drop(guard);
                 std::thread::sleep(Duration::from_millis(120));
-                unsafe { promote_to_main_display(did) };
+                unsafe { unify_workspace_on_virtual_display(did) };
                 return Ok(layout);
             }
 
@@ -4781,38 +4876,43 @@ mod platform {
                     layout,
                 });
                 drop(guard);
-                std::thread::sleep(Duration::from_millis(200));
-                promote_to_main_display(display_id);
+                std::thread::sleep(Duration::from_millis(120));
+                unify_workspace_on_virtual_display(display_id);
                 Ok(layout)
             }
         }
 
         pub(crate) fn set_dpi_scale(percent: u32) -> Result<u32, String> {
-            let mut guard = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(active) = guard.as_mut() else {
-                if percent == 0 {
-                    return Ok(0);
+            let (did, scale) = {
+                let mut guard = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(active) = guard.as_mut() else {
+                    if percent == 0 {
+                        return Ok(0);
+                    }
+                    return Err("请先开启虚拟屏后再调整 macOS HiDPI 缩放".to_string());
+                };
+                let next_layout = compute_macos_hidpi_layout(
+                    active.layout.base_width,
+                    active.layout.base_height,
+                    active.layout.refresh_hz,
+                    percent,
+                );
+                let ok = unsafe { apply_hidpi_mode(active.display_ptr as Id, next_layout) };
+                if !ok {
+                    return Err("切换 macOS HiDPI 缩放比例失败".to_string());
                 }
-                return Err("请先开启虚拟屏后再调整 macOS HiDPI 缩放".to_string());
+                active.layout = next_layout;
+                (active.display_id, next_layout.scale_percent)
             };
-            let next_layout = compute_macos_hidpi_layout(
-                active.layout.base_width,
-                active.layout.base_height,
-                active.layout.refresh_hz,
-                percent,
-            );
-            let ok = unsafe { apply_hidpi_mode(active.display_ptr as Id, next_layout) };
-            if !ok {
-                return Err("切换 macOS HiDPI 缩放比例失败".to_string());
-            }
-            active.layout = next_layout;
-            Ok(next_layout.scale_percent)
+            unsafe { unify_workspace_on_virtual_display(did) };
+            Ok(scale)
         }
 
         pub(crate) fn destroy() {
             let active = VDD_STATE.lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(active) = active {
                 unsafe {
+                    unmirror_from_virtual_display(active.display_id);
                     if active.display_ptr != 0 {
                         send!(active.display_ptr as Id, c"release"; ());
                     }

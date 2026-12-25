@@ -2315,6 +2315,18 @@
       if (vddState !== "active" || closingSent) return;
       if (!cachedDisplays[currentDisplayIdx]?.virtual) return releaseVirtualDisplay();
       setVddState("exiting");
+      if (isRemoteMac) {
+        // On macOS, physical displays mirror the virtual display (making them non-active
+        // mirror slaves in ScreenCaptureKit). Unmirror & destroy the virtual display first
+        // so ScreenCaptureKit can immediately capture the restored physical display.
+        return (async () => {
+          await releaseVirtualDisplay();
+          if (closingSent || vddState !== "off") return;
+          try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          if (closingSent) return;
+          restorePhysicalDisplay(app);
+        })();
+      }
       const transition = vddTransition = {};
       const finishRestore = () => {
         if (vddTransition !== transition) return;

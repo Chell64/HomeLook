@@ -2876,11 +2876,19 @@ async function checkLanIceMacImeAndHdrHint() {
   await macHostSim.elements.get("hl-sp-apply").onclick();
   assert.ok(macActions.includes("set_dpi_scale"));
   assert.deepEqual(macRelaunchedIds, [3]);
-  // Exiting VDD on macOS restores physical display 1 and sends vdd_exit.
+  // Exiting VDD on macOS unmirrors/destroys virtual display first (`vdd_exit`), then refreshes apps and restores physical display 1.
+  const macOrder = [];
+  const origRelaunch = macHostSim.app._relaunchTransport;
+  macHostSim.app._relaunchTransport = function() {
+    macOrder.push("relaunch:" + this._lastStreamApp?.id + ":vdd=" + macVddCreated);
+    return origRelaunch.call(this);
+  };
   await macHostSim.elements.get("hl-cap-vdd").onclick();
   await macHostSim.runTo(2400);
   assert.deepEqual(macRelaunchedIds, [3, 1]);
   assert.ok(macActions.includes("vdd_exit"));
+  assert.deepEqual(macOrder, ["relaunch:1:vdd=false"]);
+  assert.equal(macVddCreated, false);
   assert.equal(macHostSim.elements.get("hl-cap-vdd").classList.contains("is-active"), false);
 
   // 12. macOS lock-screen remote unlock: initial locked state acknowledges first_frame immediately,

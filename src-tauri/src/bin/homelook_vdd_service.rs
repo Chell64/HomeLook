@@ -1012,6 +1012,20 @@ mod windows {
         }
 
         fn set_enabled(&self, enabled: bool) -> ServiceResult<()> {
+            if enabled {
+                let instance = wide(&self.instance_id);
+                // Clear CSCONFIGFLAG_DISABLED in the current hardware profile before
+                // CM_Enable_DevNode; otherwise CM_Enable_DevNode returns CR_SUCCESS (0)
+                // while leaving a pnputil/SetupDi-disabled device stuck at CM_PROB_DISABLED (22).
+                let _ = unsafe {
+                    CM_Set_HW_Prof_FlagsW(
+                        instance.as_ptr(),
+                        0,
+                        0,
+                        CM_SET_HW_PROF_FLAGS_UI_NOT_OK,
+                    )
+                };
+            }
             let result = unsafe {
                 if enabled {
                     CM_Enable_DevNode(self.node, 0)
@@ -1019,7 +1033,7 @@ mod windows {
                     CM_Disable_DevNode(self.node, CM_DISABLE_UI_NOT_OK | CM_DISABLE_PERSIST)
                 }
             };
-            if result == CR_SUCCESS {
+            if result == CR_SUCCESS && self.disabled()? != enabled {
                 return Ok(());
             }
             let action = if enabled {
@@ -1049,11 +1063,12 @@ mod windows {
             let status = child
                 .wait()
                 .map_err(|error| format!("wait for pnputil: {error}"))?;
-            if status.success() {
+            if status.success() && self.disabled()? != enabled {
                 Ok(())
             } else {
                 Err(format!(
-                    "MttVDD PnP result 0x{result:X}, pnputil {action}: {status}"
+                    "MttVDD PnP result 0x{result:X}, pnputil {action}: {status} [{}]",
+                    self.status_summary()
                 ))
             }
         }
@@ -2748,6 +2763,7 @@ mod windows {
         pub const CM_DRP_HARDWAREID: u32 = 2;
         pub const CM_DISABLE_UI_NOT_OK: u32 = 4;
         pub const CM_DISABLE_PERSIST: u32 = 8;
+        pub const CM_SET_HW_PROF_FLAGS_UI_NOT_OK: u32 = 1;
         pub const CM_PROB_DISABLED: u32 = 22;
         pub const DN_HAS_PROBLEM: u32 = 0x400;
         pub const REG_SZ: u32 = 1;
@@ -3247,6 +3263,12 @@ mod windows {
             ) -> u32;
             pub fn CM_Enable_DevNode(node: u32, flags: u32) -> u32;
             pub fn CM_Disable_DevNode(node: u32, flags: u32) -> u32;
+            pub fn CM_Set_HW_Prof_FlagsW(
+                device_id: *const u16,
+                config: u32,
+                value: u32,
+                flags: u32,
+            ) -> u32;
         }
 
         #[link(name = "wtsapi32")]

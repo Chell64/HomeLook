@@ -1776,11 +1776,7 @@ async fn handle_proxy_client(
             continue;
         }
 
-        let is_rewritten_asset = matches!(
-            path_only,
-            "/" | "/index.html" | "/js/app.js" | "/js/util/pairingCrypto.js"
-                | "/js/util/StreamResolution.js" | "/js/ui/StreamView.js"
-        );
+        let is_rewritten_asset = is_rewritten_moonlight_path(path_only);
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
         let skip_req: HashSet<&'static str> = [
@@ -2671,6 +2667,19 @@ fn rewrite_stream_resolution(text: &str) -> String {
         "                allowUpscale: true,\n                matchDisplay: true,\n                followsScreen: true,\n                fallback: autoBox(dev, touch, tv, maxHeight),",
         "                allowUpscale: !globalThis.__HOMELOOK_PROXY__,\n                matchDisplay: !globalThis.__HOMELOOK_PROXY__,\n                followsScreen: true,\n                fallback: autoBox(dev, touch, tv, maxHeight),",
         1,
+    )
+}
+
+fn is_rewritten_moonlight_path(path_only: &str) -> bool {
+    matches!(
+        path_only,
+        "/" | "/index.html"
+            | "/js/app.js"
+            | "/js/util/pairingCrypto.js"
+            | "/js/util/StreamResolution.js"
+            | "/js/util/BrowserDetect.js"
+            | "/js/stream/VideoDecodeWorker.js"
+            | "/js/ui/StreamView.js"
     )
 }
 
@@ -3584,6 +3593,7 @@ globalThis.__HOMELOOK_PERF_MODE__ = 'balanced';
 
     #[test]
     fn browser_detect_routes_webkit_away_from_webgl_mwsr() {
+        assert!(is_rewritten_moonlight_path("/js/util/BrowserDetect.js"));
         let src = b"export function pickAutoEnhancer({ hdr = false } = {}) {\n    const mode = '';\n    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;\n}\n";
         let out = String::from_utf8(rewrite_moonlight_asset("/js/util/BrowserDetect.js", src).unwrap()).unwrap();
         let body = out.replace("export function", "function");
@@ -3602,6 +3612,20 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
 
     #[test]
     fn hevc_phase_b_prefers_hardware_decode_and_saves_active_cfg() {
+        assert!(is_rewritten_moonlight_path("/js/ui/StreamView.js"));
+        assert!(is_rewritten_moonlight_path("/js/stream/VideoDecodeWorker.js"));
+        for path in [
+            "/",
+            "/index.html",
+            "/js/app.js",
+            "/js/util/pairingCrypto.js",
+            "/js/util/StreamResolution.js",
+            "/js/util/BrowserDetect.js",
+            "/js/stream/VideoDecodeWorker.js",
+            "/js/ui/StreamView.js",
+        ] {
+            assert!(is_rewritten_moonlight_path(path), "missing rewrite path {path}");
+        }
         let sv_src = concat!(
             "this._noVideoTimer = setTimeout(() => { console.error('No video 15s after connect'); }, 15000);\n",
             "            const cfg = cfgs[idx];\n",

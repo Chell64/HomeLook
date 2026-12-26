@@ -438,8 +438,14 @@ mod windows {
                     if lease_id.is_empty() {
                         return Err("lease_id must not be empty".into());
                     }
-                    if matches!(&self.lease, Lease::Active { lease_id: id, .. } if *id != lease_id)
-                    {
+                    if matches!(
+                        &self.lease,
+                        Lease::Active {
+                            lease_id: id,
+                            owner_pid: active_pid,
+                            ..
+                        } if *id != lease_id && *active_pid != owner_pid
+                    ) {
                         return Err("another VDD lease is active".into());
                     }
                     lease_deadline(ttl_secs)?;
@@ -2334,7 +2340,20 @@ mod windows {
             let (active, target) = active_displays();
             if active {
                 if let Some(name) = target {
-                    return apply_mode(&name, mode);
+                    let result = apply_mode(&name, mode);
+                    if result.0 == DISPLAY_ACTIVE {
+                        // Brief settle check: Windows' async Event 4107 mode enumeration can
+                        // detach a freshly attached MTT1337 path; re-attach if it dropped.
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            thread::sleep(remaining.min(Duration::from_millis(250)));
+                            if !active_displays().0 {
+                                last_attach_attempt = None;
+                                continue;
+                            }
+                        }
+                    }
+                    return result;
                 }
                 if Instant::now() >= deadline {
                     return (
@@ -2401,14 +2420,79 @@ mod windows {
         }
         match code {
             0 => (DISPLAY_ACTIVE, String::new()),
-            DISP_CHANGE_BADMODE | -1 => (
-                DISPLAY_ACTIVE,
-                format!("mode {width}x{height}@{refresh_hz} returned {code}, keeping active virtual display mode"),
-            ),
+            DISP_CHANGE_BADMODE | -1 => {
+                // Pick the closest driver-supported mode if the exact request was rejected,
+                // and verify the virtual display actually holds a live desktop mode.
+                if let Some(mut fallback) = find_closest_supported_mode(name, width, height, refresh_hz) {
+                    let fb_w = fallback.width;
+                    let fb_h = fallback.height;
+                    let fb_hz = fallback.frequency;
+                    let fb_code = unsafe {
+                        ChangeDisplaySettingsExW(name.as_ptr(), &mut fallback, null_mut(), 0, null_mut())
+                    };
+                    if fb_code == 0 {
+                        return (
+                            DISPLAY_ACTIVE,
+                            format!(
+                                "mode {width}x{height}@{refresh_hz} returned {code}, applied closest {fb_w}x{fb_h}@{fb_hz}"
+                            ),
+                        );
+                    }
+                }
+                if has_live_desktop_mode(name) {
+                    (
+                        DISPLAY_ACTIVE,
+                        format!("mode {width}x{height}@{refresh_hz} returned {code}, keeping active virtual display mode"),
+                    )
+                } else {
+                    (
+                        DISPLAY_ERROR,
+                        format!("mode {width}x{height}@{refresh_hz} returned {code} and virtual display has no active mode"),
+                    )
+                }
+            }
             1 => (10, String::new()),
             -6..=-1 => ((11 - code) as u32, String::new()),
             _ => (DISPLAY_ERROR, format!("ChangeDisplaySettingsExW returned {code}")),
         }
+    }
+
+    fn has_live_desktop_mode(name: &[u16; 32]) -> bool {
+        let mut current: DevMode = unsafe { zeroed() };
+        current.size = size_of::<DevMode>() as u16;
+        let ok = unsafe { EnumDisplaySettingsExW(name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut current, 0) };
+        ok != 0 && current.width > 0 && current.height > 0
+    }
+
+    fn find_closest_supported_mode(
+        name: &[u16; 32],
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Option<DevMode> {
+        let mut best: Option<(u64, DevMode)> = None;
+        for index in 0..512u32 {
+            let mut candidate: DevMode = unsafe { zeroed() };
+            candidate.size = size_of::<DevMode>() as u16;
+            let ok = unsafe { EnumDisplaySettingsExW(name.as_ptr(), index, &mut candidate, 0) };
+            if ok == 0 {
+                break;
+            }
+            if candidate.width < 640 || candidate.height < 480 {
+                continue;
+            }
+            let exact_res_penalty: u64 =
+                if candidate.width == width && candidate.height == height { 0 } else { 1 };
+            let dim_diff = (candidate.width as i64 - width as i64).unsigned_abs()
+                + (candidate.height as i64 - height as i64).unsigned_abs();
+            let hz_diff = (candidate.frequency as i64 - refresh_hz as i64).unsigned_abs();
+            let score = (exact_res_penalty << 48) | (dim_diff << 16) | hz_diff.min(0xffff);
+            if best.as_ref().is_none_or(|(best_score, _)| score < *best_score) {
+                candidate.fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                best = Some((score, candidate));
+            }
+        }
+        best.map(|(_, m)| m)
     }
 
     fn display_helper(mut args: impl Iterator<Item = String>) -> u32 {
@@ -2709,6 +2793,7 @@ mod windows {
         pub const ERROR_SUCCESS: i32 = 0;
         pub const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
         pub const DISP_CHANGE_BADMODE: i32 = -2;
+        pub const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
         pub const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
         pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
         pub const QDC_ALL_PATHS: u32 = 0x0000_0001;
@@ -3169,6 +3254,12 @@ mod windows {
                 device: *mut DisplayDevice,
                 flags: u32,
             ) -> i32;
+            pub fn EnumDisplaySettingsExW(
+                name: *const u16,
+                mode_num: u32,
+                mode: *mut DevMode,
+                flags: u32,
+            ) -> i32;
             pub fn ChangeDisplaySettingsExW(
                 name: *const u16,
                 mode: *mut DevMode,
@@ -3586,6 +3677,31 @@ mod windows {
                 *expires_at = Instant::now() - Duration::from_millis(1);
             }
             assert!(state.execute(heartbeat("test", owner.pid), &owner).is_err());
+            // Foreign PID cannot acquire while another owner's lease is active.
+            state.lease = Lease::Active {
+                lease_id: "test".into(),
+                owner_pid: owner.pid,
+                mode: (1920, 1080, 60),
+                expires_at: Instant::now() + Duration::from_secs(10),
+            };
+            let foreign_err = state
+                .execute(
+                    VddRequest::Acquire {
+                        lease_id: "new-id".into(),
+                        owner_pid: other.pid,
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                        ttl_secs: 25,
+                    },
+                    &other,
+                )
+                .unwrap_err();
+            assert!(
+                foreign_err == "MttVDD is owned by another process"
+                    || foreign_err == "another VDD lease is active",
+                "unexpected error: {foreign_err}"
+            );
         }
 
         #[test]

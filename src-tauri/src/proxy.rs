@@ -847,6 +847,11 @@ fn spawn_easytier_client(
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    let bind_device = if crate::wol::default_route_is_fake_ip() {
+        "false"
+    } else {
+        "true"
+    };
     cmd.args([
         "--instance-name", instance_name,
         "--rpc-portal", &format!("127.0.0.1:{rpc}"),
@@ -854,11 +859,13 @@ fn spawn_easytier_client(
         "--network-name", network_name,
         "--network-secret", network_secret,
         "--default-protocol", "udp",
-        "--latency-first", "--multi-thread",
-        "--bind-device", "true", "--enable-kcp-proxy", "--need-p2p",
+        "--latency-first", "--multi-thread", "--multi-thread-count", "4",
+        "--bind-device", bind_device, "--enable-kcp-proxy", "--need-p2p",
+        "--disable-tcp-hole-punching", "true",
         "--stun-servers", "stun.miwifi.com:3478",
         "--stun-servers", "stun.chat.bilibili.com:3478",
         "--stun-servers", "stun.hitv.com:3478",
+        "--stun-servers-v6", "txt:stun-v6.easytier.cn",
         "--no-tun", "--use-smoltcp",
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
@@ -872,6 +879,10 @@ fn spawn_easytier_client(
         if let Some(port) = v6_listen {
             cmd.arg("-l").arg(format!("{scheme}://[::]:{port}"));
         }
+    }
+    if let (Some(port), Some(v6)) = (v6_listen, crate::wol::primary_global_ipv6()) {
+        cmd.arg("--mapped-listeners")
+            .arg(format!("udp://[{v6}]:{port}"));
     }
     for peer in bootstrap_peers {
         cmd.arg("-p").arg(peer);
@@ -963,18 +974,25 @@ fn lan_broadcast_targets() -> Vec<std::net::SocketAddr> {
         [255, 255, 255, 255],
         crate::protocol::LAN_DISCOVERY_PORT,
     ))];
+    let mut push_subnet_bcast = |ip: std::net::Ipv4Addr| {
+        if ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(ip)) {
+            let oct = ip.octets();
+            let addr = std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(oct[0], oct[1], oct[2], 255),
+                crate::protocol::LAN_DISCOVERY_PORT,
+            ));
+            if !targets.contains(&addr) {
+                targets.push(addr);
+            }
+        }
+    };
+    if let Some(primary) = crate::wol::primary_lan_ip() {
+        push_subnet_bcast(primary);
+    }
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("223.5.5.5:80").is_ok() {
             if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
-                let ip = local.ip();
-                if ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(*ip)) {
-                    let oct = ip.octets();
-                    let bcast = std::net::Ipv4Addr::new(oct[0], oct[1], oct[2], 255);
-                    targets.push(std::net::SocketAddr::from((
-                        bcast,
-                        crate::protocol::LAN_DISCOVERY_PORT,
-                    )));
-                }
+                push_subnet_bcast(*local.ip());
             }
         }
     }
@@ -1016,7 +1034,7 @@ async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
     let Ok(client) = build_direct_http_client(Duration::from_secs(26)) else {
         return json!({ "ok": false });
     };
-    let url = handshake_url(meta.fwd_hs, &meta.passcode, &meta.session_id);
+    let url = format!("{}&reprobe=1", handshake_url(meta.fwd_hs, &meta.passcode, &meta.session_id));
     let Ok(response) = client.get(url).send().await else {
         return json!({ "ok": false });
     };
@@ -1047,12 +1065,14 @@ async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
             cache.clear();
         }
     }
+    meta.vdd_needs_exit.store(hs.virtual_display_active, Ordering::Release);
     json!({
         "ok": true,
         "safePin": safe_pin(&hs.access_pin),
         "screenLocked": hs.screen_locked,
         "prelogin": hs.prelogin,
         "certPromoted": cert_promoted,
+        "virtualDisplayActive": hs.virtual_display_active,
     })
 }
 
@@ -1670,7 +1690,7 @@ fn start_tls_loopback_proxy(
         .no_proxy()
         .use_preconfigured_tls(tls_cfg_http)
         .http1_only()
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(16)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(35))
         .build()
@@ -1684,12 +1704,36 @@ fn start_tls_loopback_proxy(
         tokio::spawn(async move {
             const BOOT_ASSETS: &[&str] = &[
                 "/",
+                "/css/tokens.css",
+                "/css/fonts.css",
+                "/css/base.css",
+                "/css/layout.css",
+                "/css/components.css",
+                "/css/stream.css",
+                "/css/views/login.css",
+                "/css/views/hosts.css",
+                "/css/views/apps.css",
                 "/js/app.js",
+                "/js/api/BackendClient.js",
+                "/js/api/WebRtcDataChannel.js",
+                "/js/api/WebRtcMedia.js",
+                "/js/audio/AudioPipeline.js",
+                "/js/ui/HostListView.js",
+                "/js/ui/LoginView.js",
                 "/js/ui/StreamView.js",
                 "/js/util/BrowserDetect.js",
                 "/js/util/StreamResolution.js",
+                "/js/util/CodecAuto.js",
+                "/js/util/AutoBitrate.js",
+                "/js/util/SliceQp.js",
                 "/js/util/pairingCrypto.js",
+                "/js/stream/FramePacer.js",
+                "/js/stream/EnhancerGovernor.js",
                 "/js/stream/VideoDecodeWorker.js",
+                "/js/stream/renderers/WebGpuRenderer.js",
+                "/js/stream/renderers/MwsrShader.js",
+                "/js/stream/renderers/DeblockShader.js",
+                "/locales/zh.json",
             ];
             let mut fetches = JoinSet::new();
             for &path in BOOT_ASSETS {
@@ -3182,7 +3226,8 @@ window.__HOMELOOK_PROBE_HW_CODECS__ = function(force) {
         const pe = await askMcPowerEfficient(contentType);
         return pe === true;
       }
-      const vdOk = await askVd(strings, true);
+      const vdOk = (await askVd(strings, true))
+        || (native.av1 === true && await askVd(strings, false));
       if (!vdOk) return false;
       if (native.av1 === true) return true;
       if (isWebKit) {

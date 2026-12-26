@@ -1877,6 +1877,31 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
     fs::write(mw_cfg, serde_json::to_vec_pretty(&settings)?)
 }
 
+fn build_moonlight_native_tuning(performance_mode: &str) -> &'static str {
+    // Tune NVENC motion clarity (full 2-pass rate control, spatial/temporal AQ, multi-frame VBV
+    // bit reservoir) plus SCTP burst pacing, relaxed retransmit cutback, 10/20ms Opus framing,
+    // and pregate frame skipping so fast scrolling/motion stays sharp on both P2P and relay links.
+    if cfg!(windows) {
+        match performance_mode {
+            "quality" => {
+                "preset=5,multipass=full,aq=1,taq=1,vbv=3,nvminqp=15,pace=2,paceburst=16,sctpburst=10,retrcut=12,audioframe=20,pregate=1"
+            }
+            "latency" => {
+                "preset=3,multipass=full,aq=1,taq=1,vbv=2,pace=2,paceburst=16,sctpburst=10,retrcut=8,audioframe=10,pregate=1"
+            }
+            _ => {
+                "preset=4,multipass=full,aq=1,taq=1,vbv=2,pace=2,paceburst=16,sctpburst=10,retrcut=10,audioframe=10,pregate=1"
+            }
+        }
+    } else {
+        match performance_mode {
+            "quality" => "pace=2,paceburst=16,sctpburst=10,retrcut=12,audioframe=20,pregate=1",
+            "latency" => "pace=2,paceburst=16,sctpburst=10,retrcut=8,audioframe=10,pregate=1",
+            _ => "pace=2,paceburst=16,sctpburst=10,retrcut=10,audioframe=10,pregate=1",
+        }
+    }
+}
+
 fn build_moonlight_settings(mut map: Map<String, Value>, stream_settings: &StreamSettings) -> Value {
     map.insert("http_port".to_string(), json!(MOONLIGHT_HTTP_PORT));
     map.insert("https_port".to_string(), json!(MOONLIGHT_HTTPS_PORT));
@@ -1896,6 +1921,10 @@ fn build_moonlight_settings(mut map: Map<String, Value>, stream_settings: &Strea
     for (k, v) in stream_settings.to_moonlight_json() {
         map.insert(k, v);
     }
+    map.insert(
+        "native_tuning".to_string(),
+        json!(build_moonlight_native_tuning(&stream_settings.performance_mode)),
+    );
     map.insert("virtual_display".to_string(), json!(false));
     map.insert("virtual_display_enabled".to_string(), json!(false));
     map.insert("virtual_display_exclusive".to_string(), json!(false));
@@ -3714,6 +3743,11 @@ fn spawn_easytier_host(
     cmd.kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    let bind_device = if crate::wol::default_route_is_fake_ip() {
+        "false"
+    } else {
+        "true"
+    };
     cmd.args([
         "--instance-name", instance,
         "--rpc-portal", &format!("127.0.0.1:{}", ports.rpc),
@@ -3721,12 +3755,14 @@ fn spawn_easytier_host(
         "--network-name", &creds.network_name,
         "--network-secret", &creds.network_secret,
         "--default-protocol", "udp",
-        "--latency-first", "--multi-thread",
-        "--bind-device", "true",
+        "--latency-first", "--multi-thread", "--multi-thread-count", "4",
+        "--bind-device", bind_device,
         "--enable-kcp-proxy", "--need-p2p",
+        "--disable-tcp-hole-punching", "true",
         "--stun-servers", "stun.miwifi.com:3478",
         "--stun-servers", "stun.chat.bilibili.com:3478",
         "--stun-servers", "stun.hitv.com:3478",
+        "--stun-servers-v6", "txt:stun-v6.easytier.cn",
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
         "--no-tun", "--use-smoltcp",
     ]);
@@ -3735,6 +3771,10 @@ fn spawn_easytier_host(
         if let Some(port) = ports.v6 {
             cmd.arg("-l").arg(format!("{scheme}://[::]:{port}"));
         }
+    }
+    if let (Some(port), Some(v6)) = (ports.v6, crate::wol::primary_global_ipv6()) {
+        cmd.arg("--mapped-listeners")
+            .arg(format!("udp://[{v6}]:{port}"));
     }
     for peer in bootstrap_peers {
         cmd.arg("-p").arg(peer);
@@ -5620,6 +5660,7 @@ async fn enter_vdd(
     scale_percent: u32,
 ) -> Result<Value, String> {
     let (generation, owner_session) = {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut mgr = state.lock().await;
         let owner_session = mgr.authorized_vdd_session(req_session)?.map(str::to_owned);
         if !crate::vdd_client::is_supported() && !crate::native_ui::is_macos_vdd_supported() {
@@ -5628,6 +5669,7 @@ async fn enter_vdd(
         if mgr.shutting_down || mgr.host_status != "ready" {
             return Err("被控服务尚未就绪".into());
         }
+        #[cfg(target_os = "macos")]
         mgr.cancel_active_vdd_lease();
         (mgr.lifecycle_generation, owner_session)
     };
@@ -5741,6 +5783,9 @@ async fn acquire_vdd_lease(
         }
         Err(error) => {
             append_vdd_diagnostic(&mgr.app_data_dir, &format!("acquire {width}x{height}@{refresh_hz} failed: {error}"));
+            if error.contains("another VDD lease is active") || error.contains("owned by another process") {
+                return Err(error);
+            }
             mgr.vdd_pending_release = Some(lease_id);
             return match mgr.release_active_vdd_lease().await {
                 Ok(()) => Err(error),
@@ -6507,6 +6552,7 @@ where
     let mut hint_fps: Option<u32> = None;
     let mut hint_scale: Option<u32> = None;
     let mut want_vdd = false;
+    let mut is_reprobe = false;
     for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
             "ts" => ts = value.parse::<u64>().ok(),
@@ -6516,6 +6562,7 @@ where
             "vfps" => hint_fps = value.parse::<u32>().ok().filter(|&v| v > 0),
             "vscale" => hint_scale = value.parse::<u32>().ok().filter(|&v| crate::protocol::is_valid_remote_dpi_scale(v)),
             "wvdd" => want_vdd = value == "1",
+            "reprobe" => is_reprobe = value == "1",
             _ => {}
         }
     }
@@ -6564,7 +6611,8 @@ where
         };
         #[cfg(target_os = "macos")]
         let physical_displays = || async { Ok::<usize, &'static str>(1) };
-        let should_preacquire = response.virtual_display_ready
+        let should_preacquire = !is_reprobe
+            && response.virtual_display_ready
             && !response.screen_locked
             && (if cfg!(windows) {
                 let n = physical_displays().await?;
@@ -6598,7 +6646,11 @@ where
             && mgr.vdd_lease_id.is_none()
             && (physical_count == 0 || mgr.config.default_virtual_display || want_vdd);
         if should_acquire {
-            let (fallback_w, fallback_h, fallback_hz) = mgr.stream_vdd_mode();
+            let (fallback_w, fallback_h, fallback_hz) = if physical_count == 0 {
+                mgr.stream_vdd_mode()
+            } else {
+                (1920, 1080, 60)
+            };
             let (raw_w, raw_h, raw_hz) = (
                 hint_w.unwrap_or(fallback_w),
                 hint_h.unwrap_or(fallback_h),
@@ -7118,6 +7170,16 @@ mod tests {
         let settings = build_moonlight_settings(existing, &StreamSettings::default());
         assert_eq!(settings["virtual_display_enabled"], json!(false));
         assert_eq!(settings["virtual_display_exclusive"], json!(false));
+        let tuning = settings["native_tuning"].as_str().unwrap_or("");
+        assert!(tuning.contains("pace=2"));
+        assert!(tuning.contains("sctpburst=10"));
+        assert!(tuning.contains("audioframe=10"));
+        if cfg!(windows) {
+            assert!(tuning.contains("multipass=full"));
+            assert!(tuning.contains("aq=1"));
+            assert!(tuning.contains("taq=1"));
+            assert!(tuning.contains("vbv=2"));
+        }
     }
 
     #[test]

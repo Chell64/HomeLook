@@ -1991,6 +1991,14 @@ async function checkSmartNetwork() {
   assert.equal(relay.launches.at(-1).video_enhancement, "on");
   assert.equal(relay.app._lastStreamingSettings.stream_bitrate, 60000);
   assert.match(relay.badge.textContent, /中继自适应 5M/);
+  // Adaptive relay must cap fixed 1440p/2160p to 1080p and clear stale stream_aspect so motion stays crisp.
+  const relayFixed = network({ path: "relay", tunnel: true });
+  relayFixed.app._lastStreamingSettings.stream_resolution = "fixed";
+  relayFixed.app._lastStreamingSettings.stream_height = 1440;
+  relayFixed.app._lastStreamingSettings.stream_aspect = "1720:968";
+  await relayFixed.runTo(5000);
+  assert.equal(relayFixed.launches.at(-1).stream_height, 1080);
+  assert.equal(relayFixed.launches.at(-1).stream_aspect, undefined);
   relay.link.path = "p2p";
   await relay.runTo(8500);
   assert.deepEqual(relay.rates, [5000, 60000]);

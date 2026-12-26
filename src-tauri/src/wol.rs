@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 
 pub fn parse_mac(mac: &str) -> Result<[u8; 6], String> {
     let mac = mac.trim();
@@ -48,7 +48,38 @@ fn default_lan_ip() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
     match socket.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+        IpAddr::V4(ip) if ip.is_private() => Some(ip),
+        _ => None,
+    }
+}
+
+pub fn default_route_is_fake_ip() -> bool {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return false;
+    };
+    if socket.connect((Ipv4Addr::new(223, 5, 5, 5), 80)).is_err() {
+        return false;
+    }
+    socket
+        .local_addr()
+        .ok()
+        .is_some_and(|addr| crate::protocol::is_fake_ip(addr.ip()))
+}
+
+fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    // Global unicast 2000::/3 (excludes ::, ::1, fe80::/10 link-local, fc00::/7 ULA, ff00::/8 multicast)
+    // and rejects RFC 3849 documentation prefix 2001:db8::/32.
+    (segs[0] & 0xe000) == 0x2000 && !(segs[0] == 0x2001 && segs[1] == 0x0db8)
+}
+
+pub fn primary_global_ipv6() -> Option<Ipv6Addr> {
+    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect((Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1), 53))
+        .ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V6(ip) if is_global_unicast_ipv6(ip) => Some(ip),
         _ => None,
     }
 }
@@ -306,5 +337,18 @@ Ethernet Address: 02:aa:bb:cc:dd:02\n";
         assert_eq!(packet.len(), 102);
         assert_eq!(&packet[..6], &[0xff; 6]);
         assert_eq!(packet[6..], mac.repeat(16));
+    }
+
+    #[test]
+    fn global_unicast_ipv6_filter_rejects_local_and_ula() {
+        assert!(is_global_unicast_ipv6("2400:3200::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd12:3456::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
     }
 }

@@ -46,10 +46,12 @@
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
   const RELAY_MAX_STREAM_FPS = 60;
-  const RELAY_ADAPTIVE_BITRATE_KBPS = ctx.usingPublicRelay === true ? 4200 : 5000;
+  const RELAY_ADAPTIVE_BITRATE_KBPS = ctx.usingPublicRelay === false ? 8000 : 5000;
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
-  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 8;
   const usesInprocessVdd = false;
+  function macAbsMouseMinIntervalMs() {
+    return globalThis.__HOMELOOK_PERF_MODE__ === "latency" ? 4 : 8;
+  }
   function clampRemoteFps(fps) {
     const n = Number(fps) || 0;
     return isRemoteMac && n > MAC_MAX_STREAM_FPS ? MAC_MAX_STREAM_FPS : n;
@@ -61,16 +63,25 @@
       ...(gamepad === undefined ? {} : { gamepad_enabled: gamepad })
     };
   }
-  function syncPerfModeGlobals(raw) {
+  function syncPerfModeGlobals(raw, forceRelay) {
     const mode = raw?.performance_mode === "latency" || raw?.performance_mode === "quality"
       ? raw.performance_mode : "balanced";
     const fps = clampRemoteFps(Number(raw?.fps) || 60) || 60;
     globalThis.__HOMELOOK_PERF_MODE__ = mode;
     globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = fps >= 144 ? 1080 : 1440;
+    const onRelay = typeof forceRelay === "boolean"
+      ? forceRelay
+      : /relay|turn/i.test(String(ctx.route?.path || ""));
     try {
-      if (mode === "latency") {
+      if (mode === "latency" && !onRelay) {
         localStorage.removeItem("mw_pacing");
+        localStorage.removeItem("mw_pacing_max");
         localStorage.removeItem("mw_jitter_auto");
+      } else {
+        // MoonlightWeb's FramePacer uses a 3ms deadband (0ms reserve on clean LAN/P2P)
+        // while smoothing out Wi-Fi and relay jitter during scrolling/motion.
+        localStorage.setItem("mw_pacing", "1");
+        localStorage.setItem("mw_pacing_max", mode === "quality" ? "25" : "16");
       }
       // On macOS desktop streams, Chromium pointerrawupdate (up to 1000Hz) floods WindowServer
       // with Quartz CGEventPost calls and trips MoonlightWeb's cursor warp detector every 300ms.
@@ -725,6 +736,7 @@
     function updatePrivacyMode(enabled, privacyGen = 0, physicalExcluded = false) {
       privacyModeActive = enabled;
       physicalExcludedActive = enabled && Boolean(physicalExcluded);
+      if (physicalExcludedActive) pendingVddReexclude = false;
       privacyCoverageUnverified = false;
       nullCurtainPolls = 0;
       activePrivacyGen = enabled ? privacyGen : 0;
@@ -990,18 +1002,34 @@
         // inflate per-frame bitrate budgets beyond encoder limits (-12900) and causes LinkFreezes.
         settings = { ...settings, stream_fps: MAC_MAX_STREAM_FPS, stream_fps_max: MAC_MAX_STREAM_FPS };
       }
+      const onRelay = connectionPath() === "relay";
+      syncPerfModeGlobals(draftStreamSettings, onRelay);
+      if (settings.video_enhancement === "on"
+          && typeof navigator !== "undefined" && Boolean(navigator.gpu)
+          && (!settings.video_enhancement_algo || settings.video_enhancement_algo === "auto")) {
+        // QP-adaptive DCT deblocking + MWSR cleans motion block artifacts (QP >= 22)
+        // and automatically bypasses deblocking on crisp high-bitrate/static frames (QP < 20).
+        settings = { ...settings, video_enhancement_algo: "mwsr-dbq" };
+      }
       const adaptive = adaptiveBitrate(settings);
-      if (adaptive && connectionPath() === "relay") {
+      if (adaptive && onRelay) {
         // Public community relays police single flows and saturate at high resolutions/120fps+.
-        // Cap adaptive relay streams to RELAY_ADAPTIVE_BITRATE_KBPS, <= 60fps, and <= 1080p for
-        // auto/device sizing while preserving client-side GPU sharpening (0 network overhead).
+        // Cap adaptive relay streams to RELAY_ADAPTIVE_BITRATE_KBPS, <= 60fps, and <= 1080p across
+        // ALL resolution modes so motion frames retain enough bits-per-pixel instead of smearing.
         if (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS) {
           settings = { ...settings, stream_fps: RELAY_MAX_STREAM_FPS, stream_fps_max: RELAY_MAX_STREAM_FPS };
         }
         if (settings.stream_resolution === "device"
             || settings.stream_resolution === "auto"
-            || settings.stream_resolution === "source") {
+            || settings.stream_resolution === "source"
+            || (settings.stream_resolution === "fixed" && Number(settings.stream_height) > 1080)) {
           settings = { ...settings, stream_resolution: "fixed", stream_height: 1080 };
+          delete settings.stream_aspect;
+        } else if (settings.stream_resolution === "custom" && Number(settings.stream_custom_height) > 1080) {
+          const cw = Number(settings.stream_custom_width) || 1920;
+          const ch = Number(settings.stream_custom_height) || 1080;
+          const scaledW = Math.max(640, Math.round((cw * 1080) / ch) & ~1);
+          settings = { ...settings, stream_custom_width: scaledW, stream_custom_height: 1080, stream_height: 1080 };
         }
       }
       const rate = limitedRate(settings.stream_bitrate, adaptive);
@@ -1103,7 +1131,7 @@
       try {
         let tunnelStats;
         if (ctx.tunnel && now >= nextRouteCheck) {
-          nextRouteCheck = now + 6000;
+          nextRouteCheck = now + (connectionPath() === "direct" && !congested ? 20000 : 6000);
           const status = await postWindowAction("tunnel_status");
           if (!current()) return;
           if (status?.tunnelDown) return beginReconnect(app, 3, Date.now());
@@ -1591,6 +1619,8 @@
             pendingVddReexclude = !isRemoteMac;
             if (!isRemoteMac && draftStreamSettings.remote_dpi_scale > 0) pendingDpiReapply = true;
             try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          } else {
+            showToast("虚拟屏分辨率切换失败，已保持当前屏幕");
           }
         }
       }
@@ -1643,12 +1673,20 @@
       const frame = app.streamView?._frameSize;
       const frameW = frame?.width || frame?.w || 0;
       const frameH = frame?.height || frame?.h || 0;
+      const cleanFrameAspect = (w, h) => {
+        if (!(w > 0 && h > 0)) return null;
+        const r = w / h;
+        if (w * 9 !== h * 16 && Math.abs(r - 16 / 9) < 0.005) return "16:9";
+        if (w * 10 !== h * 16 && Math.abs(r - 16 / 10) < 0.005) return "16:10";
+        return `${w}:${h}`;
+      };
+      const cleanAspect = cleanFrameAspect(frameW, frameH);
       if (size) {
         const budgeted = app._applyPixelBudget?.(settings, size, settings.stream_resolution, app._fpsAuto) || size;
         const bounded = app._capToDecoder?.(budgeted, null) || budgeted;
         app._applyResolvedSize?.(settings, bounded);
         if (fixedOrAuto && size.aspect == null) {
-          if (frameW > 0 && frameH > 0) settings.stream_aspect = `${frameW}:${frameH}`;
+          if (cleanAspect) settings.stream_aspect = cleanAspect;
           else delete settings.stream_aspect;
           settings.stream_fit_box = false;
           settings.stream_match_display = false;
@@ -1656,7 +1694,7 @@
         }
         app._sizeFollowsScreen = size.followsScreen && app._lastStreamApp?.isGamescope !== true;
       } else if (fixedOrAuto) {
-        if (frameW > 0 && frameH > 0) settings.stream_aspect = `${frameW}:${frameH}`;
+        if (cleanAspect) settings.stream_aspect = cleanAspect;
         else delete settings.stream_aspect;
         settings.stream_fit_box = false;
         settings.stream_match_display = false;
@@ -2778,14 +2816,15 @@
             }
             const now = clockNow();
             const elapsed = now - lastMoveAt;
-            if (elapsed >= MAC_ABS_MOUSE_MIN_INTERVAL_MS) {
+            const minInterval = macAbsMouseMinIntervalMs();
+            if (elapsed >= minInterval) {
               clearPending();
               lastMoveAt = now;
               return origSend.call(this, msg);
             }
             pendingMove = msg;
             if (flushTimer === null) {
-              const wait = Math.max(1, Math.ceil(MAC_ABS_MOUSE_MIN_INTERVAL_MS - elapsed));
+              const wait = Math.max(1, Math.ceil(minInterval - elapsed));
               flushTimer = setTimeout(() => {
                 flushTimer = null;
                 const queued = pendingMove;

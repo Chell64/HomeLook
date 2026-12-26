@@ -36,9 +36,45 @@ pub struct ConnectResult {
 }
 
 const SESSION_POLL: Duration = Duration::from_millis(250);
-const STOP_TIMEOUT: Duration = Duration::from_secs(2);
-const SESSION_END_TIMEOUT: Duration = Duration::from_millis(750);
+const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+const SESSION_END_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_CACHED_ASSET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOTAL_ASSET_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CONNECTION_CANCELLED: &str = "远程连接已取消";
+
+type CachedAsset = Arc<(u16, String, Vec<(String, String)>, Vec<u8>)>;
+
+#[derive(Default)]
+struct AssetCache {
+    total_bytes: usize,
+    entries: HashMap<String, CachedAsset>,
+}
+
+impl AssetCache {
+    fn get(&self, key: &str) -> Option<CachedAsset> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, asset: CachedAsset) {
+        let len = asset.3.len();
+        if len > MAX_CACHED_ASSET_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.3.len());
+        }
+        if self.total_bytes.saturating_add(len) > MAX_TOTAL_ASSET_CACHE_BYTES {
+            return;
+        }
+        self.total_bytes += len;
+        self.entries.insert(key, asset);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const WINDOW_CONTROL_PATH: &str = "/__homelook__/window";
@@ -75,6 +111,7 @@ struct SessionProxyMeta {
     last_privacy_gen: Arc<AtomicU64>,
     vdd_action_lock: Mutex<()>,
     vdd_needs_exit: Arc<AtomicBool>,
+    asset_cache: Arc<std::sync::Mutex<AssetCache>>,
     session_id: String,
     session_state: Arc<Mutex<SessionManager>>,
     host_state: Arc<Mutex<HostManager>>,
@@ -110,12 +147,18 @@ struct SessionEndNotification {
 
 impl SessionEndNotification {
     async fn send(self) {
-        if self.vdd_needs_exit {
+        // HostAction::SessionEndGen atomically releases any active VDD lease, locks, and
+        // clears the curtain under one curtain_action_lock acquisition. Avoid sending a
+        // redundant blocking vdd_exit ahead of session_end, which stalls the host lock
+        // and risks timing out session_end before easytier-core is terminated.
+        let ended = send_session_end(
+            self.port, &self.passcode, &self.session_id, self.privacy_gen, true,
+        ).await;
+        if !ended && self.vdd_needs_exit {
             let _ = send_host_action_json(
                 self.port, &self.passcode, &self.session_id, "vdd_exit", SESSION_END_TIMEOUT,
             ).await;
         }
-        send_session_end(self.port, &self.passcode, &self.session_id, self.privacy_gen, true).await;
     }
 }
 
@@ -548,18 +591,21 @@ async fn send_session_end(
     session_id: &str,
     gen: u64,
     allow_legacy_fallback: bool,
-) {
+) -> bool {
     let action = format!("session_end:{gen}");
     let (status, body) =
         send_host_action_status_json(port, passcode, session_id, &action, SESSION_END_TIMEOUT).await;
-    if body.is_none() {
-        let retry_action = match status {
-            Some(400 | 401) if allow_legacy_fallback => "session_end",
-            Some(400 | 401) => return,
-            _ => &action,
-        };
-        let _ = send_host_action_json(port, passcode, session_id, retry_action, SESSION_END_TIMEOUT).await;
+    if body.is_some() {
+        return true;
     }
+    let retry_action = match status {
+        Some(400 | 401) if allow_legacy_fallback => "session_end",
+        Some(400 | 401) => return false,
+        _ => &action,
+    };
+    send_host_action_json(port, passcode, session_id, retry_action, SESSION_END_TIMEOUT)
+        .await
+        .is_some()
 }
 
 #[derive(Debug)]
@@ -809,7 +855,11 @@ fn spawn_easytier_client(
         "--network-secret", network_secret,
         "--default-protocol", "udp",
         "--latency-first", "--multi-thread",
-        "--bind-device", "false", "--no-tun", "--use-smoltcp",
+        "--bind-device", "true", "--enable-kcp-proxy", "--need-p2p",
+        "--stun-servers", "stun.miwifi.com:3478",
+        "--stun-servers", "stun.chat.bilibili.com:3478",
+        "--stun-servers", "stun.hitv.com:3478",
+        "--no-tun", "--use-smoltcp",
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_https}/{target_ip}:{MOONLIGHT_HTTPS_PORT}"),
     ]);
@@ -832,10 +882,129 @@ fn spawn_easytier_client(
     }))
 }
 
+#[derive(Clone, Copy)]
+struct VddHint {
+    width: u32,
+    height: u32,
+    fps: u32,
+    scale: u32,
+    want_vdd: bool,
+}
+
 fn handshake_url(port: u16, passcode: &str, session_id: &str) -> String {
     let ts = unix_now();
     let sig = sign_handshake(passcode, ts);
     format!("http://127.0.0.1:{port}/api/handshake?ts={ts}&sig={sig}&session={session_id}")
+}
+
+fn handshake_url_with_vdd_hint(
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    hint: Option<VddHint>,
+) -> String {
+    let mut url = handshake_url(port, passcode, session_id);
+    if let Some(h) = hint {
+        let (w, height, fps) = crate::vdd_protocol::sanitize_dimensions(h.width, h.height, h.fps);
+        let wvdd = u8::from(h.want_vdd);
+        url.push_str(&format!("&vw={w}&vh={height}&vfps={fps}&vscale={}&wvdd={wvdd}", h.scale));
+    }
+    url
+}
+
+fn compute_handshake_vdd_hint(app: &AppHandle, cfg: &crate::host::PersistedConfig) -> VddHint {
+    let s = &cfg.stream_settings;
+    let primary = app.primary_monitor().ok().flatten();
+    let dpr = primary.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0).max(1.0);
+    let (mut width, mut height) = match s.resolution.as_str() {
+        "1080p" => (1920, 1080),
+        "1440p" => (2560, 1440),
+        "2160p" => (3840, 2160),
+        "custom" => (s.custom_width.clamp(640, 4096) & !1, s.custom_height.clamp(480, 2560) & !1),
+        _ => {
+            if let Some(mon) = primary.as_ref() {
+                let sz = mon.size();
+                (sz.width.clamp(1280, 3840) & !1, sz.height.clamp(720, 2400) & !1)
+            } else {
+                let w = ((1280.0 * dpr).round() as u32).clamp(1280, 3840) & !1;
+                let h = ((800.0 * dpr).round() as u32).clamp(720, 2400) & !1;
+                (w, h)
+            }
+        }
+    };
+    let fps = if s.fps == 0 { 60 } else { s.fps.clamp(30, 240) };
+    if s.performance_mode == "latency" && !matches!(s.resolution.as_str(), "1080p" | "1440p" | "2160p" | "custom") {
+        let cap_h = if fps >= 144 { 1080 } else { 1440 };
+        if height > cap_h {
+            width = ((width as f64 * cap_h as f64 / height as f64).round() as u32).max(640) & !1;
+            height = cap_h & !1;
+        }
+    }
+    let scale = if crate::protocol::is_valid_remote_dpi_scale(s.remote_dpi_scale) && s.remote_dpi_scale > 0 {
+        s.remote_dpi_scale
+    } else if dpr >= 1.75 {
+        200
+    } else if dpr >= 1.25 {
+        150
+    } else {
+        100
+    };
+    VddHint {
+        width,
+        height,
+        fps,
+        scale,
+        want_vdd: cfg.default_virtual_display,
+    }
+}
+
+fn lan_broadcast_targets() -> Vec<std::net::SocketAddr> {
+    let mut targets = vec![std::net::SocketAddr::from((
+        [255, 255, 255, 255],
+        crate::protocol::LAN_DISCOVERY_PORT,
+    ))];
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("223.5.5.5:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
+                let ip = local.ip();
+                if ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(*ip)) {
+                    let oct = ip.octets();
+                    let bcast = std::net::Ipv4Addr::new(oct[0], oct[1], oct[2], 255);
+                    targets.push(std::net::SocketAddr::from((
+                        bcast,
+                        crate::protocol::LAN_DISCOVERY_PORT,
+                    )));
+                }
+            }
+        }
+    }
+    targets
+}
+
+async fn discover_lan_peer(creds: &crate::protocol::MeshCredentials) -> Vec<String> {
+    let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+        return Vec::new();
+    };
+    let _ = socket.set_broadcast(true);
+    let nonce: [u8; 16] = rand::thread_rng().gen();
+    let probe = crate::protocol::build_lan_probe(creds, unix_now(), &nonce);
+    for target in lan_broadcast_targets() {
+        let _ = socket.send_to(&probe, target).await;
+    }
+    let mut buf = [0u8; 128];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    while let Ok(Ok((len, src))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        if crate::protocol::is_fake_ip(src.ip()) || src.ip().is_loopback() {
+            continue;
+        }
+        if let Some(port) = crate::protocol::verify_lan_ack(&buf[..len], creds, &nonce) {
+            return vec![
+                format!("udp://{}:{}", src.ip(), port),
+                format!("tcp://{}:{}", src.ip(), port),
+            ];
+        }
+    }
+    Vec::new()
 }
 
 fn safe_pin(pin: &str) -> &str {
@@ -871,6 +1040,11 @@ async fn reprobe_handshake(meta: &SessionProxyMeta) -> Value {
             cert_promoted = true;
         } else if new_cert != *pinned {
             return json!({ "ok": false, "refused": true });
+        }
+    }
+    if cert_promoted {
+        if let Ok(mut cache) = meta.asset_cache.lock() {
+            cache.clear();
         }
     }
     json!({
@@ -917,6 +1091,7 @@ async fn send_unlock_remote(
     json!({ "ok": false, "error": format!("远程主机返回异常状态 ({})", status.as_u16()) })
 }
 
+#[cfg(test)]
 async fn wait_for_remote_handshake(
     state: &Arc<Mutex<SessionManager>>,
     device_id: &str,
@@ -926,12 +1101,27 @@ async fn wait_for_remote_handshake(
     session_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<HandshakeResponse, String> {
+    wait_for_remote_handshake_with_hint(
+        state, device_id, generation, port, passcode, session_id, None, cancel_rx,
+    ).await
+}
+
+async fn wait_for_remote_handshake_with_hint(
+    state: &Arc<Mutex<SessionManager>>,
+    device_id: &str,
+    generation: u64,
+    port: u16,
+    passcode: &str,
+    session_id: &str,
+    vdd_hint: Option<VddHint>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<HandshakeResponse, String> {
     let http_client = build_direct_http_client(Duration::from_secs(26))?;
     let handshake_attempted = Arc::new(AtomicBool::new(false));
     let handshake = async {
         let mut failed_attempts = 0;
         loop {
-            let url = handshake_url(port, passcode, session_id);
+            let url = handshake_url_with_vdd_hint(port, passcode, session_id, vdd_hint);
             handshake_attempted.store(true, Ordering::Release);
             if let Ok(resp) = http_client.get(&url).send().await {
                 if resp.status().is_success() {
@@ -997,12 +1187,23 @@ pub async fn connect_to_remote(
     tokio::spawn(reap_session(Arc::clone(session_state), device_id.to_string(), generation));
 
     let start_tunnel = async {
-        let resolved_peers = tokio::time::timeout(
-            Duration::from_secs(8),
-            resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
-        )
-        .await
-        .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers));
+        let (lan_peers, wan_peers) = tokio::join!(
+            discover_lan_peer(&creds),
+            async {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    resolve_bootstrap_peers_direct(&cfg.bootstrap_peers),
+                )
+                .await
+                .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers))
+            },
+        );
+        let mut resolved_peers = Vec::with_capacity(lan_peers.len() + wan_peers.len());
+        for peer in lan_peers.into_iter().chain(wan_peers) {
+            if !resolved_peers.contains(&peer) {
+                resolved_peers.push(peer);
+            }
+        }
         if resolved_peers.is_empty() {
             return Err("无法解析任何可信的 EasyTier 引导节点".into());
         }
@@ -1032,8 +1233,9 @@ pub async fn connect_to_remote(
         }?;
         let fwd_hs = tunnel.handshake;
         let session_id = hex::encode(rand::thread_rng().gen::<[u8; 16]>());
-        let hs = wait_for_remote_handshake(
-            session_state, device_id, generation, fwd_hs, passcode, &session_id, &mut cancel_rx,
+        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg));
+        let hs = wait_for_remote_handshake_with_hint(
+            session_state, device_id, generation, fwd_hs, passcode, &session_id, vdd_hint, &mut cancel_rx,
         ).await?;
         // Publish cleanup before any further await so stopping can notify through the live tunnel.
         let _ = pending_end_tx.send(SessionEndNotification {
@@ -1060,6 +1262,31 @@ pub async fn connect_to_remote(
         let pinned_cert = Arc::new(std::sync::Mutex::new(expected_sha256));
         let last_privacy_gen = Arc::new(AtomicU64::new(0));
         let vdd_needs_exit = Arc::new(AtomicBool::new(hs.virtual_display_active));
+        let using_public_relay = !cfg.bootstrap_peers.is_empty()
+            && cfg.bootstrap_peers.iter().all(|peer| {
+                let lower = peer.trim().to_ascii_lowercase();
+                crate::protocol::DEFAULT_BOOTSTRAP_PEERS
+                    .iter()
+                    .any(|def| lower == *def)
+                    || lower == "udp://easytier.weiai.org.cn:11010"
+            });
+        let pre_acquired_vdd_mode = if hs.virtual_display_active {
+            let (w, h, fps) = (
+                hs.vdd_width.or_else(|| vdd_hint.map(|x| x.width)),
+                hs.vdd_height.or_else(|| vdd_hint.map(|x| x.height)),
+                hs.vdd_refresh_hz.or_else(|| vdd_hint.map(|x| x.fps)),
+            );
+            w.zip(h).zip(fps).map(|((width, height), fps)| {
+                json!({
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                    "scale": hs.vdd_scale_percent.or_else(|| vdd_hint.map(|x| x.scale)).unwrap_or(0),
+                })
+            })
+        } else {
+            None
+        };
         let meta = Arc::new(SessionProxyMeta {
             device_id: device_id.to_owned(),
             generation,
@@ -1072,6 +1299,7 @@ pub async fn connect_to_remote(
                 "safePin": safe_pin(&hs.access_pin),
                 "mediaPort": tunnel.media,
                 "tunnel": true,
+                "usingPublicRelay": using_public_relay,
                 "route": initial_route,
                 "hostName": hs.hostname,
                 "remoteOs": hs.os,
@@ -1083,6 +1311,7 @@ pub async fn connect_to_remote(
                 "defaultPrivacyMode": cfg.default_privacy_mode || hs.default_privacy_mode,
                 "virtualDisplayReady": hs.virtual_display_ready,
                 "virtualDisplayActive": hs.virtual_display_active,
+                "preAcquiredVddMode": pre_acquired_vdd_mode,
                 "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
                 "screenLocked": hs.screen_locked,
@@ -1095,6 +1324,7 @@ pub async fn connect_to_remote(
             last_privacy_gen: Arc::clone(&last_privacy_gen),
             vdd_action_lock: Mutex::new(()),
             vdd_needs_exit: Arc::clone(&vdd_needs_exit),
+            asset_cache: Arc::new(std::sync::Mutex::new(AssetCache::default())),
             session_id: session_id.clone(),
             session_state: Arc::clone(session_state),
             host_state: Arc::clone(host_state),
@@ -1342,6 +1572,80 @@ fn build_direct_stream_init_js(hl_ctx_json: &str, mut stream_settings: Value) ->
         .replace("__STREAM_SETTINGS_JSON__", stream_settings_json)
 }
 
+fn is_cacheable_static_get(method: &str, path_only: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        && (is_rewritten_moonlight_path(path_only)
+            || path_only.starts_with("/js/")
+            || path_only.starts_with("/css/")
+            || path_only.starts_with("/locales/")
+            || path_only.starts_with("/assets/")
+            || path_only.starts_with("/fonts/"))
+}
+
+fn cache_control_for_static(path_only: &str) -> &'static str {
+    if matches!(path_only, "/" | "/index.html") {
+        "no-store"
+    } else {
+        "private, max-age=300"
+    }
+}
+
+async fn fetch_and_cache_static_asset(
+    http_client: &reqwest::Client,
+    meta: &SessionProxyMeta,
+    upstream_origin: &str,
+    path_only: &str,
+) {
+    let url = format!("{upstream_origin}{path_only}");
+    let is_rewritten = is_rewritten_moonlight_path(path_only);
+    let mut req = http_client.get(&url);
+    if is_rewritten {
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
+    let Ok(resp) = req.send().await else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let Ok(raw_body) = resp.bytes().await else {
+        return;
+    };
+    let body_bytes = if is_rewritten {
+        rewrite_moonlight_asset(path_only, &raw_body).unwrap_or_else(|| raw_body.to_vec())
+    } else {
+        raw_body.to_vec()
+    };
+    let mut saved_headers = Vec::new();
+    for (name, val) in resp_headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "transfer-encoding"
+                | "content-length"
+                | "connection"
+                | "keep-alive"
+                | "strict-transport-security"
+                | "content-security-policy"
+                | "etag"
+                | "last-modified"
+                | "cache-control"
+        ) {
+            continue;
+        }
+        if let Ok(val_str) = val.to_str() {
+            saved_headers.push((name.as_str().to_string(), val_str.to_string()));
+        }
+    }
+    let reason = status.canonical_reason().unwrap_or("OK").to_string();
+    let entry = Arc::new((status.as_u16(), reason, saved_headers, body_bytes));
+    if let Ok(mut cache) = meta.asset_cache.lock() {
+        cache.insert(path_only.to_string(), entry);
+    }
+}
+
 fn start_tls_loopback_proxy(
     app: AppHandle,
     meta: Arc<SessionProxyMeta>,
@@ -1349,7 +1653,9 @@ fn start_tls_loopback_proxy(
     upstream_port: u16,
     expected_sha256: Arc<std::sync::Mutex<[u8; 32]>>,
 ) -> Result<JoinHandle<()>, String> {
-    let verifier = Arc::new(PinnedSha256Verifier { expected_sha256 });
+    let verifier = Arc::new(PinnedSha256Verifier {
+        expected_sha256: Arc::clone(&expected_sha256),
+    });
     let tls_cfg_http = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
@@ -1369,6 +1675,34 @@ fn start_tls_loopback_proxy(
         .timeout(Duration::from_secs(35))
         .build()
         .map_err(|e| format!("初始化本地 HTTP 连接池失败: {e}"))?;
+
+    let prewarm_ready = *expected_sha256.lock().unwrap_or_else(|e| e.into_inner()) != [0u8; 32];
+    if prewarm_ready {
+        let prewarm_client = http_client.clone();
+        let prewarm_meta = Arc::clone(&meta);
+        let upstream_origin = format!("https://127.0.0.1:{upstream_port}");
+        tokio::spawn(async move {
+            const BOOT_ASSETS: &[&str] = &[
+                "/",
+                "/js/app.js",
+                "/js/ui/StreamView.js",
+                "/js/util/BrowserDetect.js",
+                "/js/util/StreamResolution.js",
+                "/js/util/pairingCrypto.js",
+                "/js/stream/VideoDecodeWorker.js",
+            ];
+            let mut fetches = JoinSet::new();
+            for &path in BOOT_ASSETS {
+                let hc = prewarm_client.clone();
+                let m = Arc::clone(&prewarm_meta);
+                let origin = upstream_origin.clone();
+                fetches.spawn(async move {
+                    fetch_and_cache_static_asset(&hc, &m, &origin, path).await;
+                });
+            }
+            while fetches.join_next().await.is_some() {}
+        });
+    }
 
     Ok(tokio::spawn(async move {
         let connector = TlsConnector::from(tls_cfg_ws);
@@ -1777,6 +2111,37 @@ async fn handle_proxy_client(
         }
 
         let is_rewritten_asset = is_rewritten_moonlight_path(path_only);
+        let is_cacheable = is_cacheable_static_get(method_str, path_only);
+        let cache_key = if target_path.contains('?') { target_path } else { path_only };
+        if is_cacheable {
+            let cached = meta.asset_cache.lock().ok().and_then(|c| c.get(cache_key));
+            if let Some(entry) = cached {
+                let (code, reason, headers, body_bytes) = entry.as_ref();
+                let mut out = format!("HTTP/1.1 {code} {reason}\r\n");
+                for (name, val) in headers {
+                    out.push_str(&format!("{name}: {val}\r\n"));
+                }
+                out.push_str(&format!(
+                    "Cache-Control: {}\r\n",
+                    cache_control_for_static(path_only)
+                ));
+                let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
+                out.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: {}\r\n\r\n",
+                    body_bytes.len(),
+                    conn_hdr
+                ));
+                client.write_all(out.as_bytes()).await.map_err(|e| e.to_string())?;
+                if !body_bytes.is_empty() {
+                    client.write_all(body_bytes).await.map_err(|e| e.to_string())?;
+                }
+                client.flush().await.map_err(|e| e.to_string())?;
+                if client_wants_close {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
         let url = format!("{upstream_origin}{target_path}");
         let mut req_builder = http_client.request(req_method, &url);
         let skip_req: HashSet<&'static str> = [
@@ -1829,6 +2194,11 @@ async fn handle_proxy_client(
                 };
                 let reason = status.canonical_reason().unwrap_or("OK");
                 let mut out = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
+                let mut cache_headers = if is_cacheable && status.is_success() {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
                 for (name, val) in resp_headers.iter() {
                     let lower = name.as_str().to_ascii_lowercase();
                     if matches!(
@@ -1842,7 +2212,7 @@ async fn handle_proxy_client(
                     ) {
                         continue;
                     }
-                    if is_rewritten_asset
+                    if (is_rewritten_asset || is_cacheable)
                         && matches!(lower.as_str(), "etag" | "last-modified" | "cache-control")
                     {
                         continue;
@@ -1859,11 +2229,30 @@ async fn handle_proxy_client(
                             .replace("SameSite=None", "SameSite=Lax")
                             .replace("samesite=none", "SameSite=Lax");
                         out.push_str(&format!("{}: {}\r\n", name.as_str(), cleaned));
+                        if let Some(ch) = cache_headers.as_mut() {
+                            ch.push((name.as_str().to_string(), cleaned));
+                        }
                     } else {
                         out.push_str(&format!("{}: {}\r\n", name.as_str(), val_str));
+                        if let Some(ch) = cache_headers.as_mut() {
+                            ch.push((name.as_str().to_string(), val_str.to_string()));
+                        }
                     }
                 }
-                if is_rewritten_asset {
+                if is_cacheable {
+                    out.push_str(&format!(
+                        "Cache-Control: {}\r\n",
+                        cache_control_for_static(path_only)
+                    ));
+                    if let Some(ch) = cache_headers {
+                        if let Ok(mut cache) = meta.asset_cache.lock() {
+                            cache.insert(
+                                cache_key.to_string(),
+                                Arc::new((status.as_u16(), reason.to_string(), ch, body_bytes.clone())),
+                            );
+                        }
+                    }
+                } else if is_rewritten_asset {
                     out.push_str("Cache-Control: no-store\r\n");
                 }
                 let conn_hdr = if client_wants_close { "close" } else { "keep-alive" };
@@ -2637,7 +3026,7 @@ fn rewrite_stream_resolution(text: &str) -> String {
         r#"export function devicePixelSize(win) {
     const _hlCap = (sz) => {
         if (!sz || !globalThis.__HOMELOOK_PROXY__ || globalThis.__HOMELOOK_PERF_MODE__ !== 'latency') return sz;
-        const capH = globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ > 0 ? globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ : 1200;
+        const capH = globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ > 0 ? globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ : 1440;
         if (!(sz.width > 0 && sz.height > 0) || sz.height <= capH) return sz;
         const h = capH & ~1;
         return { width: Math.max(640, Math.round((sz.width * h) / sz.height) & ~1), height: h };
@@ -3432,7 +3821,6 @@ run().catch(error => { console.error(error); process.exitCode = 1; });"#;
                 privacy_gen: 0, vdd_needs_exit: true,
             }).is_ok());
             for (action, status, body) in [
-                ("vdd_exit", "200 OK", r#"{"ok":true}"#),
                 ("session_end:0", "503 Service Unavailable", ""),
                 ("session_end:0", "200 OK", r#"{"ok":true}"#),
             ] {

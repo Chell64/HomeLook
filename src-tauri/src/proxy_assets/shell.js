@@ -46,9 +46,9 @@
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
   const RELAY_MAX_STREAM_FPS = 60;
-  const RELAY_ADAPTIVE_BITRATE_KBPS = 5000;
+  const RELAY_ADAPTIVE_BITRATE_KBPS = ctx.usingPublicRelay === true ? 4200 : 5000;
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
-  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 16;
+  const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 8;
   const usesInprocessVdd = false;
   function clampRemoteFps(fps) {
     const n = Number(fps) || 0;
@@ -66,7 +66,7 @@
       ? raw.performance_mode : "balanced";
     const fps = clampRemoteFps(Number(raw?.fps) || 60) || 60;
     globalThis.__HOMELOOK_PERF_MODE__ = mode;
-    globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = fps >= 100 ? 1080 : 1200;
+    globalThis.__HOMELOOK_LATENCY_MAX_HEIGHT__ = fps >= 144 ? 1080 : 1440;
     try {
       if (mode === "latency") {
         localStorage.removeItem("mw_pacing");
@@ -122,7 +122,7 @@
           try {
             Promise.resolve(origAdd.call(pc, extra)).catch(function() {});
           } catch (_) {}
-        }, 120);
+        }, 10);
       }
       return res;
     };
@@ -804,9 +804,9 @@
     syncPerfModeGlobals(draftStreamSettings);
     let displayScale;
     let displayScalePercent = draftStreamSettings.scale_percent;
-    let activeVddMode = null;
+    let activeVddMode = preAcquiredVdd && ctx.preAcquiredVddMode ? { ...ctx.preAcquiredVddMode } : null;
     let initialDpiApplied = false;
-    let pendingVddReexclude = false;
+    let pendingVddReexclude = Boolean(preAcquiredVdd && !isRemoteMac);
     let pendingDpiReapply = false;
     const popover = document.getElementById("hl-stream-popover");
     const keys = document.getElementById("hl-keys");
@@ -955,7 +955,7 @@
       const isVirtual = targetCard || targetModel
         ? Boolean(targetCard?.virtual || (targetModel && isAppModelVirtual(targetModel)) || String(targetId) === "1000")
         : (String(targetId) === "1000" || isStreamingVirtualDisplay(app));
-      if (!isVirtual) {
+      if (!isVirtual || (!usesInprocessVdd && String(targetId) === "1000" && activeVddMode)) {
         settings.stream_match_display = false;
         settings.stream_allow_upscale = false;
       }
@@ -992,16 +992,17 @@
       }
       const adaptive = adaptiveBitrate(settings);
       if (adaptive && connectionPath() === "relay") {
-        // Public community relays police single flows around ~5 Mbps and saturate at
-        // high resolutions/120fps+; cap adaptive relay streams to 5 Mbps, <= 60fps,
-        // and <= 1080p for auto window/source sizing while leaving custom CBR untouched.
+        // Public community relays police single flows and saturate at high resolutions/120fps+.
+        // Cap adaptive relay streams to RELAY_ADAPTIVE_BITRATE_KBPS, <= 60fps, and <= 1080p for
+        // auto/device sizing while preserving client-side GPU sharpening (0 network overhead).
         if (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS) {
           settings = { ...settings, stream_fps: RELAY_MAX_STREAM_FPS, stream_fps_max: RELAY_MAX_STREAM_FPS };
         }
-        if (settings.stream_resolution === "device" || settings.stream_resolution === "source") {
+        if (settings.stream_resolution === "device"
+            || settings.stream_resolution === "auto"
+            || settings.stream_resolution === "source") {
           settings = { ...settings, stream_resolution: "fixed", stream_height: 1080 };
         }
-        settings = { ...settings, video_enhancement: "off" };
       }
       const rate = limitedRate(settings.stream_bitrate, adaptive);
       if (rate > 0 && rate < settings.stream_bitrate) {
@@ -1131,7 +1132,11 @@
         const canSeamless = !isSplitWindow && !splitOpen && !openingSplit && !privacyModeActive
           && app._dualSupported !== false && !app._relaunching && !app._standbyView
           && !app._standbyLaunching && typeof app._seamlessRelaunch === "function";
+        const path = connectionPath();
+        const pathChange = (path === "relay" && effective > RELAY_ADAPTIVE_BITRATE_KBPS)
+          || (path !== "relay" && effective < requested && !congested);
         if (target === effective || !canSwitch(app) || vddBusy() || openingSplit
+            || (!canSeamless && !pathChange)
             || (!canSeamless && typeof app._relaunchTransport !== "function")
             || now < nextNetworkRelaunchAt || now < sample.retryAt || sample.rateFailures > 3) return;
         // sample.pending serializes launches. Retry an unchanged view after 2, 4 and 8 seconds.
@@ -1617,6 +1622,13 @@
         settings.stream_fps = MAC_MAX_STREAM_FPS;
         settings.stream_fps_max = MAC_MAX_STREAM_FPS;
       }
+      if (adaptiveBitrate(settings) && connectionPath() === "relay"
+          && (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS)) {
+        // Clamp relay FPS BEFORE _applyPixelBudget so 60fps relay streams don't lose resolution
+        // budgeting against an unreachable 120fps target.
+        settings.stream_fps = RELAY_MAX_STREAM_FPS;
+        settings.stream_fps_max = RELAY_MAX_STREAM_FPS;
+      }
       const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({
         mode: settings.stream_resolution,
         height: settings.stream_height,
@@ -2090,7 +2102,10 @@
       function applyLaunchOverrides() {
         lastLaunchEpoch = ++launchEpoch;
         app._lastStreamApp = nextModel;
-        app._sizeOnVirtualDisplay = Boolean(nextModel?.isMadeForStream || nextCard?.virtual);
+        app._sizeOnVirtualDisplay = Boolean(
+          (usesInprocessVdd || String(nextCard?.id) !== "1000")
+          && (nextModel?.isMadeForStream || nextCard?.virtual)
+        );
         if (app._lastStreamingSettings) app._lastStreamingSettings.others_off = wantsOthersOff();
         currentDisplayIdx = cachedDisplays.findIndex(card => card.id === nextCard.id);
         refreshScreenButton();
@@ -2207,9 +2222,18 @@
       showToast(rejected ? "无法开启虚拟屏，已保留物理屏" : "虚拟屏启动超时，已保留物理屏");
     }
 
+    function computeAutoWindowsVddDpi(mode) {
+      if (isRemoteMac || draftStreamSettings.remote_dpi_scale > 0 || !mode) return 0;
+      const dpr = window.devicePixelRatio || 1;
+      if (mode.width >= 3200) return 200;
+      if (mode.width >= 2400 && dpr >= 1.5) return 150;
+      return 0;
+    }
+
     function computeVddTargetMode(app) {
+      const relayAdaptive = connectionPath() === "relay" && adaptiveBitrate(app?._lastStreamingSettings);
       const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
-      const maxFps = isRemoteMac ? MAC_MAX_STREAM_FPS : 240;
+      const maxFps = relayAdaptive ? RELAY_MAX_STREAM_FPS : (isRemoteMac ? MAC_MAX_STREAM_FPS : 240);
       const fps = Math.max(30, Math.min(maxFps, Math.round(streamFps)));
       const res = draftStreamSettings.resolution;
       let width, height;
@@ -2227,8 +2251,13 @@
         const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
         width = evenClamped(window.innerWidth, 1280, 3840);
         height = evenClamped(window.innerHeight, 720, 2400);
-        if (draftStreamSettings.performance_mode === "latency") {
-          const capH = fps >= 100 ? 1080 : 1200;
+        if (relayAdaptive) {
+          if (height > 1080) {
+            width = Math.max(640, Math.round((width * 1080) / height) & ~1);
+            height = 1080;
+          }
+        } else if (draftStreamSettings.performance_mode === "latency") {
+          const capH = fps >= 144 ? 1080 : 1440;
           if (height > capH) {
             width = Math.max(640, Math.round((width * capH) / height) & ~1);
             height = capH & ~1;
@@ -3839,8 +3868,9 @@
         const apply = view._applyHostClipboard.bind(view);
         view._applyHostClipboard = text => {
           if (typeof text === "string" && text) recordClipboardHistory(text);
-          void postWindowAction("write_clipboard", { text });
-          return apply(text);
+          void postWindowAction("write_clipboard", { text }).then(res => {
+            if (res?.ok !== true) return apply(text);
+          }).catch(() => apply(text));
         };
       }
       if (view && !scaledViews.has(view) && typeof view._computeMediaRect === "function") {
@@ -3880,9 +3910,14 @@
       if (hasLiveFrame) {
         if (!wasLive) focusMacKeyField();
         if (displayScale === "native" || displayScale === "custom") syncDisplayScaleLayout(view);
-        if (!initialDpiApplied && draftStreamSettings.remote_dpi_scale > 0 && ctx.remoteOs !== "macos" && !isSplitWindow) {
-          initialDpiApplied = true;
-          void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
+        if (!initialDpiApplied && !isRemoteMac && !isSplitWindow) {
+          const targetDpi = draftStreamSettings.remote_dpi_scale > 0
+            ? draftStreamSettings.remote_dpi_scale
+            : (vddState === "active" ? computeAutoWindowsVddDpi(activeVddMode) : 0);
+          if (targetDpi > 0) {
+            initialDpiApplied = true;
+            void applyRemoteDpiScale(targetDpi, true);
+          }
         }
         if (pendingVddReexclude && vddState === "active") {
           pendingVddReexclude = false;
@@ -3925,8 +3960,14 @@
             clearTimeout(vddTransition.timeout);
             vddTransition = null;
             setVddState("active");
-            if (draftStreamSettings.remote_dpi_scale > 0 && !isRemoteMac) {
-              void applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, true);
+            if (!isRemoteMac) {
+              const targetDpi = draftStreamSettings.remote_dpi_scale > 0
+                ? draftStreamSettings.remote_dpi_scale
+                : computeAutoWindowsVddDpi(activeVddMode);
+              if (targetDpi > 0) {
+                initialDpiApplied = true;
+                void applyRemoteDpiScale(targetDpi, true);
+              }
             }
             if (privacyModeActive && !privacyChanging) {
               void setPrivacyCurtain(app, true);

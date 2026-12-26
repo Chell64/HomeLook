@@ -33,10 +33,9 @@ pub fn render_vdd_settings_xml(width: u32, height: u32, refresh_hz: u32) -> Stri
         "  <gpu><friendlyname>default</friendlyname></gpu>\n",
         "  <global>\n",
     ));
-    let global_rates = [240, 60, 90, 144, 120];
-    for rate in global_rates
-        .into_iter()
-        .chain(std::iter::once(refresh_hz).filter(|rate| !global_rates.contains(rate)))
+    let global_rates = [60, 120, 144, 90, 240];
+    for rate in std::iter::once(refresh_hz)
+        .chain(global_rates.into_iter().filter(|rate| *rate != refresh_hz))
     {
         writeln!(xml, "    <g_refresh_rate>{rate}</g_refresh_rate>").unwrap();
     }
@@ -169,7 +168,7 @@ mod tests {
             .filter_map(|line| line.trim().strip_prefix("<g_refresh_rate>"))
             .map(|line| line.strip_suffix("</g_refresh_rate>").unwrap())
             .collect();
-        assert_eq!(rates, ["240", "60", "90", "144", "120", "75"]);
+        assert_eq!(rates, ["75", "60", "120", "144", "90", "240"]);
         let modes: Vec<_> = xml
             .lines()
             .filter_map(|line| line.trim().strip_prefix("<resolution>"))

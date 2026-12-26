@@ -336,6 +336,8 @@ pub struct PersistedConfig {
     pub migrated_v034_udp_relays: bool,
     #[serde(default)]
     pub migrated_v035_pure_udp_relays: bool,
+    #[serde(default)]
+    pub migrated_v036_clean_weiai_udp: bool,
 }
 
 impl Default for PersistedConfig {
@@ -357,6 +359,7 @@ impl Default for PersistedConfig {
             migrated_v033_codec_auto: false,
             migrated_v034_udp_relays: false,
             migrated_v035_pure_udp_relays: false,
+            migrated_v036_clean_weiai_udp: false,
         }
     }
 }
@@ -471,6 +474,19 @@ fn apply_v035_pure_udp_relays_migration(config: &mut PersistedConfig) {
     config.migrated_v035_pure_udp_relays = true;
 }
 
+fn apply_v036_clean_weiai_udp_migration(config: &mut PersistedConfig) {
+    if config.migrated_v036_clean_weiai_udp {
+        return;
+    }
+    config.bootstrap_peers.retain(|peer| {
+        !peer.trim().eq_ignore_ascii_case("udp://easytier.weiai.org.cn:11010")
+    });
+    if config.bootstrap_peers.is_empty() {
+        config.bootstrap_peers = DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect();
+    }
+    config.migrated_v036_clean_weiai_udp = true;
+}
+
 fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
     let mut options = File::options();
     options.write(true).create(true).truncate(true).create_new(create_new);
@@ -563,6 +579,7 @@ fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> Pe
             migrated_v033_codec_auto: true,
             migrated_v034_udp_relays: true,
             migrated_v035_pure_udp_relays: true,
+            migrated_v036_clean_weiai_udp: true,
             ..PersistedConfig::default()
         });
     for peer in &mut config.recent_peers {
@@ -685,6 +702,14 @@ pub struct HandshakeResponse {
     #[serde(default)]
     pub default_virtual_display: bool,
     #[serde(default)]
+    pub vdd_width: Option<u32>,
+    #[serde(default)]
+    pub vdd_height: Option<u32>,
+    #[serde(default)]
+    pub vdd_refresh_hz: Option<u32>,
+    #[serde(default)]
+    pub vdd_scale_percent: Option<u32>,
+    #[serde(default)]
     pub screen_locked: bool,
     #[serde(default)]
     pub prelogin: bool,
@@ -806,6 +831,7 @@ impl HostManager {
         apply_v033_codec_auto_migration(&mut config);
         apply_v034_udp_relays_migration(&mut config);
         apply_v035_pure_udp_relays_migration(&mut config);
+        apply_v036_clean_weiai_udp_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -1196,18 +1222,21 @@ impl HostManager {
         self.virtual_display_supported && self.virtual_display_installed
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     fn headless_vdd_mode(&self, physical_displays: usize) -> Option<(u32, u32, u32)> {
         (physical_displays == 0 && self.virtual_display_ready() && self.vdd_lease_id.is_none())
-            .then(|| {
-                let settings = &self.config.stream_settings;
-                let (width, height) = settings.display_size();
-                let refresh_hz = match settings.fps {
-                    0 => 60,
-                    fps => fps.clamp(30, 240),
-                };
-                (width, height, refresh_hz)
-            })
+            .then(|| self.stream_vdd_mode())
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn stream_vdd_mode(&self) -> (u32, u32, u32) {
+        let settings = &self.config.stream_settings;
+        let (width, height) = settings.display_size();
+        let refresh_hz = match settings.fps {
+            0 => 60,
+            fps => fps.clamp(30, 240),
+        };
+        (width, height, refresh_hz)
     }
 
     fn needs_disconnect_cleanup(&self) -> bool {
@@ -3693,7 +3722,11 @@ fn spawn_easytier_host(
         "--network-secret", &creds.network_secret,
         "--default-protocol", "udp",
         "--latency-first", "--multi-thread",
-        "--bind-device", "false",
+        "--bind-device", "true",
+        "--enable-kcp-proxy", "--need-p2p",
+        "--stun-servers", "stun.miwifi.com:3478",
+        "--stun-servers", "stun.chat.bilibili.com:3478",
+        "--stun-servers", "stun.hitv.com:3478",
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
         "--no-tun", "--use-smoltcp",
     ]);
@@ -4802,6 +4835,10 @@ pub fn start_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>, pr
             host.lock().await.mac_address = mac;
         }
     });
+    let lan_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        serve_lan_discovery(lan_state).await;
+    });
     tauri::async_runtime::spawn(async move {
         let mut candidate = prebound;
         loop {
@@ -4816,6 +4853,39 @@ pub fn start_handshake_server(app: AppHandle, state: Arc<Mutex<HostManager>>, pr
             }
         }
     });
+}
+
+async fn serve_lan_discovery(state: Arc<Mutex<HostManager>>) {
+    let Ok(socket) = tokio::net::UdpSocket::bind(("0.0.0.0", crate::protocol::LAN_DISCOVERY_PORT)).await else {
+        return;
+    };
+    let mut buf = [0u8; 128];
+    loop {
+        let Ok((len, src)) = socket.recv_from(&mut buf).await else {
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if len != 48 || &buf[..5] != b"HLAN1" || crate::protocol::is_fake_ip(src.ip()) {
+            continue;
+        }
+        let (device_id, passcode, et_v4_port) = {
+            let mgr = state.lock().await;
+            if mgr.shutting_down || !mgr.config.host_enabled || mgr.host_status != "ready" {
+                continue;
+            }
+            let Some(port) = mgr.easytier_ports.map(|p| p.v4).filter(|&p| p != 0) else {
+                continue;
+            };
+            (mgr.config.device_id.clone(), mgr.config.passcode.clone(), port)
+        };
+        let Ok(creds) = derive_mesh_credentials(&device_id, &passcode) else {
+            continue;
+        };
+        if let Some(nonce) = crate::protocol::verify_lan_probe(&buf[..len], &creds, unix_now()) {
+            let ack = crate::protocol::build_lan_ack(&creds, &nonce, et_v4_port);
+            let _ = socket.send_to(&ack, src).await;
+        }
+    }
 }
 
 async fn serve_listener(app: AppHandle, state: Arc<Mutex<HostManager>>, listener: TcpListener, handshake: bool) {
@@ -5627,15 +5697,18 @@ async fn acquire_vdd_lease(
     tokio::task::spawn_blocking(ensure_vdd_connection)
         .await
         .map_err(|error| error.to_string())??;
-    {
+    let lease_id = {
         let mut mgr = state.lock().await;
-        mgr.release_active_vdd_lease().await?;
         if mgr.shutting_down || mgr.lifecycle_generation != generation {
             return Err("被控服务状态已更新".into());
         }
-    }
-
-    let lease_id = hex::encode(rand::random::<[u8; 16]>());
+        if let Some(cancel) = mgr.vdd_heartbeat_cancel.take() {
+            let _ = cancel.send(true);
+        }
+        mgr.vdd_lease_id
+            .clone()
+            .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>()))
+    };
     let acquire_id = lease_id.clone();
     // The pipe client bounds each RPC. Wait for acquire to finish before sending cleanup.
     let acquired = tokio::task::spawn_blocking(move || {
@@ -6408,6 +6481,10 @@ fn build_handshake_response(mgr: &HostManager) -> HandshakeResponse {
         virtual_display_active: false,
         default_privacy_mode: mgr.config.default_privacy_mode,
         default_virtual_display: mgr.config.default_virtual_display,
+        vdd_width: None,
+        vdd_height: None,
+        vdd_refresh_hz: None,
+        vdd_scale_percent: None,
         screen_locked: crate::native_ui::is_screen_locked(),
         prelogin: false,
     }
@@ -6425,10 +6502,20 @@ where
     let req_session = parse_session_param(query);
     let mut ts = None;
     let mut sig = None;
+    let mut hint_w: Option<u32> = None;
+    let mut hint_h: Option<u32> = None;
+    let mut hint_fps: Option<u32> = None;
+    let mut hint_scale: Option<u32> = None;
+    let mut want_vdd = false;
     for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
         match key {
             "ts" => ts = value.parse::<u64>().ok(),
             "sig" => sig = Some(value),
+            "vw" => hint_w = value.parse::<u32>().ok().filter(|&v| v > 0),
+            "vh" => hint_h = value.parse::<u32>().ok().filter(|&v| v > 0),
+            "vfps" => hint_fps = value.parse::<u32>().ok().filter(|&v| v > 0),
+            "vscale" => hint_scale = value.parse::<u32>().ok().filter(|&v| crate::protocol::is_valid_remote_dpi_scale(v)),
+            "wvdd" => want_vdd = value == "1",
             _ => {}
         }
     }
@@ -6467,15 +6554,29 @@ where
         Ok(())
     }).await.map_err(|_| UNAVAILABLE)??;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let display = {
+        #[cfg(windows)]
         let physical_displays = || async {
             tokio::task::spawn_blocking(count_active_physical_displays)
                 .await
                 .map_err(|_| UNAVAILABLE)
         };
-        if response.virtual_display_ready && physical_displays().await? == 0 {
-            // Recheck after waiting for any topology changes and hold through registration.
+        #[cfg(target_os = "macos")]
+        let physical_displays = || async { Ok::<usize, &'static str>(1) };
+        let should_preacquire = response.virtual_display_ready
+            && !response.screen_locked
+            && (if cfg!(windows) {
+                let n = physical_displays().await?;
+                if n == 0 {
+                    true
+                } else {
+                    response.default_virtual_display || want_vdd
+                }
+            } else {
+                response.default_virtual_display || want_vdd
+            });
+        if should_preacquire {
             let lock = state.lock().await.curtain_action_lock.clone();
             let guard = lock.lock_owned().await;
             Some((guard, physical_displays().await?))
@@ -6491,32 +6592,41 @@ where
     if !valid_session(&mgr) {
         return Err(UNAVAILABLE);
     }
-    #[cfg(windows)]
-    if let Some((physical_count, (width, height, refresh_hz))) = display
-        .as_ref()
-        .and_then(|(_, n)| mgr.headless_vdd_mode(*n).map(|mode| (*n, mode)))
-    {
-        drop(mgr);
-        if let Err(error) = acquire_vdd_lease(
-            state,
-            generation,
-            req_session.map(str::to_owned),
-            width,
-            height,
-            refresh_hz,
-        )
-        .await
-        {
-            if physical_count == 0 {
-                eprintln!("无实体显示器，预启动虚拟显示器失败: {error}");
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some((_, physical_count)) = display.as_ref().map(|(g, n)| (g, *n)) {
+        let should_acquire = mgr.virtual_display_ready()
+            && mgr.vdd_lease_id.is_none()
+            && (physical_count == 0 || mgr.config.default_virtual_display || want_vdd);
+        if should_acquire {
+            let (fallback_w, fallback_h, fallback_hz) = mgr.stream_vdd_mode();
+            let (raw_w, raw_h, raw_hz) = (
+                hint_w.unwrap_or(fallback_w),
+                hint_h.unwrap_or(fallback_h),
+                hint_fps.unwrap_or(fallback_hz),
+            );
+            let (width, height, refresh_hz) = crate::vdd_protocol::sanitize_dimensions(raw_w, raw_h, raw_hz);
+            let scale_percent = hint_scale.unwrap_or(0);
+            drop(mgr);
+            match enter_vdd(state, req_session, width, height, refresh_hz, scale_percent).await {
+                Ok(info) => {
+                    response.vdd_width = info["width"].as_u64().map(|v| v as u32).or(Some(width));
+                    response.vdd_height = info["height"].as_u64().map(|v| v as u32).or(Some(height));
+                    response.vdd_refresh_hz = info["refresh_hz"].as_u64().map(|v| v as u32).or(Some(refresh_hz));
+                    response.vdd_scale_percent = info["scale_percent"].as_u64().map(|v| v as u32);
+                }
+                Err(error) => {
+                    if cfg!(windows) && physical_count == 0 {
+                        eprintln!("无实体显示器，预启动虚拟显示器失败: {error}");
+                        return Err(UNAVAILABLE);
+                    }
+                    eprintln!("默认虚拟屏预启动失败，将回退至实体显示器: {error}");
+                }
+            }
+            mgr = state.lock().await;
+            if !valid_session(&mgr) {
+                mgr.cancel_active_vdd_lease();
                 return Err(UNAVAILABLE);
             }
-            eprintln!("默认虚拟屏预启动失败，将回退至实体显示器: {error}");
-        }
-        mgr = state.lock().await;
-        if !valid_session(&mgr) {
-            mgr.cancel_active_vdd_lease();
-            return Err(UNAVAILABLE);
         }
     }
     mgr.pin_use = Some(PinUse::Desktop(Instant::now(), req_session.map(str::to_owned)));
@@ -6551,6 +6661,7 @@ pub fn run_prelogin_host(target_user: String) {
         apply_v033_codec_auto_migration(&mut config);
         apply_v034_udp_relays_migration(&mut config);
         apply_v035_pure_udp_relays_migration(&mut config);
+        apply_v036_clean_weiai_udp_migration(&mut config);
         if !config.host_enabled || clean_device_id(&config.device_id).len() != 9 || config.passcode.trim().len() < 4 {
             return;
         }
@@ -8836,6 +8947,30 @@ mod tests {
                 "tcp://easytier.weiai.org.cn:11010".to_string(),
                 "udp://my-node.example.com:11010".to_string(),
             ]
+        );
+
+        let mut v035_defaults = PersistedConfig {
+            bootstrap_peers: vec![
+                "udp://183.230.36.171:11010".into(),
+                "udp://easytier.weiai.org.cn:11010".into(),
+            ],
+            migrated_v035_pure_udp_relays: true,
+            migrated_v036_clean_weiai_udp: false,
+            ..PersistedConfig::default()
+        };
+        apply_v036_clean_weiai_udp_migration(&mut v035_defaults);
+        assert!(v035_defaults.migrated_v036_clean_weiai_udp);
+        assert_eq!(v035_defaults.bootstrap_peers, vec!["udp://183.230.36.171:11010".to_string()]);
+
+        let mut only_dead = PersistedConfig {
+            bootstrap_peers: vec!["udp://easytier.weiai.org.cn:11010".into()],
+            migrated_v036_clean_weiai_udp: false,
+            ..PersistedConfig::default()
+        };
+        apply_v036_clean_weiai_udp_migration(&mut only_dead);
+        assert_eq!(
+            only_dead.bootstrap_peers,
+            DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
         );
     }
 

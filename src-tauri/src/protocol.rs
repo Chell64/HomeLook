@@ -10,8 +10,9 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "udp://183.230.36.171:11010",
-    "udp://easytier.weiai.org.cn:11010",
 ];
+
+pub const LAN_DISCOVERY_PORT: u16 = 48446;
 
 pub const LEGACY_DEAD_PEERS: &[&str] = &[
     "public.easytier.cn",
@@ -328,6 +329,82 @@ pub fn verify_host_action(passcode: &str, action: &str, ts: u64, sig_hex: &str, 
         && verify_host_action_signature(passcode, action, ts, sig_hex, now_unix)
 }
 
+fn lan_probe_mac(creds: &MeshCredentials, ts: u64, nonce: &[u8; 16]) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(creds.network_secret.as_bytes())
+        .expect("HMAC accepts any key size");
+    mac.update(b"lan_probe");
+    mac.update(creds.network_name.as_bytes());
+    mac.update(&ts.to_be_bytes());
+    mac.update(nonce);
+    mac
+}
+
+fn lan_ack_mac(creds: &MeshCredentials, nonce: &[u8; 16], et_v4_port: u16) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(creds.network_secret.as_bytes())
+        .expect("HMAC accepts any key size");
+    mac.update(b"lan_ack");
+    mac.update(nonce);
+    mac.update(&et_v4_port.to_be_bytes());
+    mac
+}
+
+pub fn build_lan_probe(creds: &MeshCredentials, ts: u64, nonce: &[u8; 16]) -> [u8; 48] {
+    let mut packet = [0u8; 48];
+    packet[..5].copy_from_slice(b"HLAN1");
+    packet[5..13].copy_from_slice(&ts.to_be_bytes());
+    packet[13..29].copy_from_slice(nonce);
+    let tag = lan_probe_mac(creds, ts, nonce).finalize().into_bytes();
+    packet[29..48].copy_from_slice(&tag[..19]);
+    packet
+}
+
+pub fn verify_lan_probe(packet: &[u8], creds: &MeshCredentials, now: u64) -> Option<[u8; 16]> {
+    if packet.len() != 48 || &packet[..5] != b"HLAN1" {
+        return None;
+    }
+    let ts = u64::from_be_bytes(packet[5..13].try_into().ok()?);
+    if now.abs_diff(ts) > 60 {
+        return None;
+    }
+    let nonce: [u8; 16] = packet[13..29].try_into().ok()?;
+    let tag = lan_probe_mac(creds, ts, &nonce).finalize().into_bytes();
+    let mut diff = 0u8;
+    for (&a, &b) in tag[..19].iter().zip(&packet[29..48]) {
+        diff |= a ^ b;
+    }
+    (diff == 0).then_some(nonce)
+}
+
+pub fn build_lan_ack(creds: &MeshCredentials, nonce: &[u8; 16], et_v4_port: u16) -> [u8; 40] {
+    let mut packet = [0u8; 40];
+    packet[..5].copy_from_slice(b"HLOK1");
+    packet[5..21].copy_from_slice(nonce);
+    packet[21..23].copy_from_slice(&et_v4_port.to_be_bytes());
+    let tag = lan_ack_mac(creds, nonce, et_v4_port).finalize().into_bytes();
+    packet[23..40].copy_from_slice(&tag[..17]);
+    packet
+}
+
+pub fn verify_lan_ack(packet: &[u8], creds: &MeshCredentials, expected_nonce: &[u8; 16]) -> Option<u16> {
+    if packet.len() != 40 || &packet[..5] != b"HLOK1" {
+        return None;
+    }
+    let nonce: [u8; 16] = packet[5..21].try_into().ok()?;
+    if &nonce != expected_nonce {
+        return None;
+    }
+    let et_v4_port = u16::from_be_bytes(packet[21..23].try_into().ok()?);
+    if et_v4_port == 0 {
+        return None;
+    }
+    let tag = lan_ack_mac(creds, &nonce, et_v4_port).finalize().into_bytes();
+    let mut diff = 0u8;
+    for (&a, &b) in tag[..17].iter().zip(&packet[23..40]) {
+        diff |= a ^ b;
+    }
+    (diff == 0).then_some(et_v4_port)
+}
+
 #[allow(dead_code)]
 pub fn render_qr_svg(content: &str) -> Result<String, String> {
     let code = QrCode::new(content.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
@@ -471,5 +548,31 @@ mod tests {
         assert!(!is_usable_public_ip("100.64.0.1".parse().unwrap()));
         assert!(is_usable_public_ip("101.251.179.30".parse().unwrap()));
         assert!(is_usable_public_ip("183.230.36.171".parse().unwrap()));
+    }
+
+    #[test]
+    fn lan_discovery_probe_and_ack_authenticate_and_reject_replay() {
+        let creds = derive_mesh_credentials("123456789", "K9M4PQ").unwrap();
+        let wrong = derive_mesh_credentials("123456789", "WRONG1").unwrap();
+        let nonce = [7u8; 16];
+        let ts = 1_700_000_000u64;
+
+        let probe = build_lan_probe(&creds, ts, &nonce);
+        assert_eq!(verify_lan_probe(&probe, &creds, ts + 30), Some(nonce));
+        assert_eq!(verify_lan_probe(&probe, &wrong, ts), None);
+        assert_eq!(verify_lan_probe(&probe, &creds, ts + 61), None);
+        assert_eq!(verify_lan_probe(&probe[..47], &creds, ts), None);
+        let mut tampered = probe;
+        tampered[40] ^= 0x01;
+        assert_eq!(verify_lan_probe(&tampered, &creds, ts), None);
+
+        let ack = build_lan_ack(&creds, &nonce, 48445);
+        assert_eq!(verify_lan_ack(&ack, &creds, &nonce), Some(48445));
+        assert_eq!(verify_lan_ack(&ack, &wrong, &nonce), None);
+        let mut other_nonce = nonce;
+        other_nonce[0] ^= 0xff;
+        assert_eq!(verify_lan_ack(&ack, &creds, &other_nonce), None);
+        let zero_port = build_lan_ack(&creds, &nonce, 0);
+        assert_eq!(verify_lan_ack(&zero_port, &creds, &nonce), None);
     }
 }

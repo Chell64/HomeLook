@@ -1972,7 +1972,7 @@ async function checkSmartNetwork() {
   assert.deepEqual(direct.rates, [60000, 5000]);
   assert.equal(direct.launches.at(-1).stream_fps, 60);
   assert.equal(direct.launches.at(-1).stream_fps_max, 60);
-  assert.equal(direct.launches.at(-1).video_enhancement, "off");
+  assert.equal(direct.launches.at(-1).video_enhancement, "on");
   assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 5M");
   assert.match(direct.elements.get("hl-cap-host").title, /配置 自动 · CBR 60M/);
   direct.link.type = "srflx";
@@ -1988,7 +1988,7 @@ async function checkSmartNetwork() {
   await relay.runTo(5000);
   assert.deepEqual(relay.rates, [5000]);
   assert.equal(relay.launches.at(-1).stream_fps, 60);
-  assert.equal(relay.launches.at(-1).video_enhancement, "off");
+  assert.equal(relay.launches.at(-1).video_enhancement, "on");
   assert.equal(relay.app._lastStreamingSettings.stream_bitrate, 60000);
   assert.match(relay.badge.textContent, /中继自适应 5M/);
   relay.link.path = "p2p";
@@ -1998,7 +1998,16 @@ async function checkSmartNetwork() {
   assert.match(relay.badge.textContent, /直连 · CBR 60M/);
 
   for (const metric of ["loss", "rtt"]) {
+    const weakHard = network();
+    await weakHard.runTo(1000);
+    weakHard.link[metric] = metric === "loss" ? 8 : 0.21;
+    await weakHard.runTo(10000);
+    assert.deepEqual(weakHard.rates, [60000]);
+
     const weak = network();
+    weak.app._seamlessRelaunch = async function() {
+      return this._relaunchTransport(0);
+    };
     await weak.runTo(1000);
     weak.link[metric] = metric === "loss" ? 8 : 0.21;
     await weak.runTo(5000);
@@ -2331,7 +2340,7 @@ async function checkRecoveryGuards() {
 }
 
 async function checkLanIceMacImeAndHdrHint() {
-  // 1. Direct LAN UDP first: fallback loopback candidate uses priority 16777215 after 120ms,
+  // 1. Direct LAN UDP first: fallback loopback candidate uses priority 16777215 after 10ms,
   //    and is skipped if ICE already connected directly.
   const added = [];
   class FakePeerConnection {
@@ -2353,9 +2362,9 @@ async function checkLanIceMacImeAndHdrHint() {
   pcChecking.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.0.2.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
   pcConnected.addIceCandidate({ candidate: "candidate:1 1 UDP 2114977535 192.0.2.4 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
   assert.equal(added.length, 2);
-  await lanSim.runTo(100);
+  await lanSim.runTo(5);
   assert.equal(added.length, 2);
-  await lanSim.runTo(200);
+  await lanSim.runTo(25);
   assert.equal(added.length, 3);
   assert.equal(added[2].pc, pcChecking);
   assert.match(added[2].cand.candidate, /UDP 16777215 127\.0\.0\.1 54321 typ host/);

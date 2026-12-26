@@ -6795,6 +6795,10 @@ async fn serve_prelogin_request(
                 virtual_display_active: false,
                 default_privacy_mode: false,
                 default_virtual_display: false,
+                vdd_width: None,
+                vdd_height: None,
+                vdd_refresh_hz: None,
+                vdd_scale_percent: None,
                 screen_locked: true,
                 prelogin: true,
             };

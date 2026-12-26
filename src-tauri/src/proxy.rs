@@ -2929,18 +2929,44 @@ window.__HOMELOOK_APP__?.init();"#,
             .into_bytes(),
         ),
         "/js/util/BrowserDetect.js" => {
-            let needle = "    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;";
-            if !text.contains(needle) {
+            let webkit_ua_needle =
+                "    return /safari/i.test(ua) && !/chrome|chromium|crios|android|firefox|fxios|edg/i.test(ua);";
+            let enhancer_needle =
+                "    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;";
+            let plain_needle =
+                "export function plainPresenterIsWebGpu() {\n    return isEntryMaliGpu() && hasWebGpu();\n}";
+            if !text.contains(webkit_ua_needle)
+                && !text.contains(enhancer_needle)
+                && !text.contains(plain_needle)
+            {
                 return None;
             }
-            // macOS WKWebView is WebKit too: WebGL2 texSubImage2D(VideoFrame) stalls the main
-            // thread for 20-35ms per frame. Route every WebKit engine to WebGPU MWSR when
-            // available, or Canvas2D ('off') otherwise.
-            let patched = text.replacen(
-                needle,
-                "    if (IS_WEBKIT && hasWebGpu()) return 'mwsr' + mode;\n    if (IS_WEBKIT) return 'off';\n    return 'gl-mwsr' + mode;",
-                1,
-            );
+            // macOS Tauri WKWebView omits "Safari/..." from its default userAgent ("AppleWebKit/605.1.15"),
+            // and WebKit's Canvas2D.drawImage / WebGL2.texSubImage2D both stall the main thread for 20-35ms
+            // reading back IOSurface VideoFrames. Recognize macOS WKWebView as IS_WEBKIT and route both
+            // enhanced and plain ('off') WebKit streams to WebGPU (Metal importExternalTexture) when available.
+            let mut patched = text.to_owned();
+            if patched.contains(webkit_ua_needle) {
+                patched = patched.replacen(
+                    webkit_ua_needle,
+                    "    return (/safari/i.test(ua) || (/applewebkit/i.test(ua) && /macintosh|mac os x/i.test(ua))) && !/chrome|chromium|crios|android|firefox|fxios|edg|opr/i.test(ua);",
+                    1,
+                );
+            }
+            if patched.contains(enhancer_needle) {
+                patched = patched.replacen(
+                    enhancer_needle,
+                    "    if (IS_WEBKIT && hasWebGpu()) return 'mwsr' + mode;\n    if (IS_WEBKIT) return 'off';\n    return 'gl-mwsr' + mode;",
+                    1,
+                );
+            }
+            if patched.contains(plain_needle) {
+                patched = patched.replacen(
+                    plain_needle,
+                    "export function plainPresenterIsWebGpu() {\n    return (IS_WEBKIT || isEntryMaliGpu()) && hasWebGpu();\n}",
+                    1,
+                );
+            }
             Some(patched.into_bytes())
         }
         "/js/stream/VideoDecodeWorker.js" => {
@@ -3013,7 +3039,7 @@ window.__HOMELOOK_APP__?.init();"#,
                     "this._appleKeyboard && (e.hlSwapped ? e.ctrlKey : e.metaKey) && !StreamView.MODIFIER_CODES.has(e.code)")
                 .replace(
                     "const tvSink = tvPresentsThroughSink({ tv: IS_TV, hdr, algo, forceCanvas2d, devCanvas2d });",
-                    "const tvSink = tvPresentsThroughSink({ tv: IS_TV || (IS_WEBKIT && !IS_IOS && !!videoSinkCtor()), hdr, algo, forceCanvas2d, devCanvas2d });",
+                    "const tvSink = tvPresentsThroughSink({ tv: IS_TV || (!IS_IOS && !wantWebGpu && typeof navigator !== 'undefined' && /AppleWebKit/i.test(navigator.userAgent || '') && !/Chrome|Chromium|Edg|OPR|Firefox|FxiOS|CriOS/i.test(navigator.userAgent || '') && !!videoSinkCtor()), hdr, algo, forceCanvas2d, devCanvas2d });",
                 );
             // Safari / macOS WKWebView takes HEVC Phase B (AVCC with description). Probe and
             // configure prefer-hardware first and preserve _activeDecoderCfg for queue flushes.
@@ -3598,18 +3624,41 @@ globalThis.__HOMELOOK_PERF_MODE__ = 'balanced';
     #[test]
     fn browser_detect_routes_webkit_away_from_webgl_mwsr() {
         assert!(is_rewritten_moonlight_path("/js/util/BrowserDetect.js"));
-        let src = b"export function pickAutoEnhancer({ hdr = false } = {}) {\n    const mode = '';\n    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n    return 'gl-mwsr' + mode;\n}\n";
+        let src = concat!(
+            "function detectWebKit(ua, IS_IOS = false) {\n",
+            "    if (IS_IOS) return true;\n",
+            "    return /safari/i.test(ua) && !/chrome|chromium|crios|android|firefox|fxios|edg/i.test(ua);\n",
+            "}\n",
+            "export function pickAutoEnhancer({ hdr = false } = {}) {\n",
+            "    const mode = '';\n",
+            "    if (IS_IOS && hasWebGpu()) return 'mwsr' + mode;\n",
+            "    return 'gl-mwsr' + mode;\n",
+            "}\n",
+            "export function plainPresenterIsWebGpu() {\n",
+            "    return isEntryMaliGpu() && hasWebGpu();\n",
+            "}\n",
+        ).as_bytes();
         let out = String::from_utf8(rewrite_moonlight_asset("/js/util/BrowserDetect.js", src).unwrap()).unwrap();
         let body = out.replace("export function", "function");
         let test = r#"
 const assert = require('node:assert/strict');
-let IS_WEBKIT = true, gpu = true;
+// macOS WKWebView omits "Safari/..." from default UA; Chrome/Edge on macOS/Windows include Chrome/Edg.
+assert.equal(detectWebKit('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)'), true);
+assert.equal(detectWebKit('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'), false);
+assert.equal(detectWebKit('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'), false);
+let IS_WEBKIT = true, gpu = true, mali = false;
 function hasWebGpu() { return gpu; }
+function isEntryMaliGpu() { return mali; }
 assert.equal(pickAutoEnhancer(), 'mwsr');
+assert.equal(plainPresenterIsWebGpu(), true);
 gpu = false;
 assert.equal(pickAutoEnhancer(), 'off');
+assert.equal(plainPresenterIsWebGpu(), false);
 IS_WEBKIT = false; gpu = true;
 assert.equal(pickAutoEnhancer(), 'gl-mwsr');
+assert.equal(plainPresenterIsWebGpu(), false);
+mali = true;
+assert.equal(plainPresenterIsWebGpu(), true);
 "#;
         run_node(&format!("{body}\n{test}"));
     }
@@ -3631,8 +3680,10 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
             assert!(is_rewritten_moonlight_path(path), "missing rewrite path {path}");
         }
         let sv_src = concat!(
+            "function testStreamViewScope({ IS_TV, IS_IOS, wantWebGpu, hdr, algo, forceCanvas2d, devCanvas2d, tvPresentsThroughSink, videoSinkCtor, VideoDecoder, cfgs, tryNext }) {\n",
             "this._noVideoTimer = setTimeout(() => { console.error('No video 15s after connect'); }, 15000);\n",
             "        const tvSink = tvPresentsThroughSink({ tv: IS_TV, hdr, algo, forceCanvas2d, devCanvas2d });\n",
+            "        const idx = 0;\n",
             "            const cfg = cfgs[idx];\n",
             "            VideoDecoder.isConfigSupported(cfg)\n",
             "                .then((r) => {\n",
@@ -3657,7 +3708,9 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
             "                .catch((err) => {\n",
             "                    console.error('[StreamView] Phase B isConfigSupported error:', err.message);\n",
             "                    tryNext(idx + 1);\n",
-            "                });",
+            "                });\n",
+            "        return tvSink;\n",
+            "}\n",
         );
         let sv_out = String::from_utf8(
             rewrite_moonlight_asset("/js/ui/StreamView.js", sv_src.as_bytes()).unwrap(),
@@ -3665,7 +3718,56 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
         .unwrap();
         assert!(sv_out.contains("hardwareAcceleration: 'prefer-hardware'"));
         assert!(sv_out.contains("this._activeDecoderCfg = chosen;"));
-        assert!(sv_out.contains("IS_TV || (IS_WEBKIT && !IS_IOS && !!videoSinkCtor())"));
+        assert!(!sv_out.contains("IS_WEBKIT"), "StreamView.js does not import IS_WEBKIT");
+
+        let sv_json = serde_json::to_string(&sv_out).unwrap();
+        let sv_exec_test = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+(async () => {
+  // Execute in strict VM explicitly WITHOUT IS_WEBKIT in global scope (matching StreamView.js imports).
+  const ctx = {
+    navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)' },
+    console,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  vm.runInNewContext("'use strict';\n" + svCode + "\nglobalThis.fn = testStreamViewScope;", ctx);
+  let configured = null;
+  const self = {
+    decoder: { configure: (c) => { configured = c; } },
+    flushPendingFrames: () => {},
+    _handleHevcFallback: () => { throw new Error('unexpected fallback'); },
+  };
+  // When WebGPU is active (wantWebGpu=true), tvSink stays false so WebGpuRenderer runs in worker.
+  const sinkWithWebGpu = ctx.fn.call(self, {
+    IS_TV: false, IS_IOS: false, wantWebGpu: true, hdr: false, algo: 'off',
+    forceCanvas2d: false, devCanvas2d: false,
+    tvPresentsThroughSink: (s) => s.tv === true && !s.hdr && s.algo === 'off',
+    videoSinkCtor: () => function FakeSink() {},
+    VideoDecoder: { isConfigSupported: async (c) => ({ supported: c.hardwareAcceleration === 'prefer-hardware' }) },
+    cfgs: [{ codec: 'hvc1.1.6.L150.B0' }],
+    tryNext: () => {},
+  });
+  assert.equal(sinkWithWebGpu, false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(configured.hardwareAcceleration, 'prefer-hardware');
+  assert.equal(self._activeDecoderCfg.hardwareAcceleration, 'prefer-hardware');
+
+  // When WebGPU is unavailable (wantWebGpu=false) and a main-thread videoSinkCtor exists on macOS WebKit, tvSink engages.
+  const sinkFallback = ctx.fn.call(self, {
+    IS_TV: false, IS_IOS: false, wantWebGpu: false, hdr: false, algo: 'off',
+    forceCanvas2d: false, devCanvas2d: false,
+    tvPresentsThroughSink: (s) => s.tv === true && !s.hdr && s.algo === 'off',
+    videoSinkCtor: () => function FakeSink() {},
+    VideoDecoder: { isConfigSupported: async () => ({ supported: true }) },
+    cfgs: [{ codec: 'hvc1.1.6.L150.B0' }],
+    tryNext: () => {},
+  });
+  assert.equal(sinkFallback, true);
+})().catch((err) => { console.error(err); process.exit(1); });
+"#;
+        run_node(&format!("const svCode = {sv_json};\n{sv_exec_test}"));
 
         let wk_src = concat!(
             "        const cfg = cfgs[idx];\n",
@@ -3822,5 +3924,70 @@ const vm = require('node:vm');
 })().catch((err) => { console.error(err); process.exit(1); });
 "#;
         run_node(&format!("const script = {script};\n{test}"));
+    }
+
+    #[test]
+    fn rewritten_installed_moonlight_assets_parse_and_avoid_unimported_globals() {
+        let candidates = [
+            std::env::var_os("ProgramFiles")
+                .map(|dir| std::path::PathBuf::from(dir).join("MoonlightWeb").join("frontend")),
+            Some(std::path::PathBuf::from("/Applications/HomeLook.app/Contents/Resources/resources/moonlightweb/frontend")),
+        ];
+        let Some(frontend) = candidates.into_iter().flatten().find(|dir| dir.is_dir()) else {
+            return;
+        };
+        let mut modules = Vec::new();
+        for web_path in [
+            "/js/app.js",
+            "/js/util/pairingCrypto.js",
+            "/js/util/StreamResolution.js",
+            "/js/util/BrowserDetect.js",
+            "/js/stream/VideoDecodeWorker.js",
+            "/js/ui/StreamView.js",
+        ] {
+            let file_path = frontend.join(web_path.trim_start_matches('/'));
+            if !file_path.is_file() {
+                continue;
+            }
+            let raw = std::fs::read(&file_path).unwrap();
+            let rewritten = rewrite_moonlight_asset(web_path, &raw)
+                .unwrap_or_else(|| panic!("{web_path} was not rewritten by rewrite_moonlight_asset"));
+            let code = String::from_utf8(rewritten).unwrap();
+            if web_path == "/js/ui/StreamView.js" {
+                assert!(
+                    !code.contains("IS_WEBKIT"),
+                    "rewritten StreamView.js must not reference unimported IS_WEBKIT"
+                );
+                assert!(code.contains("hardwareAcceleration: 'prefer-hardware'"));
+                assert!(code.contains("this._activeDecoderCfg = chosen;"));
+            }
+            if web_path == "/js/util/BrowserDetect.js" {
+                assert!(code.contains("(IS_WEBKIT || isEntryMaliGpu()) && hasWebGpu()"));
+                assert!(code.contains("/applewebkit/i.test(ua)"));
+            }
+            modules.push(serde_json::json!({ "path": web_path, "code": code }));
+        }
+        assert!(!modules.is_empty());
+        let payload = serde_json::to_string(&modules).unwrap();
+        // Verify every rewritten ES module parses without SyntaxError in Node's ESM compiler.
+        let check = r#"
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const inner = `
+const fs = require('node:fs');
+const vm = require('node:vm');
+const mods = JSON.parse(fs.readFileSync(0, 'utf8'));
+for (const m of mods) {
+  new vm.SourceTextModule(m.code, { identifier: m.path });
+}
+`;
+const res = spawnSync(process.execPath, ['--experimental-vm-modules', '-e', inner], {
+  input: JSON.stringify(modules),
+  encoding: 'utf8',
+  maxBuffer: 16 * 1024 * 1024,
+});
+assert.equal(res.status, 0, res.stderr || res.stdout);
+"#;
+        run_node(&format!("const modules = {payload};\n{check}"));
     }
 }

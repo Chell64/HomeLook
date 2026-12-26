@@ -10,7 +10,6 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "udp://183.230.36.171:11010",
-    "tcp://183.230.36.171:11010",
     "udp://easytier.weiai.org.cn:11010",
 ];
 

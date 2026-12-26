@@ -460,7 +460,7 @@ async function run() {
   assert.equal(split.elements.get("hl-sp-bitrate").value, "100");
   for (const [request, expected] of [
     [{ stream_bitrate: 100000, stream_bitrate_auto: false }, 100000],
-    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: false }, 12000],
+    [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: false }, 5000],
     [{ stream_bitrate: 60000, quality_preset: "original", stream_bitrate_auto: true }, 60000],
   ]) {
     await backend.launchApp("native", "3", request);
@@ -1969,31 +1969,31 @@ async function checkSmartNetwork() {
   assert.equal(direct.launches.at(-1).video_enhancement, "on");
   direct.link.type = "relay";
   await direct.runTo(4000);
-  assert.deepEqual(direct.rates, [60000, 12000]);
+  assert.deepEqual(direct.rates, [60000, 5000]);
   assert.equal(direct.launches.at(-1).stream_fps, 60);
   assert.equal(direct.launches.at(-1).stream_fps_max, 60);
   assert.equal(direct.launches.at(-1).video_enhancement, "off");
-  assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 12M");
+  assert.equal(direct.badge.textContent, "实况 AV1 · 中继自适应 5M");
   assert.match(direct.elements.get("hl-cap-host").title, /配置 自动 · CBR 60M/);
   direct.link.type = "srflx";
   // Within 15s cooldown, no premature thrashing relaunch.
   await direct.runTo(8500);
-  assert.deepEqual(direct.rates, [60000, 12000]);
+  assert.deepEqual(direct.rates, [60000, 5000]);
   await direct.runTo(21000);
-  assert.deepEqual(direct.rates, [60000, 12000, 60000]);
+  assert.deepEqual(direct.rates, [60000, 5000, 60000]);
   assert.equal(direct.launches.at(-1).stream_fps, 120);
   assert.equal(direct.launches.at(-1).video_enhancement, "on");
 
   const relay = network({ path: "relay", tunnel: true });
   await relay.runTo(5000);
-  assert.deepEqual(relay.rates, [12000]);
+  assert.deepEqual(relay.rates, [5000]);
   assert.equal(relay.launches.at(-1).stream_fps, 60);
   assert.equal(relay.launches.at(-1).video_enhancement, "off");
   assert.equal(relay.app._lastStreamingSettings.stream_bitrate, 60000);
-  assert.match(relay.badge.textContent, /中继自适应 12M/);
+  assert.match(relay.badge.textContent, /中继自适应 5M/);
   relay.link.path = "p2p";
   await relay.runTo(8500);
-  assert.deepEqual(relay.rates, [12000, 60000]);
+  assert.deepEqual(relay.rates, [5000, 60000]);
   assert.equal(relay.launches.at(-1).stream_fps, 120);
   assert.match(relay.badge.textContent, /直连 · CBR 60M/);
 
@@ -2039,7 +2039,7 @@ async function checkSmartNetwork() {
     assert.equal(attempts, 2);
     await flaky.runTo(40000);
     assert.equal(attempts, succeed ? 3 : 4);
-    assert.deepEqual(flaky.rates, succeed ? [60000, 12000] : [60000]);
+    assert.deepEqual(flaky.rates, succeed ? [60000, 5000] : [60000]);
   }
 }
 

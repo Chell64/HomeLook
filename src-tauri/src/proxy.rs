@@ -3010,9 +3010,15 @@ window.__HOMELOOK_APP__?.init();"#,
                 .replace("this._appleKeyboard ? e.metaKey && !e.ctrlKey : e.ctrlKey",
                     "this._appleKeyboard && !e.hlSwapped ? e.metaKey && !e.ctrlKey : e.ctrlKey")
                 .replace("this._appleKeyboard && e.metaKey && !StreamView.MODIFIER_CODES.has(e.code)",
-                    "this._appleKeyboard && (e.hlSwapped ? e.ctrlKey : e.metaKey) && !StreamView.MODIFIER_CODES.has(e.code)");
+                    "this._appleKeyboard && (e.hlSwapped ? e.ctrlKey : e.metaKey) && !StreamView.MODIFIER_CODES.has(e.code)")
+                .replace(
+                    "const tvSink = tvPresentsThroughSink({ tv: IS_TV, hdr, algo, forceCanvas2d, devCanvas2d });",
+                    "const tvSink = tvPresentsThroughSink({ tv: IS_TV || (IS_WEBKIT && !IS_IOS && !!videoSinkCtor()), hdr, algo, forceCanvas2d, devCanvas2d });",
+                );
             // Safari / macOS WKWebView takes HEVC Phase B (AVCC with description). Probe and
             // configure prefer-hardware first and preserve _activeDecoderCfg for queue flushes.
+            // Note: StreamView.js ends with a multi-line `.catch((err) => { ... })`, so match
+            // up to the `.then(...)` closing paren so both single- and multi-line catch match.
             let phase_b = concat!(
                 "            const cfg = cfgs[idx];\n",
                 "            VideoDecoder.isConfigSupported(cfg)\n",
@@ -3034,8 +3040,7 @@ window.__HOMELOOK_APP__?.init();"#,
                 "                    } else {\n",
                 "                        tryNext(idx + 1);\n",
                 "                    }\n",
-                "                })\n",
-                "                .catch(() => tryNext(idx + 1));",
+                "                })",
             );
             if script.contains(phase_b) {
                 script = script.replacen(
@@ -3062,8 +3067,7 @@ window.__HOMELOOK_APP__?.init();"#,
                         "            VideoDecoder.isConfigSupported(hwCfg)\n",
                         "                .then((hr) => hr && hr.supported\n",
                         "                    ? applyB(hwCfg)\n",
-                        "                    : VideoDecoder.isConfigSupported(cfg).then((r) => (r && r.supported ? applyB(cfg) : tryNext(idx + 1))))\n",
-                        "                .catch(() => tryNext(idx + 1));",
+                        "                    : VideoDecoder.isConfigSupported(cfg).then((r) => (r && r.supported ? applyB(cfg) : tryNext(idx + 1))))",
                     ),
                     1,
                 );
@@ -3628,6 +3632,7 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
         }
         let sv_src = concat!(
             "this._noVideoTimer = setTimeout(() => { console.error('No video 15s after connect'); }, 15000);\n",
+            "        const tvSink = tvPresentsThroughSink({ tv: IS_TV, hdr, algo, forceCanvas2d, devCanvas2d });\n",
             "            const cfg = cfgs[idx];\n",
             "            VideoDecoder.isConfigSupported(cfg)\n",
             "                .then((r) => {\n",
@@ -3649,7 +3654,10 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
             "                        tryNext(idx + 1);\n",
             "                    }\n",
             "                })\n",
-            "                .catch(() => tryNext(idx + 1));",
+            "                .catch((err) => {\n",
+            "                    console.error('[StreamView] Phase B isConfigSupported error:', err.message);\n",
+            "                    tryNext(idx + 1);\n",
+            "                });",
         );
         let sv_out = String::from_utf8(
             rewrite_moonlight_asset("/js/ui/StreamView.js", sv_src.as_bytes()).unwrap(),
@@ -3657,6 +3665,7 @@ assert.equal(pickAutoEnhancer(), 'gl-mwsr');
         .unwrap();
         assert!(sv_out.contains("hardwareAcceleration: 'prefer-hardware'"));
         assert!(sv_out.contains("this._activeDecoderCfg = chosen;"));
+        assert!(sv_out.contains("IS_TV || (IS_WEBKIT && !IS_IOS && !!videoSinkCtor())"));
 
         let wk_src = concat!(
             "        const cfg = cfgs[idx];\n",

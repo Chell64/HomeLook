@@ -46,7 +46,7 @@
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
   const RELAY_MAX_STREAM_FPS = 60;
-  const RELAY_ADAPTIVE_BITRATE_KBPS = 12000;
+  const RELAY_ADAPTIVE_BITRATE_KBPS = 5000;
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const MAC_ABS_MOUSE_MIN_INTERVAL_MS = 16;
   const usesInprocessVdd = false;
@@ -992,11 +992,14 @@
       }
       const adaptive = adaptiveBitrate(settings);
       if (adaptive && connectionPath() === "relay") {
-        // Public relays saturate quickly at 120fps+ and GPU super-resolution adds
-        // render overhead; capping to 60fps doubles per-frame bit budget and cuts
-        // frame-gap IDR floods in half while keeping direct/P2P and custom CBR untouched.
+        // Public community relays police single flows around ~5 Mbps and saturate at
+        // high resolutions/120fps+; cap adaptive relay streams to 5 Mbps, <= 60fps,
+        // and <= 1080p for auto window/source sizing while leaving custom CBR untouched.
         if (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS) {
           settings = { ...settings, stream_fps: RELAY_MAX_STREAM_FPS, stream_fps_max: RELAY_MAX_STREAM_FPS };
+        }
+        if (settings.stream_resolution === "device" || settings.stream_resolution === "source") {
+          settings = { ...settings, stream_resolution: "fixed", stream_height: 1080 };
         }
         settings = { ...settings, video_enhancement: "off" };
       }

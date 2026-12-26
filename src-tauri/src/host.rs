@@ -334,6 +334,8 @@ pub struct PersistedConfig {
     pub migrated_v033_codec_auto: bool,
     #[serde(default)]
     pub migrated_v034_udp_relays: bool,
+    #[serde(default)]
+    pub migrated_v035_pure_udp_relays: bool,
 }
 
 impl Default for PersistedConfig {
@@ -354,6 +356,7 @@ impl Default for PersistedConfig {
             migrated_v032_udp_peers: false,
             migrated_v033_codec_auto: false,
             migrated_v034_udp_relays: false,
+            migrated_v035_pure_udp_relays: false,
         }
     }
 }
@@ -440,6 +443,32 @@ fn apply_v034_udp_relays_migration(config: &mut PersistedConfig) {
         config.bootstrap_peers = sanitized;
     }
     config.migrated_v034_udp_relays = true;
+}
+
+fn apply_v035_pure_udp_relays_migration(config: &mut PersistedConfig) {
+    if config.migrated_v035_pure_udp_relays {
+        return;
+    }
+    // Connecting both `udp://183.230.36.171:11010` and `tcp://183.230.36.171:11010` causes
+    // EasyTier (`tunnel: tcp,udp`) to shift WebRTC packets onto TCP under public-relay rate
+    // policing, producing 3-4s TCP head-of-line LinkFreezes. Keep built-in defaults pure UDP.
+    let sanitized = sanitize_bootstrap_peers(config.bootstrap_peers.clone());
+    let only_builtin_peers = !sanitized.is_empty()
+        && sanitized.iter().all(|peer| {
+            matches!(
+                peer.to_ascii_lowercase().as_str(),
+                "udp://183.230.36.171:11010"
+                    | "tcp://183.230.36.171:11010"
+                    | "udp://easytier.weiai.org.cn:11010"
+                    | "tcp://easytier.weiai.org.cn:11010"
+            )
+        });
+    if only_builtin_peers {
+        config.bootstrap_peers = DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect();
+    } else {
+        config.bootstrap_peers = sanitized;
+    }
+    config.migrated_v035_pure_udp_relays = true;
 }
 
 fn write_synced(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
@@ -533,6 +562,7 @@ fn load_state(path: &Path, load_passcode: impl Fn(&str) -> Option<String>) -> Pe
             migrated_v032_udp_peers: true,
             migrated_v033_codec_auto: true,
             migrated_v034_udp_relays: true,
+            migrated_v035_pure_udp_relays: true,
             ..PersistedConfig::default()
         });
     for peer in &mut config.recent_peers {
@@ -775,6 +805,7 @@ impl HostManager {
         apply_v032_udp_peers_migration(&mut config);
         apply_v033_codec_auto_migration(&mut config);
         apply_v034_udp_relays_migration(&mut config);
+        apply_v035_pure_udp_relays_migration(&mut config);
 
         if clean_device_id(&config.device_id).len() != 9 {
             config.device_id = generate_device_id();
@@ -6519,6 +6550,7 @@ pub fn run_prelogin_host(target_user: String) {
         apply_v032_udp_peers_migration(&mut config);
         apply_v033_codec_auto_migration(&mut config);
         apply_v034_udp_relays_migration(&mut config);
+        apply_v035_pure_udp_relays_migration(&mut config);
         if !config.host_enabled || clean_device_id(&config.device_id).len() != 9 || config.passcode.trim().len() < 4 {
             return;
         }
@@ -8770,6 +8802,24 @@ mod tests {
             DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
         );
         assert!(!v032_defaults.bootstrap_peers.iter().any(|p| p == "tcp://easytier.weiai.org.cn:11010"));
+        assert!(!v032_defaults.bootstrap_peers.iter().any(|p| p == "tcp://183.230.36.171:11010"));
+
+        let mut v034_defaults = PersistedConfig {
+            bootstrap_peers: vec![
+                "udp://183.230.36.171:11010".into(),
+                "tcp://183.230.36.171:11010".into(),
+                "udp://easytier.weiai.org.cn:11010".into(),
+            ],
+            migrated_v034_udp_relays: true,
+            migrated_v035_pure_udp_relays: false,
+            ..PersistedConfig::default()
+        };
+        apply_v035_pure_udp_relays_migration(&mut v034_defaults);
+        assert!(v034_defaults.migrated_v035_pure_udp_relays);
+        assert_eq!(
+            v034_defaults.bootstrap_peers,
+            DEFAULT_BOOTSTRAP_PEERS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+        );
 
         let mut custom_v034 = PersistedConfig {
             bootstrap_peers: vec![

@@ -53,7 +53,6 @@ const MACOS_PERMISSIONS = [
 ] as const;
 const DEFAULT_PEERS = [
   "udp://183.230.36.171:11010",
-  "tcp://183.230.36.171:11010",
   "udp://easytier.weiai.org.cn:11010",
 ];
 const CLASH_DIRECT_RULES = [

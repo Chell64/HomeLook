@@ -756,6 +756,42 @@ impl TunnelRoute {
         }
         parse_tunnel_route(&output.stdout, &self.host_ip)
     }
+
+    async fn detect_stun_proxy_hijack(&self) -> bool {
+        let Some(cli) = self.cli.as_ref() else {
+            return false;
+        };
+        let mut cmd = Command::new(cli);
+        configure_hidden_command(&mut cmd);
+        cmd.kill_on_drop(true).args([
+            "--rpc-portal", &format!("127.0.0.1:{}", self.rpc), "-o", "json", "node",
+        ]);
+        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_millis(900), cmd.output()).await else {
+            return false;
+        };
+        output.status.success() && has_conflicting_public_ipv4s(&output.stdout)
+    }
+}
+
+fn has_conflicting_public_ipv4s(node_json: &[u8]) -> bool {
+    let Ok(node) = serde_json::from_slice::<Value>(node_json) else {
+        return false;
+    };
+    let Some(ips) = node["stun_info"]["public_ip"].as_array() else {
+        return false;
+    };
+    let mut seen: Vec<std::net::Ipv4Addr> = Vec::new();
+    for entry in ips {
+        if let Some(ip) = entry.as_str().and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok()) {
+            if !seen.contains(&ip) {
+                seen.push(ip);
+                if seen.len() >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn parse_tunnel_route(peers: &[u8], host_ip: &str) -> Option<Value> {
@@ -862,9 +898,8 @@ fn spawn_easytier_client(
         "--latency-first", "--multi-thread", "--multi-thread-count", "4",
         "--bind-device", bind_device, "--enable-kcp-proxy", "--need-p2p",
         "--disable-tcp-hole-punching", "true",
-        "--stun-servers", "stun.miwifi.com:3478",
+        "--stun-servers", "txt:stun.easytier.cn",
         "--stun-servers", "stun.chat.bilibili.com:3478",
-        "--stun-servers", "stun.hitv.com:3478",
         "--stun-servers-v6", "txt:stun-v6.easytier.cn",
         "--no-tun", "--use-smoltcp",
         "--port-forward", &format!("tcp://127.0.0.1:{fwd_hs}/{target_ip}:{HANDSHAKE_PORT}"),
@@ -923,7 +958,11 @@ fn handshake_url_with_vdd_hint(
     url
 }
 
-fn compute_handshake_vdd_hint(app: &AppHandle, cfg: &crate::host::PersistedConfig) -> VddHint {
+fn compute_handshake_vdd_hint(
+    app: &AppHandle,
+    cfg: &crate::host::PersistedConfig,
+    prefer_relay_1080p: bool,
+) -> VddHint {
     let s = &cfg.stream_settings;
     let primary = app.primary_monitor().ok().flatten();
     let dpr = primary.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0).max(1.0);
@@ -943,8 +982,16 @@ fn compute_handshake_vdd_hint(app: &AppHandle, cfg: &crate::host::PersistedConfi
             }
         }
     };
-    let fps = if s.fps == 0 { 60 } else { s.fps.clamp(30, 240) };
-    if s.performance_mode == "latency" && !matches!(s.resolution.as_str(), "1080p" | "1440p" | "2160p" | "custom") {
+    let mut fps = if s.fps == 0 { 60 } else { s.fps.clamp(30, 240) };
+    if prefer_relay_1080p {
+        if height > 1080 {
+            width = ((width as f64 * 1080.0 / height as f64).round() as u32).max(640) & !1;
+            height = 1080;
+        }
+        fps = fps.min(60);
+    } else if s.performance_mode == "latency"
+        && !matches!(s.resolution.as_str(), "1080p" | "1440p" | "2160p" | "custom")
+    {
         let cap_h = if fps >= 144 { 1080 } else { 1440 };
         if height > cap_h {
             width = ((width as f64 * cap_h as f64 / height as f64).round() as u32).max(640) & !1;
@@ -953,6 +1000,8 @@ fn compute_handshake_vdd_hint(app: &AppHandle, cfg: &crate::host::PersistedConfi
     }
     let scale = if crate::protocol::is_valid_remote_dpi_scale(s.remote_dpi_scale) && s.remote_dpi_scale > 0 {
         s.remote_dpi_scale
+    } else if prefer_relay_1080p && width < 2400 {
+        100
     } else if dpr >= 1.75 {
         200
     } else if dpr >= 1.25 {
@@ -1218,6 +1267,7 @@ pub async fn connect_to_remote(
                 .unwrap_or_else(|_| fallback_cached_bootstrap_peers(&cfg.bootstrap_peers))
             },
         );
+        let lan_direct = !lan_peers.is_empty();
         let mut resolved_peers = Vec::with_capacity(lan_peers.len() + wan_peers.len());
         for peer in lan_peers.into_iter().chain(wan_peers) {
             if !resolved_peers.contains(&peer) {
@@ -1242,18 +1292,29 @@ pub async fn connect_to_remote(
             &resolved_peers,
         )?;
         session.attach_easytier_child(child);
-        Ok(tunnel)
+        Ok((tunnel, lan_direct))
     };
 
     let connect = async {
-        let tunnel = tokio::select! {
+        let (tunnel, lan_direct) = tokio::select! {
             biased;
             _ = &mut cancel_rx => Err(CONNECTION_CANCELLED.to_string()),
             result = start_tunnel => result,
         }?;
         let fwd_hs = tunnel.handshake;
         let session_id = hex::encode(rand::thread_rng().gen::<[u8; 16]>());
-        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg));
+        let using_public_relay = !cfg.bootstrap_peers.is_empty()
+            && cfg.bootstrap_peers.iter().all(|peer| {
+                let lower = peer.trim().to_ascii_lowercase();
+                crate::protocol::DEFAULT_BOOTSTRAP_PEERS
+                    .iter()
+                    .any(|def| lower == *def)
+                    || lower == "udp://easytier.weiai.org.cn:11010"
+            });
+        let prefer_relay_1080p = !lan_direct
+            && using_public_relay
+            && cfg.stream_settings.quality_preset != "custom";
+        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg, prefer_relay_1080p));
         let hs = wait_for_remote_handshake_with_hint(
             session_state, device_id, generation, fwd_hs, passcode, &session_id, vdd_hint, &mut cancel_rx,
         ).await?;
@@ -1271,6 +1332,11 @@ pub async fn connect_to_remote(
             cli: find_easytier_cli(app), rpc: tunnel.rpc, host_ip: creds.host_ip.clone(),
         };
         let (controller_monitors, initial_route) = tokio::join!(controller_monitor_count(app), route.read());
+        let stun_proxy_hijack = if initial_route.as_ref().and_then(|r| r["path"].as_str()) == Some("relay") {
+            route.detect_stun_proxy_hijack().await
+        } else {
+            false
+        };
         let mut manager = session_state.lock().await;
         let session = manager.session_mut(device_id, generation)
             .filter(|session| matches!(session.phase, SessionPhase::Starting(_)))
@@ -1282,14 +1348,6 @@ pub async fn connect_to_remote(
         let pinned_cert = Arc::new(std::sync::Mutex::new(expected_sha256));
         let last_privacy_gen = Arc::new(AtomicU64::new(0));
         let vdd_needs_exit = Arc::new(AtomicBool::new(hs.virtual_display_active));
-        let using_public_relay = !cfg.bootstrap_peers.is_empty()
-            && cfg.bootstrap_peers.iter().all(|peer| {
-                let lower = peer.trim().to_ascii_lowercase();
-                crate::protocol::DEFAULT_BOOTSTRAP_PEERS
-                    .iter()
-                    .any(|def| lower == *def)
-                    || lower == "udp://easytier.weiai.org.cn:11010"
-            });
         let pre_acquired_vdd_mode = if hs.virtual_display_active {
             let (w, h, fps) = (
                 hs.vdd_width.or_else(|| vdd_hint.map(|x| x.width)),
@@ -1320,6 +1378,7 @@ pub async fn connect_to_remote(
                 "mediaPort": tunnel.media,
                 "tunnel": true,
                 "usingPublicRelay": using_public_relay,
+                "stunProxyHijack": stun_proxy_hijack,
                 "route": initial_route,
                 "hostName": hs.hostname,
                 "remoteOs": hs.os,
@@ -1332,6 +1391,7 @@ pub async fn connect_to_remote(
                 "virtualDisplayReady": hs.virtual_display_ready,
                 "virtualDisplayActive": hs.virtual_display_active,
                 "preAcquiredVddMode": pre_acquired_vdd_mode,
+                "preAcquiredVddRelayCapped": hs.virtual_display_active && prefer_relay_1080p,
                 "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
                 "screenLocked": hs.screen_locked,
@@ -3643,6 +3703,18 @@ mod tests {
         assert!(valid_vdd_enter_action("vdd_enter:3840x2160@120s200"));
         assert!(valid_vdd_enter_action("vdd_enter:2560x1440@120s150"));
         assert!(!valid_vdd_enter_action("vdd_enter:2560x1440@120s133"));
+    }
+
+    #[test]
+    fn detects_conflicting_public_ipv4s_from_easytier_node_json() {
+        let hijacked = br#"{"stun_info":{"public_ip":["198.51.100.10","2001:db8::1","203.0.113.20"]}}"#;
+        let clean = br#"{"stun_info":{"public_ip":["198.51.100.10","2001:db8::1"]}}"#;
+        let duplicate = br#"{"stun_info":{"public_ip":["198.51.100.10","198.51.100.10"]}}"#;
+        assert!(has_conflicting_public_ipv4s(hijacked));
+        assert!(!has_conflicting_public_ipv4s(clean));
+        assert!(!has_conflicting_public_ipv4s(duplicate));
+        assert!(!has_conflicting_public_ipv4s(b"{}"));
+        assert!(!has_conflicting_public_ipv4s(b"not-json"));
     }
 
     #[test]

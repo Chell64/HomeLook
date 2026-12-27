@@ -1878,26 +1878,27 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
 }
 
 fn build_moonlight_native_tuning(performance_mode: &str) -> &'static str {
-    // Tune NVENC motion clarity (full 2-pass rate control, spatial/temporal AQ, multi-frame VBV
-    // bit reservoir) plus SCTP burst pacing, relaxed retransmit cutback, 10/20ms Opus framing,
-    // and pregate frame skipping so fast scrolling/motion stays sharp on both P2P and relay links.
+    // Tune NVENC motion clarity (full 2-pass rate control, spatial/temporal AQ, 3-4 frame VBV
+    // bit reservoir) plus kernel-level SCTP burst cap, relaxed retransmit cutback (2.0%),
+    // non-sticky overflow ceiling (ovfgood=0), 10/20ms Opus framing, and pregate skipping.
+    // Deliberately omit `pace=` because software chunk pacing stalls FrameSender at low relay
+    // bitrates and triggers gatedDelta IDR storms on DPB=1 decoders.
     if cfg!(windows) {
         match performance_mode {
             "quality" => {
-                "preset=5,multipass=full,aq=1,taq=1,vbv=3,nvminqp=15,pace=2,paceburst=16,sctpburst=10,retrcut=12,audioframe=20,pregate=1"
+                "preset=5,multipass=full,aq=1,taq=1,vbv=4,nvminqp=15,sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
             }
             "latency" => {
-                "preset=3,multipass=full,aq=1,taq=1,vbv=2,pace=2,paceburst=16,sctpburst=10,retrcut=8,audioframe=10,pregate=1"
+                "preset=3,multipass=full,aq=1,taq=1,vbv=3,sctpburst=10,retrcut=20,ovfgood=0,audioframe=10,pregate=1"
             }
             _ => {
-                "preset=4,multipass=full,aq=1,taq=1,vbv=2,pace=2,paceburst=16,sctpburst=10,retrcut=10,audioframe=10,pregate=1"
+                "preset=4,multipass=full,aq=1,taq=1,vbv=3,sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
             }
         }
     } else {
         match performance_mode {
-            "quality" => "pace=2,paceburst=16,sctpburst=10,retrcut=12,audioframe=20,pregate=1",
-            "latency" => "pace=2,paceburst=16,sctpburst=10,retrcut=8,audioframe=10,pregate=1",
-            _ => "pace=2,paceburst=16,sctpburst=10,retrcut=10,audioframe=10,pregate=1",
+            "latency" => "sctpburst=10,retrcut=20,ovfgood=0,audioframe=10,pregate=1",
+            _ => "sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1",
         }
     }
 }
@@ -3759,9 +3760,8 @@ fn spawn_easytier_host(
         "--bind-device", bind_device,
         "--enable-kcp-proxy", "--need-p2p",
         "--disable-tcp-hole-punching", "true",
-        "--stun-servers", "stun.miwifi.com:3478",
+        "--stun-servers", "txt:stun.easytier.cn",
         "--stun-servers", "stun.chat.bilibili.com:3478",
-        "--stun-servers", "stun.hitv.com:3478",
         "--stun-servers-v6", "txt:stun-v6.easytier.cn",
         // User-space smoltcp handles inbound virtual IP traffic natively without host port-forwarding.
         "--no-tun", "--use-smoltcp",
@@ -7171,14 +7171,17 @@ mod tests {
         assert_eq!(settings["virtual_display_enabled"], json!(false));
         assert_eq!(settings["virtual_display_exclusive"], json!(false));
         let tuning = settings["native_tuning"].as_str().unwrap_or("");
-        assert!(tuning.contains("pace=2"));
+        assert!(!tuning.contains("pace="));
         assert!(tuning.contains("sctpburst=10"));
-        assert!(tuning.contains("audioframe=10"));
+        assert!(tuning.contains("retrcut=20"));
+        assert!(tuning.contains("ovfgood=0"));
+        assert!(tuning.contains("audioframe=20"));
+        assert!(tuning.contains("pregate=1"));
         if cfg!(windows) {
             assert!(tuning.contains("multipass=full"));
             assert!(tuning.contains("aq=1"));
             assert!(tuning.contains("taq=1"));
-            assert!(tuning.contains("vbv=2"));
+            assert!(tuning.contains("vbv=3"));
         }
     }
 

@@ -45,7 +45,7 @@
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
-  const RELAY_MAX_STREAM_FPS = 60;
+  const RELAY_MAX_STREAM_FPS = ctx.usingPublicRelay === true ? 30 : 60;
   const RELAY_ADAPTIVE_BITRATE_KBPS = ctx.usingPublicRelay === false ? 8000 : 5000;
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const usesInprocessVdd = false;
@@ -817,6 +817,8 @@
     let displayScale;
     let displayScalePercent = draftStreamSettings.scale_percent;
     let activeVddMode = preAcquiredVdd && ctx.preAcquiredVddMode ? { ...ctx.preAcquiredVddMode } : null;
+    let preAcquiredRelayVdd = Boolean(preAcquiredVdd && ctx.preAcquiredVddRelayCapped === true);
+    let stunHijackNotified = false;
     let initialDpiApplied = false;
     let pendingVddReexclude = Boolean(preAcquiredVdd && !isRemoteMac);
     let pendingDpiReapply = false;
@@ -1163,10 +1165,34 @@
         const path = connectionPath();
         const pathChange = (path === "relay" && effective > RELAY_ADAPTIVE_BITRATE_KBPS)
           || (path !== "relay" && effective < requested && !congested);
-        if (target === effective || !canSwitch(app) || vddBusy() || openingSplit
-            || (!canSeamless && !pathChange)
+        const upgradeRelayVdd = preAcquiredRelayVdd && path === "direct"
+          && vddState === "active" && !usesInprocessVdd;
+        if ((target === effective && !upgradeRelayVdd) || !canSwitch(app) || vddBusy() || openingSplit
+            || (!canSeamless && !pathChange && !upgradeRelayVdd)
             || (!canSeamless && typeof app._relaunchTransport !== "function")
             || now < nextNetworkRelaunchAt || now < sample.retryAt || sample.rateFailures > 3) return;
+        if ((pathChange || upgradeRelayVdd) && vddState === "active" && !usesInprocessVdd) {
+          preAcquiredRelayVdd = false;
+          const nextVddMode = computeVddTargetMode(app);
+          const modeChanged = !activeVddMode
+            || activeVddMode.width !== nextVddMode.width
+            || activeVddMode.height !== nextVddMode.height
+            || activeVddMode.fps !== nextVddMode.fps
+            || (isRemoteMac && activeVddMode.scale !== nextVddMode.scale);
+          if (modeChanged) {
+            const vddRes = await postWindowAction(formatVddEnterAction(nextVddMode));
+            if (!current()) return;
+            if (vddRes?.ok === true) {
+              activeVddMode = nextVddMode;
+              pendingVddReexclude = !isRemoteMac;
+              if (!isRemoteMac) initialDpiApplied = false;
+              try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+              if (!current()) return;
+            }
+          } else if (target === effective) {
+            return;
+          }
+        }
         // sample.pending serializes launches. Retry an unchanged view after 2, 4 and 8 seconds.
         try {
           if (canSeamless) await app._seamlessRelaunch(index);
@@ -2271,7 +2297,7 @@
     function computeVddTargetMode(app) {
       const relayAdaptive = connectionPath() === "relay" && adaptiveBitrate(app?._lastStreamingSettings);
       const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
-      const maxFps = relayAdaptive ? RELAY_MAX_STREAM_FPS : (isRemoteMac ? MAC_MAX_STREAM_FPS : 240);
+      const maxFps = relayAdaptive ? Math.max(60, RELAY_MAX_STREAM_FPS) : (isRemoteMac ? MAC_MAX_STREAM_FPS : 240);
       const fps = Math.max(30, Math.min(maxFps, Math.round(streamFps)));
       const res = draftStreamSettings.resolution;
       let width, height;
@@ -2289,18 +2315,17 @@
         const evenClamped = (size, min, max) => Math.max(min, Math.min(max, Math.round(size * ratio) & ~1));
         width = evenClamped(window.innerWidth, 1280, 3840);
         height = evenClamped(window.innerHeight, 720, 2400);
-        if (relayAdaptive) {
-          if (height > 1080) {
-            width = Math.max(640, Math.round((width * 1080) / height) & ~1);
-            height = 1080;
-          }
-        } else if (draftStreamSettings.performance_mode === "latency") {
+        if (!relayAdaptive && draftStreamSettings.performance_mode === "latency") {
           const capH = fps >= 144 ? 1080 : 1440;
           if (height > capH) {
             width = Math.max(640, Math.round((width * capH) / height) & ~1);
             height = capH & ~1;
           }
         }
+      }
+      if (relayAdaptive && height > 1080) {
+        width = Math.max(640, Math.round((width * 1080) / height) & ~1);
+        height = 1080;
       }
       let scale = clampDpiScale(draftStreamSettings.remote_dpi_scale);
       if (isRemoteMac && scale === 0) {
@@ -3976,6 +4001,10 @@
         }
         if (reconnect) finishReconnect();
         if (!checkedFormats.has(view)) showStreamNotice(launchDowngrades(app, view));
+        if (!stunHijackNotified && ctx.stunProxyHijack === true && connectionPath() === "relay") {
+          stunHijackNotified = true;
+          showToast("检测到代理劫持打洞，当前走公共中继；将 easytier-core 加入代理直连可解锁高速 P2P", 6500);
+        }
         void syncMicCapture(app, view);
         if (!frameAcknowledged && !reportingFrame) {
           reportingFrame = true;

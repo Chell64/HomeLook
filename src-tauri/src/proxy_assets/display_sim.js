@@ -1910,7 +1910,7 @@ async function checkFirstFrameAndNotices() {
 }
 
 async function checkSmartNetwork() {
-  function network({ path, custom = false, tunnel = false } = {}) {
+  function network({ path, custom = false, tunnel = false, usingPublicRelay, stunProxyHijack } = {}) {
     const link = { type: "host", rtt: 0.03, loss: 0, received: 0, lost: 0, path };
     const rates = [];
     const launches = [];
@@ -1942,7 +1942,7 @@ async function checkSmartNetwork() {
       }
     };
     const sim = setup({
-      context: { rawStreamSettings: raw, route: { path }, tunnel },
+      context: { rawStreamSettings: raw, route: { path }, tunnel, usingPublicRelay, stunProxyHijack },
       onAction: ({ action }) => action === "tunnel_status" ? { ok: true, route: { path: link.path } } : undefined,
       launch: app => app._relaunchTransport(0)
     });
@@ -2004,6 +2004,22 @@ async function checkSmartNetwork() {
   assert.deepEqual(relay.rates, [5000, 60000]);
   assert.equal(relay.launches.at(-1).stream_fps, 120);
   assert.match(relay.badge.textContent, /直连 · CBR 60M/);
+
+  // Public community relays cap adaptive FPS to 30fps (2x bits/frame + 2:1 60Hz cadence lock)
+  // and surface a one-time hint when a local proxy hijacks EasyTier STUN.
+  const pubRelay = network({ path: "relay", tunnel: true, usingPublicRelay: true, stunProxyHijack: true });
+  pubRelay.app._lastStreamingSettings.stream_resolution = "fixed";
+  pubRelay.app._lastStreamingSettings.stream_height = 1440;
+  await pubRelay.runTo(5000);
+  assert.deepEqual(pubRelay.rates, [5000]);
+  assert.equal(pubRelay.launches.at(-1).stream_fps, 30);
+  assert.equal(pubRelay.launches.at(-1).stream_fps_max, 30);
+  assert.equal(pubRelay.launches.at(-1).stream_height, 1080);
+  assert.match(pubRelay.elements.get("hl-toast").textContent, /easytier-core/);
+  pubRelay.link.path = "p2p";
+  await pubRelay.runTo(8500);
+  assert.deepEqual(pubRelay.rates, [5000, 60000]);
+  assert.equal(pubRelay.launches.at(-1).stream_fps, 120);
 
   for (const metric of ["loss", "rtt"]) {
     const weakHard = network();

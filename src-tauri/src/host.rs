@@ -1896,10 +1896,9 @@ fn build_moonlight_native_tuning(performance_mode: &str) -> &'static str {
             }
         }
     } else {
-        match performance_mode {
-            "latency" => "sctpburst=10,retrcut=20,ovfgood=0,audioframe=10,pregate=1",
-            _ => "sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1",
-        }
+        // Leave macOS/Linux audio framing at MoonlightWeb's native default: forcing audioframe=20
+        // conflicts with ScreenCaptureKit's audio tap cadence and triggers late-burst waits/drops.
+        "sctpburst=10,retrcut=20,ovfgood=0,pregate=1"
     }
 }
 
@@ -7175,13 +7174,15 @@ mod tests {
         assert!(tuning.contains("sctpburst=10"));
         assert!(tuning.contains("retrcut=20"));
         assert!(tuning.contains("ovfgood=0"));
-        assert!(tuning.contains("audioframe=20"));
         assert!(tuning.contains("pregate=1"));
         if cfg!(windows) {
+            assert!(tuning.contains("audioframe=20"));
             assert!(tuning.contains("multipass=full"));
             assert!(tuning.contains("aq=1"));
             assert!(tuning.contains("taq=1"));
             assert!(tuning.contains("vbv=3"));
+        } else {
+            assert!(!tuning.contains("audioframe="));
         }
     }
 

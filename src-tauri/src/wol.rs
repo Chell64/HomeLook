@@ -74,14 +74,212 @@ fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 pub fn primary_global_ipv6() -> Option<Ipv6Addr> {
-    let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
-    socket
-        .connect((Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1), 53))
-        .ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V6(ip) if is_global_unicast_ipv6(ip) => Some(ip),
-        _ => None,
+    if let Some(ip) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .ok()
+        .and_then(|socket| {
+            socket
+                .connect((Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1), 53))
+                .ok()?;
+            match socket.local_addr().ok()?.ip() {
+                IpAddr::V6(ip) if is_global_unicast_ipv6(ip) => Some(ip),
+                _ => None,
+            }
+        })
+    {
+        return Some(ip);
     }
+    #[cfg(target_os = "macos")]
+    {
+        // When a local Clash/TUN utun owns the default IPv6 route with an ULA (fdfe::/16),
+        // the connected-UDP probe sees the ULA instead of en0's real global IPv6 address.
+        let output = std::process::Command::new("/sbin/ifconfig").output().ok()?;
+        if output.status.success() {
+            return parse_macos_ifconfig_global_ipv6(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
+    None
+}
+
+pub fn all_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    let mut push_unique = |ip: Ipv4Addr| {
+        if ip.is_private()
+            && !crate::protocol::is_fake_ip(IpAddr::V4(ip))
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    };
+    if let Some(ip) = primary_lan_ip() {
+        push_unique(ip);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(output) = std::process::Command::new("ipconfig.exe")
+            .arg("/all")
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            for ip in windows_lan_ipv4s(&String::from_utf8_lossy(&output.stdout)) {
+                push_unique(ip);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("/sbin/ifconfig").output() {
+            if output.status.success() {
+                for ip in parse_macos_ifconfig_lan_ipv4s(&String::from_utf8_lossy(&output.stdout)) {
+                    push_unique(ip);
+                }
+            }
+        }
+    }
+    ips
+}
+
+#[cfg(any(windows, test))]
+fn is_virtual_windows_adapter_header(header: &str) -> bool {
+    let lower = header.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "docker",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "mihomo",
+        "clash",
+        "loopback",
+        "tap-windows",
+        "wintun",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[cfg(any(windows, test))]
+fn windows_lan_ipv4s(text: &str) -> Vec<Ipv4Addr> {
+    let mut physical = Vec::new();
+    let mut virtual_fallback = Vec::new();
+    let mut current_virtual = false;
+    for line in text.lines() {
+        if !line.is_empty() && !line.starts_with(char::is_whitespace) {
+            current_virtual = is_virtual_windows_adapter_header(line);
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.contains("IPv4") {
+            continue;
+        }
+        let Some(ip) = value
+            .trim()
+            .split(['(', ' '])
+            .next()
+            .and_then(|v| v.parse::<Ipv4Addr>().ok())
+            .filter(|ip| ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(*ip)))
+        else {
+            continue;
+        };
+        let target = if current_virtual {
+            &mut virtual_fallback
+        } else {
+            &mut physical
+        };
+        if !target.contains(&ip) {
+            target.push(ip);
+        }
+    }
+    if !physical.is_empty() {
+        physical
+    } else {
+        virtual_fallback
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ifconfig_lan_ipv4s(output: &str) -> Vec<Ipv4Addr> {
+    let mut en0 = Vec::new();
+    let mut others = Vec::new();
+    let mut iface = "";
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            iface = line.split(':').next().unwrap_or("").trim();
+            continue;
+        }
+        if !iface.starts_with("en") {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("inet") {
+            continue;
+        }
+        let Some(ip) = fields
+            .next()
+            .and_then(|tok| tok.parse::<Ipv4Addr>().ok())
+            .filter(|ip| ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(*ip)))
+        else {
+            continue;
+        };
+        let bucket = if iface == "en0" { &mut en0 } else { &mut others };
+        if !bucket.contains(&ip) {
+            bucket.push(ip);
+        }
+    }
+    for ip in others {
+        if !en0.contains(&ip) {
+            en0.push(ip);
+        }
+    }
+    en0
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ifconfig_global_ipv6(output: &str) -> Option<Ipv6Addr> {
+    let mut preferred = None;
+    let mut temporary = None;
+    let mut iface = "";
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            iface = line.split(':').next().unwrap_or("").trim();
+            continue;
+        }
+        if !iface.starts_with("en") {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("inet6") {
+            continue;
+        }
+        let Some(raw) = fields.next() else {
+            continue;
+        };
+        let bare = raw.split('%').next().unwrap_or(raw);
+        let Ok(ip) = bare.parse::<Ipv6Addr>() else {
+            continue;
+        };
+        if !is_global_unicast_ipv6(ip) {
+            continue;
+        }
+        let flags: Vec<&str> = fields.collect();
+        if flags.contains(&"deprecated") {
+            continue;
+        }
+        if flags.contains(&"temporary") {
+            temporary.get_or_insert(ip);
+        } else if iface == "en0" {
+            return Some(ip);
+        } else {
+            preferred.get_or_insert(ip);
+        }
+    }
+    preferred.or(temporary)
 }
 
 pub fn primary_lan_ip() -> Option<Ipv4Addr> {
@@ -350,5 +548,41 @@ Ethernet Address: 02:aa:bb:cc:dd:02\n";
         assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn windows_and_macos_lan_helpers_skip_virtual_tun_and_ula_interfaces() {
+        let win_text = concat!(
+            "Unknown adapter mihomo:\n",
+            "   IPv4 Address . . . : 198.18.0.1(Preferred)\n",
+            "Ethernet adapter vEthernet (WSL (Hyper-V firewall)):\n",
+            "   Physical Address . : 00-15-5D-11-22-33\n",
+            "   IPv4 Address . . . : 172.25.16.1(Preferred)\n",
+            "Ethernet adapter Ethernet:\n",
+            "   Physical Address . : 02-11-22-33-44-55\n",
+            "   IPv4 Address . . . : 192.168.10.4(Preferred)\n",
+        );
+        assert_eq!(
+            windows_lan_ipv4s(win_text),
+            vec![Ipv4Addr::new(192, 168, 10, 4)]
+        );
+
+        let mac_ifconfig = concat!(
+            "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n",
+            "\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000\n",
+            "\tinet6 fdfe:dcba:9876::1 prefixlen 128\n",
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n",
+            "\tinet6 fe80::1%en0 prefixlen 64 scopeid 0xe\n",
+            "\tinet6 2400:3200::42 prefixlen 128 dynamic\n",
+            "\tinet 192.168.10.39 netmask 0xffffff00 broadcast 192.168.10.255\n",
+        );
+        assert_eq!(
+            parse_macos_ifconfig_lan_ipv4s(mac_ifconfig),
+            vec![Ipv4Addr::new(192, 168, 10, 39)]
+        );
+        assert_eq!(
+            parse_macos_ifconfig_global_ipv6(mac_ifconfig),
+            Some("2400:3200::42".parse::<Ipv6Addr>().unwrap())
+        );
     }
 }

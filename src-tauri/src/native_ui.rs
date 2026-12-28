@@ -190,7 +190,8 @@ pub fn compute_macos_hidpi_layout(
 ) -> MacVirtualDisplayLayout {
     let base_w = base_width.clamp(640, 4096) & !1;
     let base_h = base_height.clamp(480, 2560) & !1;
-    let hz = refresh_hz.clamp(30, 240);
+    // macOS displays & CGVirtualDisplay max out at 120 Hz (ProMotion); never create 240 Hz modes.
+    let hz = refresh_hz.clamp(30, 120);
     let effective_scale = if scale_percent == 0 {
         if base_w >= 3200 {
             200
@@ -579,6 +580,8 @@ fn startup_removes_only_the_legacy_display_backup() {
         assert!(k4_100.pixel_width <= 6144 && k4_100.pixel_height <= 3456);
         assert_eq!(k4_100.pixel_width % 2, 0);
         assert_eq!(k4_100.pixel_height % 2, 0);
+        let k4_240 = compute_macos_hidpi_layout(3840, 2160, 240, 0);
+        assert_eq!(k4_240.refresh_hz, 120);
     }
 
     pub fn clear_privacy_curtain_sync() {

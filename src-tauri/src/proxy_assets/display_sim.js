@@ -56,6 +56,12 @@ function setup({
   function element() {
     return {
       style: {}, disabled: false, value: "", innerHTML: "", attributes: new Map(), children: [],
+      listeners: new Map(),
+      addEventListener(name, fn) {
+        const list = this.listeners.get(name) || [];
+        list.push(fn);
+        this.listeners.set(name, list);
+      },
       appendChild(child) { this.children.push(child); return child; },
       replaceChildren(...nodes) { this.children = nodes; },
       dispatchEvent() {},
@@ -3073,6 +3079,81 @@ async function checkLanIceMacImeAndHdrHint() {
   macSmoothView._sendToHost({ type: "mousemove", deltaX: 3, deltaY: -2 });
   macSmoothView._sendToHost({ type: "mousemove", deltaX: 4, deltaY: -1 });
   assert.equal(sentHostMsgs.length, 6);
+
+  // 15. Desktop Windows controller guards: never trap focus in mobile _kbdCapture, auto-create
+  //     _keyField for clean Windows Chinese IME (no "ccacao操作b吧" partial-pinyin echo), and
+  //     filter FakeIP (198.18.0.0/15) / Clash ULA (fdfe:dcba::) ICE candidates.
+  const iceAdded = [];
+  class FilterPeerConnection {
+    constructor() { this.iceConnectionState = "checking"; this.signalingState = "have-remote-offer"; }
+    addIceCandidate(cand) { iceAdded.push(cand); return Promise.resolve(); }
+  }
+  const winDesk = setup({
+    context: { mediaPort: 55555, controllerOs: "windows", remoteOs: "macos" },
+    appBindings: { RTCPeerConnection: FilterPeerConnection },
+  });
+  const pcFilter = new FilterPeerConnection();
+  pcFilter.addIceCandidate({ candidate: "candidate:1 1 UDP 2116025599 fdfe:dcba:9876::1 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  pcFilter.addIceCandidate({ candidate: "candidate:2 1 UDP 2114977279 198.18.0.1 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  pcFilter.addIceCandidate({ candidate: "candidate:3 1 UDP 2114977535 192.0.2.39 48550 typ host", sdpMid: "0", sdpMLineIndex: 0 });
+  assert.equal(iceAdded.length, 1);
+  assert.match(iceAdded[0].candidate, /192\.0\.2\.39/);
+  await winDesk.runTo(25);
+  assert.equal(iceAdded.length, 2);
+  assert.match(iceAdded[1].candidate, /127\.0\.0\.1 55555/);
+
+  let mobileKbdFocused = 0;
+  let mobileKbdBlurred = 0;
+  const mobileKbdListeners = new Map();
+  const mobileKbd = {
+    focus() { mobileKbdFocused++; },
+    blur() { mobileKbdBlurred++; },
+    addEventListener(name, fn) { mobileKbdListeners.set(name, fn); },
+  };
+  const appended = [];
+  const winTexts = [];
+  const winRawKeys = [];
+  const winDesktopView = {
+    _firstFrameRendered: true,
+    _gamingMode: false,
+    _rootEl: { appendChild(node) { appended.push(node); } },
+    _kbdCapture: mobileKbd,
+    _refocusCapture() { mobileKbd.focus(); },
+    _sendTextInput(text) { winTexts.push(text); },
+    handleKeyDown(e) { winRawKeys.push(e.key); },
+    handleKeyUp() {},
+  };
+  winDesk.app._startStreamView(winDesktopView);
+  await winDesk.runTo(600);
+  assert.equal(appended.length, 1, "Windows desktop StreamView should mount invisible _keyField");
+  assert.equal(winDesktopView._keyField, appended[0]);
+  // Closing a popover must refocus _keyField, never mobile _kbdCapture.
+  winDesk.elements.get("hl-cap-host").onclick();
+  winDesk.elements.get("hl-sp-cancel").onclick();
+  assert.equal(mobileKbdFocused, 0);
+  // If anything tries to focus mobile _kbdCapture on desktop, blur it immediately.
+  mobileKbdListeners.get("focus")();
+  assert.equal(mobileKbdBlurred, 1);
+  // Simulate Windows Chinese IME typing "操作" (Process/229 + insertCompositionText "c","ca","cao" + compositionend "操作").
+  const kf = winDesktopView._keyField;
+  winDesktopView.handleKeyDown({ target: kf, key: "Process", keyCode: 229, code: "KeyC", isComposing: true });
+  kf.listeners.get("compositionstart")?.[0]({ data: "c" });
+  kf.value = "c";
+  let stoppedC = false;
+  kf.listeners.get("input")?.[0]({ isComposing: true, inputType: "insertCompositionText", data: "c", stopImmediatePropagation() { stoppedC = true; } });
+  kf.value = "ca";
+  kf.listeners.get("compositionupdate")?.[0]({ data: "ca" });
+  let stoppedCa = false;
+  kf.listeners.get("input")?.[0]({ isComposing: true, inputType: "insertCompositionText", data: "ca", stopImmediatePropagation() { stoppedCa = true; } });
+  assert.equal(stoppedC, true);
+  assert.equal(stoppedCa, true);
+  assert.deepEqual(winTexts, [], "intermediate pinyin must never be sent");
+  assert.deepEqual(winRawKeys, [], "IME Process keys must be swallowed");
+  kf.listeners.get("compositionend")?.[0]({ data: "操作", stopImmediatePropagation() {} });
+  assert.deepEqual(winTexts, ["操作"]);
+  // Outside composition, plain English keys still forward directly on Windows.
+  winDesktopView.handleKeyDown({ target: kf, key: "a", keyCode: 65, code: "KeyA", isComposing: false });
+  assert.deepEqual(winRawKeys, ["a"]);
 }
 
 let simulationCompleted = false;

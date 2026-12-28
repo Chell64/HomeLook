@@ -50,7 +50,9 @@
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const usesInprocessVdd = false;
   function macAbsMouseMinIntervalMs() {
-    return globalThis.__HOMELOOK_PERF_MODE__ === "latency" ? 4 : 8;
+    // Keep desktop absolute Quartz CGEventPost at ~85-100Hz so macOS WindowServer never lags
+    // behind CGEventGetLocation and falsely trips MoonlightWeb's game-cursor warp detector.
+    return globalThis.__HOMELOOK_PERF_MODE__ === "latency" ? 10 : 12;
   }
   function clampRemoteFps(fps) {
     const n = Number(fps) || 0;
@@ -112,13 +114,17 @@
   } catch (_) {}
 
   const mediaPort = ctx.mediaPort;
-  if (mediaPort > 0 && typeof RTCPeerConnection === "function") {
+  if (typeof RTCPeerConnection === "function") {
     const proto = RTCPeerConnection.prototype;
     const origAdd = proto.addIceCandidate;
     const injected = new WeakSet();
+    const isBogusTunCandidate = text =>
+      typeof text === "string"
+      && (/(?:^|\s)198\.1[89]\.\d{1,3}\.\d{1,3}(?:\s|$)/.test(text)
+        || /(?:^|\s)fdfe:dcba:/i.test(text));
     proto.addIceCandidate = function(cand) {
-      const res = origAdd.apply(this, arguments);
-      if (cand && typeof cand.candidate === "string" && cand.candidate.length > 0 && !injected.has(this)) {
+      const text = cand && typeof cand.candidate === "string" ? cand.candidate : "";
+      if (mediaPort > 0 && text.length > 0 && !injected.has(this)) {
         injected.add(this);
         const pc = this;
         const extra = {
@@ -135,7 +141,12 @@
           } catch (_) {}
         }, 10);
       }
-      return res;
+      // Drop FakeIP (198.18.0.0/15) and Clash/mihomo IPv6 TUN (fdfe:dcba::) host candidates
+      // that blackhole LAN ICE probing for 4+ seconds before reaching real LAN addresses.
+      if (isBogusTunCandidate(text)) {
+        return Promise.resolve();
+      }
+      return origAdd.apply(this, arguments);
     };
   }
 
@@ -1323,18 +1334,29 @@
       if (el.isContentEditable) return true;
       return Boolean(el.closest?.("#hl-stream-popover, #hl-clip-popover, #hl-ime-bar, #hl-keys, #hl-unlock-box"));
     }
-    function focusMacKeyField() {
-      if (!isMac || closingSent) return;
-      const view = window.__HOMELOOK_APP__?.streamView;
-      if (!view || view._gamingMode || !view._keyField) return;
+    function focusStreamKeyField(view = window.__HOMELOOK_APP__?.streamView) {
+      if (!view || closingSent) return;
+      if (view._kbdCapture && document.activeElement === view._kbdCapture) {
+        view._kbdCapture.blur?.();
+      }
+      if (view._gamingMode || !view._keyField) return;
       const active = document.activeElement;
       if (active === view._keyField || isLocalFocusTarget(active)) return;
       if (typeof view._focusKeyField === "function") view._focusKeyField();
       else view._keyField.focus?.({ preventScroll: true });
     }
+    function refocusStream(view = window.__HOMELOOK_APP__?.streamView) {
+      if (!view || closingSent) return;
+      // Never focus MoonlightWeb's mobile soft-keyboard _kbdCapture on desktop: its Gboard
+      // sentinel diff echoes every Windows IME insertCompositionText update ("ccacao...").
+      if (!view._kbdCapture && typeof view._refocusCapture === "function") {
+        view._refocusCapture();
+      }
+      focusStreamKeyField(view);
+    }
     let lastFocusClipPoll = 0;
     window.addEventListener("focus", () => {
-      focusMacKeyField();
+      focusStreamKeyField();
       if (!hasLiveFrame || closingSent) return;
       const now = Date.now();
       if (now - lastFocusClipPoll < 1500) return;
@@ -1346,7 +1368,7 @@
       });
     });
     document.addEventListener?.("visibilitychange", () => {
-      if (document.visibilityState !== "hidden") focusMacKeyField();
+      if (document.visibilityState !== "hidden") focusStreamKeyField();
     });
     function closePopover() {
       popover.hidden = true;
@@ -1356,8 +1378,7 @@
       hostButton.setAttribute("aria-expanded", "false");
       keysButton.setAttribute("aria-expanded", "false");
       clipButton.setAttribute("aria-expanded", "false");
-      window.__HOMELOOK_APP__?.streamView?._refocusCapture?.();
-      focusMacKeyField();
+      refocusStream();
     }
     function setBarOpen(open) {
       zone.classList.toggle("is-open", open);
@@ -1435,6 +1456,10 @@
       }
       if (zone.contains?.(event.target)) return;
       if (!keys.hidden || !popover.hidden || !clipPopover.hidden) closePopover();
+    }, true);
+    window.addEventListener("pointerup", event => {
+      if (zone.contains?.(event.target) || isLocalFocusTarget(event.target)) return;
+      focusStreamKeyField();
     }, true);
     window.addEventListener("keydown", event => {
       if (event.key !== "Escape" || applyButton.disabled) return;
@@ -2904,6 +2929,38 @@
           };
         }
       }
+      if (view._kbdCapture) {
+        view._refocusCapture = () => focusStreamKeyField(view);
+        if (typeof view._kbdCapture.addEventListener === "function" && !view._kbdCapture._hlDesktopGuarded) {
+          view._kbdCapture._hlDesktopGuarded = true;
+          view._kbdCapture.addEventListener("focus", () => {
+            view._kbdCapture?.blur?.();
+            focusStreamKeyField(view);
+          }, true);
+        }
+      }
+      // StreamView only creates _keyField on Apple controllers; create the same invisible
+      // textarea on Windows/Linux desktop so local IME composes cleanly without _kbdCapture.
+      if (!view._keyField && view._rootEl && typeof document.createElement === "function") {
+        const field = document.createElement("textarea");
+        field.className = "stream-kbd-capture";
+        field.setAttribute?.("autocomplete", "off");
+        field.setAttribute?.("autocorrect", "off");
+        field.setAttribute?.("autocapitalize", "off");
+        field.setAttribute?.("spellcheck", "false");
+        field.setAttribute?.("aria-hidden", "true");
+        field.setAttribute?.("tabindex", "-1");
+        view._rootEl.appendChild?.(field);
+        view._keyField = field;
+        if (typeof view._focusKeyField !== "function") {
+          view._focusKeyField = () => {
+            if (!view._keyField || view._gamingMode || view._quitting) return;
+            const active = document.activeElement;
+            if (active === view._keyField || isLocalFocusTarget(active)) return;
+            try { view._keyField.focus({ preventScroll: true }); } catch (_) { view._keyField.focus?.(); }
+          };
+        }
+      }
       const keyField = view._keyField;
       if (keyField && typeof keyField.addEventListener === "function" && !imeKeyFields.has(keyField)) {
         imeKeyFields.add(keyField);
@@ -2942,7 +2999,8 @@
         }, true);
         keyField.addEventListener("input", event => {
           if (view._gamingMode) return syncKeyFieldComposition(keyField, "");
-          if (event.isComposing || composingViews.has(view)) {
+          if (event.isComposing || composingViews.has(view) || /Composition/.test(event.inputType || "")) {
+            event.stopImmediatePropagation?.();
             syncKeyFieldComposition(keyField, keyField.value || event.data || "");
             return;
           }
@@ -3157,8 +3215,7 @@
       recordClipboardHistory(text);
       sv.webrtc.send({ type: "clipboardpaste", text, injectCtrl: true });
       closePopover();
-      sv._refocusCapture?.();
-      focusMacKeyField();
+      refocusStream(sv);
       showToast("已粘贴到远程");
     }
     function renderClipboardHistory() {
@@ -3281,7 +3338,7 @@
           btn.classList.toggle("is-muted", Boolean(muted));
         }
       }
-      if (typeof sv._refocusCapture === "function") sv._refocusCapture();
+      refocusStream(sv);
     }
     document.getElementById("hl-cap-sound").onclick = toggleRemoteSound;
     const miniSoundButton = document.getElementById("hl-mini-sound");
@@ -3380,7 +3437,7 @@
       if (sv && typeof sv._toggleStatsFromMenu === "function") {
         sv._toggleStatsFromMenu();
       }
-      if (sv && typeof sv._refocusCapture === "function") sv._refocusCapture();
+      refocusStream(sv);
     };
 
     const fullscreenButton = document.getElementById("hl-cap-fs");
@@ -3972,7 +4029,7 @@
       refreshStreamStatusBadge(app);
       settleApply(app, view);
       if (hasLiveFrame) {
-        if (!wasLive) focusMacKeyField();
+        if (!wasLive) focusStreamKeyField();
         if (displayScale === "native" || displayScale === "custom") syncDisplayScaleLayout(view);
         if (!initialDpiApplied && !isRemoteMac && !isSplitWindow) {
           const targetDpi = draftStreamSettings.remote_dpi_scale > 0

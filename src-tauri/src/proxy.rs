@@ -1018,60 +1018,105 @@ fn compute_handshake_vdd_hint(
     }
 }
 
-fn lan_broadcast_targets() -> Vec<std::net::SocketAddr> {
-    let mut targets = vec![std::net::SocketAddr::from((
-        [255, 255, 255, 255],
-        crate::protocol::LAN_DISCOVERY_PORT,
-    ))];
-    let mut push_subnet_bcast = |ip: std::net::Ipv4Addr| {
+fn lan_broadcast_targets_for(ip: Option<std::net::Ipv4Addr>) -> Vec<std::net::SocketAddr> {
+    let mut targets = Vec::new();
+    if let Some(ip) = ip {
         if ip.is_private() && !crate::protocol::is_fake_ip(IpAddr::V4(ip)) {
             let oct = ip.octets();
-            let addr = std::net::SocketAddr::from((
+            targets.push(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::new(oct[0], oct[1], oct[2], 255),
                 crate::protocol::LAN_DISCOVERY_PORT,
-            ));
-            if !targets.contains(&addr) {
-                targets.push(addr);
-            }
+            )));
         }
-    };
-    if let Some(primary) = crate::wol::primary_lan_ip() {
-        push_subnet_bcast(primary);
     }
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("223.5.5.5:80").is_ok() {
-            if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
-                push_subnet_bcast(*local.ip());
-            }
-        }
+    let global_bcast = std::net::SocketAddr::from((
+        [255, 255, 255, 255],
+        crate::protocol::LAN_DISCOVERY_PORT,
+    ));
+    if !targets.contains(&global_bcast) {
+        targets.push(global_bcast);
     }
     targets
 }
 
 async fn discover_lan_peer(creds: &crate::protocol::MeshCredentials) -> Vec<String> {
-    let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
-        return Vec::new();
-    };
-    let _ = socket.set_broadcast(true);
     let nonce: [u8; 16] = rand::thread_rng().gen();
     let probe = crate::protocol::build_lan_probe(creds, unix_now(), &nonce);
-    for target in lan_broadcast_targets() {
-        let _ = socket.send_to(&probe, target).await;
+    // Bind one UDP socket per physical LAN IPv4 so broadcast probes exit the real LAN adapter
+    // directly instead of getting blackholed by a local VPN/Clash TUN default route, plus an
+    // unbound 0.0.0.0 fallback. Retry once after 120ms to cover 5GHz Wi-Fi DTIM beacon intervals.
+    let mut bind_plan: Vec<(std::net::Ipv4Addr, Vec<std::net::SocketAddr>)> = Vec::new();
+    for ip in crate::wol::all_lan_ipv4s() {
+        bind_plan.push((ip, lan_broadcast_targets_for(Some(ip))));
     }
-    let mut buf = [0u8; 128];
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
-    while let Ok(Ok((len, src))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-        if crate::protocol::is_fake_ip(src.ip()) || src.ip().is_loopback() {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("223.5.5.5:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr() {
+                let ip = *local.ip();
+                if ip.is_private()
+                    && !crate::protocol::is_fake_ip(IpAddr::V4(ip))
+                    && !bind_plan.iter().any(|(existing, _)| *existing == ip)
+                {
+                    bind_plan.push((ip, lan_broadcast_targets_for(Some(ip))));
+                }
+            }
+        }
+    }
+    let mut fallback_targets = lan_broadcast_targets_for(None);
+    for (_, targets) in &bind_plan {
+        for &t in targets {
+            if !fallback_targets.contains(&t) {
+                fallback_targets.push(t);
+            }
+        }
+    }
+    bind_plan.push((std::net::Ipv4Addr::UNSPECIFIED, fallback_targets));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(IpAddr, u16)>(4);
+    let mut tasks = Vec::new();
+    for (bind_ip, targets) in bind_plan {
+        let Ok(socket) = tokio::net::UdpSocket::bind((bind_ip, 0)).await else {
             continue;
-        }
-        if let Some(port) = crate::protocol::verify_lan_ack(&buf[..len], creds, &nonce) {
-            return vec![
-                format!("udp://{}:{}", src.ip(), port),
-                format!("tcp://{}:{}", src.ip(), port),
-            ];
-        }
+        };
+        let _ = socket.set_broadcast(true);
+        let creds = creds.clone();
+        let tx = tx.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let final_deadline = tokio::time::Instant::now() + Duration::from_millis(360);
+            for round in 0..2 {
+                for &target in &targets {
+                    let _ = socket.send_to(&probe, target).await;
+                }
+                let round_deadline = if round == 0 {
+                    (tokio::time::Instant::now() + Duration::from_millis(120)).min(final_deadline)
+                } else {
+                    final_deadline
+                };
+                while let Ok(Ok((len, src))) =
+                    tokio::time::timeout_at(round_deadline, socket.recv_from(&mut buf)).await
+                {
+                    if crate::protocol::is_fake_ip(src.ip()) || src.ip().is_loopback() {
+                        continue;
+                    }
+                    if let Some(port) = crate::protocol::verify_lan_ack(&buf[..len], &creds, &nonce) {
+                        let _ = tx.send((src.ip(), port)).await;
+                        return;
+                    }
+                }
+            }
+        }));
     }
-    Vec::new()
+    drop(tx);
+    let found = rx.recv().await;
+    for task in tasks {
+        task.abort();
+    }
+    if let Some((ip, port)) = found {
+        vec![format!("udp://{ip}:{port}"), format!("tcp://{ip}:{port}")]
+    } else {
+        Vec::new()
+    }
 }
 
 fn safe_pin(pin: &str) -> &str {
@@ -1750,7 +1795,8 @@ fn start_tls_loopback_proxy(
         .no_proxy()
         .use_preconfigured_tls(tls_cfg_http)
         .http1_only()
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(35))
         .build()

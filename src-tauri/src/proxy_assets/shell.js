@@ -48,6 +48,7 @@
   const publicRelay = ctx.usingPublicRelay === true;
   const RELAY_MAX_STREAM_FPS = publicRelay ? 30 : 60;
   const RELAY_ADAPTIVE_BITRATE_KBPS = publicRelay ? 3400 : ctx.usingPublicRelay === false ? 8000 : 5000;
+  const relayRateLabel = RELAY_ADAPTIVE_BITRATE_KBPS / 1000 + " Mbps";
   // Match the Rust handshake on every launch and VDD change. Fit custom
   // desktops into the same box without upscaling or sending odd dimensions.
   function publicRelaySize(custom, width, height) {
@@ -186,6 +187,9 @@
   let closingSent = false;
   let launchEpoch = 0;
   let prepareLaunch = settings => ({ settings, adaptive: false });
+  let launchFailure = null;
+  let retryCustomRelay = false;
+  let useRelayFallback = false;
 
   function postWindowAction(action, fields = {}, keepalive = false) {
     return fetch("/__homelook__/window", {
@@ -285,9 +289,31 @@
     return owned;
   }
 
+  function launchError(detail) {
+    // Only surface known categories and numeric status, never a raw response,
+    // which may contain a host name, local paths or connection details.
+    const status = Number(detail?.statusCode ?? detail?.httpStatus ?? detail?.status);
+    const code = detail?.responseBody?.code ?? detail?.responseBody?.error;
+    if (code === "video_capture_failed") {
+      return { message: isRemoteMac ? "Mac 无法采集画面，请检查显示器状态和屏幕录制权限"
+        : "被控端无法采集画面，请检查显示器是否已唤醒", retry: false };
+    }
+    if (code === "app_running") return { message: "被控端有其他应用正在串流", retry: false };
+    if (status === 401 || status === 403 || code === "key_refused" || code === "launch_proof_required") {
+      return { message: "被控端拒绝了连接，请关闭窗口后重新连接", retry: false };
+    }
+    if (detail?.aborted || detail?.message === "server_timeout" || status === 0) {
+      return { message: "串流请求未收到响应，请检查两端网络", retry: true };
+    }
+    if (Number.isInteger(status) && status >= 400 && status < 600) {
+      return { message: "被控端启动串流失败（HTTP " + status + "）", retry: status >= 500 };
+    }
+    return { message: "串流启动失败，请重试", retry: true };
+  }
+
   function isTransientLaunchFailure(detail) {
     if (!detail) return false;
-    if (detail.status === 502 || detail.httpStatus === 502) return true;
+    if (detail.statusCode === 502 || detail.status === 502 || detail.httpStatus === 502) return true;
     const text = [detail.message, detail.error, typeof detail === "string" ? detail : ""]
       .filter(Boolean).join(" ");
     return /\b502\b|0x80070005|could not start desktop duplication/i.test(text);
@@ -302,6 +328,8 @@
       const requested = settings.stream_bitrate;
       const prepared = prepareLaunch(settings, id);
       settings = prepared.settings;
+      launchFailure = null;
+      retryCustomRelay = prepared.retryCustomRelay;
       const start = async options => {
         if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
         let result;
@@ -310,7 +338,10 @@
             result = await launch.call(this, host, id, options);
             if (attempt > 0 || !isTransientLaunchFailure(result)) break;
           } catch (err) {
-            if (attempt > 0 || !isTransientLaunchFailure(err)) throw err;
+            if (attempt > 0 || !isTransientLaunchFailure(err)) {
+              if (epoch === launchEpoch && !closingSent) launchFailure = launchError(err);
+              throw err;
+            }
           }
           await new Promise(resolve => setTimeout(resolve, 600));
           if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
@@ -827,6 +858,7 @@
     let everStreamed = false;
     let switchingScreen = false;
     let stoppingStream = false;
+    let checkingLockAfterFailure = false;
     let currentDisplayIdx = 0;
     let queuedDisplayId = null;
     let ignoredView = null;
@@ -986,9 +1018,11 @@
       return null;
     }
     function adaptiveBitrate(settings) {
-      // Leave custom CBR and Moonlight's own dynamic bitrate controller alone.
+      // Respect manual CBR unless this window already failed to get a first
+      // frame on a public relay. A direct relaunch still uses the original CBR.
       return settings?.stream_bitrate_auto !== true
-        && (settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom";
+        && ((settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom"
+            || (useRelayFallback && connectionPath() === "relay"));
     }
     function limitedRate(kbps, adaptive) {
       if (!adaptive) return kbps;
@@ -1091,7 +1125,11 @@
       if (rate > 0 && rate < settings.stream_bitrate) {
         settings = { ...settings, stream_bitrate: rate, stream_bitrate_auto: false };
       }
-      return { settings, adaptive, relayEnhance };
+      return {
+        settings, adaptive, relayEnhance,
+        retryCustomRelay: publicRelay && onRelay && !adaptive && settings.stream_bitrate_auto !== true
+          && Number(settings.stream_bitrate) > RELAY_ADAPTIVE_BITRATE_KBPS,
+      };
     };
     function configuredRate() {
       return presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
@@ -1666,6 +1704,7 @@
         applyDisplayScale(previousScale, previousScalePct);
         return showToast(coreChanged ? "保存串流设置失败" : "保存缩放设置失败");
       }
+      if (coreChanged) useRelayFallback = false;
       draftStreamSettings = normalizeStreamDraft(res.streamSettings || { ...draftStreamSettings, ...patch });
       syncPerfModeGlobals(draftStreamSettings);
       applyDisplayScale(draftStreamSettings.scale_mode, draftStreamSettings.scale_percent);
@@ -2184,6 +2223,8 @@
       triedDisplayIds.add(display.id);
       queuedDisplayId = null;
       launchAttemptAt = now;
+      launchFailure = null;
+      retryCustomRelay = false;
       fallbackAttemptAt = isFallback ? now : 0;
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
@@ -2194,7 +2235,17 @@
       return true;
     }
 
+    function showLaunchFailure() {
+      disconnectVirtualDisplay();
+      stopWatchdog();
+      const reason = launchFailure?.message || (useRelayFallback
+        ? "中继降至 " + relayRateLabel + " 后仍未收到首帧，请检查被控端和网络"
+        : "未收到桌面首帧，请检查网络或编解码状态");
+      showVeil("建立桌面画面失败", reason, true);
+    }
+
     function recoverDisplay(app, now) {
+      if (checkingLockAfterFailure) return;
       if (everStreamed && !switchingScreen && !vddBusy() && !fallbackAttemptAt) {
         return beginReconnect(app, 2, now);
       }
@@ -2203,6 +2254,17 @@
         showVeil("无法建立分屏画面", "请检查网络后重试", true);
         stopForRecovery(app);
         return;
+      }
+      // Keep a working VDD/curtain while retrying the same screen. Do this at
+      // most once, before falling back to a different (possibly physical) display.
+      const current = cachedDisplays[currentDisplayIdx];
+      if (!everStreamed && !useRelayFallback && retryCustomRelay && current && !vddBusy()
+          && connectionPath() === "relay" && launchFailure?.retry !== false) {
+        useRelayFallback = true;
+        fallbackAttemptAt = now;
+        queuedDisplayId = current.id;
+        showVeil("正在降低中继码率", "正在以 " + relayRateLabel + " 重试当前屏幕", false);
+        return stopForRecovery(app);
       }
       if (vddState === "entering") return failVirtualDisplay(app, vddTransition);
       if (vddState === "active" && cachedDisplays[currentDisplayIdx]?.virtual) return exitVirtualDisplay(app);
@@ -2219,20 +2281,18 @@
         queuedDisplayId = next.id;
         showVeil("正在开启桌面画面", next.label, false);
       } else if (isRemoteMac && !remoteScreenLocked) {
+        checkingLockAfterFailure = true;
         void postWindowAction("lock_status").then(status => {
-          if (closingSent) return;
+          checkingLockAfterFailure = false;
+          if (closingSent || hasLiveFrame) return;
           if (status?.screenLocked) {
             showUnlockVeil(Boolean(status.prelogin));
             return;
           }
-          disconnectVirtualDisplay();
-          stopWatchdog();
-          showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+          showLaunchFailure();
         });
       } else {
-        disconnectVirtualDisplay();
-        stopWatchdog();
-        showVeil("建立桌面画面失败", "请检查网络或编解码状态后重试", true);
+        showLaunchFailure();
       }
       stopForRecovery(app);
     }
@@ -4246,7 +4306,7 @@
 
       if (inDisplayList) {
         if (launchAttemptAt) {
-          const listWait = switchingScreen || fallbackAttemptAt ? launchTimeout : 6000;
+          const listWait = launchFailure ? 0 : (switchingScreen || fallbackAttemptAt ? launchTimeout : 6000);
           if (now - (fallbackAttemptAt || launchAttemptAt) >= listWait) recoverDisplay(app, now);
           return;
         }

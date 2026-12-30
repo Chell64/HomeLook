@@ -73,7 +73,8 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml --bin homelook-vdd-service
 
   check-macos:
-    runs-on: macos-latest
+    # Use the packaging runner and keep the same Apple Silicon target.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4

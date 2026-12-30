@@ -2138,6 +2138,75 @@ async function checkSmartNetwork() {
   assert.equal(custom.launches.at(-1).video_enhancement, "on");
   assert.match(custom.badge.textContent, /中继 · CBR 100M/);
 
+  // Windows controlling a Mac. A manual stream is left alone unless startup
+  // fails. Retry the very same display once and restore the manual rate on P2P.
+  function manualStart({ path = "relay", error, neverRender = false, ownedVdd = false } = {}) {
+    const sent = [];
+    const link = { path };
+    const settings = {
+      quality_preset: "custom", stream_bitrate: 120000, stream_bitrate_auto: false,
+      stream_resolution: "fixed", stream_height: 2160, stream_fps: 240,
+    };
+    const backend = { async launchApp(host, id, options) {
+      sent.push({ id, ...options });
+      if (error) throw error;
+      return { status: "streaming" };
+    } };
+    const display = ownedVdd ? { id: "7", name: "HomeLook Virtual Display", art: "host" } : physical;
+    const sim = setup({
+      appCards: [display], hostCards: [display],
+      context: {
+        controllerOs: "windows", remoteOs: "macos", route: { path }, tunnel: true,
+        usingPublicRelay: true, virtualDisplayActive: ownedVdd, defaultPrivacyMode: true,
+        rawStreamSettings: { quality_preset: "custom", bitrate_mbps: 120, resolution: "2160p",
+          fps: 240, performance_mode: "latency" },
+      },
+      onAction: req => req.action === "tunnel_status" ? { ok: true, route: { path: link.path } } : undefined,
+      launch: app => app._relaunchTransport(),
+    });
+    sim.configure(backend);
+    sim.app._lastStreamingSettings = settings;
+    sim.app._createStreamView = () => ({ connected: true, _firstFrameRendered: !neverRender && sent.length > 1 });
+    sim.app._relaunchTransport = async function() {
+      const result = await backend.launchApp("native", display.id, settings);
+      this._startStreamView(this._createStreamView(result));
+    };
+    return { ...sim, sent, link, settings };
+  }
+  const recovered = manualStart({ ownedVdd: true });
+  await recovered.runTo(33000);
+  assert.deepEqual(recovered.sent.map(s => [s.id, s.stream_bitrate, s.stream_height, s.stream_fps]),
+    [["7", 120000, 2160, 120], ["7", 3400, 900, 30]]);
+  assert.equal(recovered.settings.stream_bitrate, 120000);
+  assert.equal(recovered.settings.stream_height, 2160);
+  assert.ok(recovered.hidden());
+  assert.ok(!recovered.actions.includes("vdd_exit"));
+  assert.ok(!recovered.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
+  recovered.link.path = "p2p";
+  await recovered.runTo(43000);
+  assert.deepEqual(recovered.sent.map(s => s.stream_bitrate), [120000, 3400, 120000]);
+  assert.equal(recovered.sent.at(-1).stream_height, 2160);
+
+  const exhausted = manualStart({ neverRender: true });
+  await exhausted.runTo(95000);
+  assert.deepEqual(exhausted.sent.map(s => s.stream_bitrate), [120000, 3400]);
+  assert.match(exhausted.elements.get("hl-veil-sub").textContent, /3\.4 Mbps/);
+  const captureFailed = manualStart({ error: {
+    statusCode: 503, responseBody: { code: "video_capture_failed" }, message: "private device detail",
+  } });
+  await captureFailed.runTo(8000);
+  assert.equal(captureFailed.sent.length, 1);
+  assert.match(captureFailed.elements.get("hl-veil-sub").textContent, /Mac.*屏幕录制权限/);
+  assert.doesNotMatch(captureFailed.elements.get("hl-veil-sub").textContent, /private/);
+  const rejected = manualStart({ error: { statusCode: 403 } });
+  await rejected.runTo(8000);
+  assert.equal(rejected.sent.length, 1);
+  assert.match(rejected.elements.get("hl-veil-sub").textContent, /拒绝/);
+  const directFail = manualStart({ path: "p2p", error: { statusCode: 500 } });
+  await directFail.runTo(10000);
+  assert.deepEqual(directFail.sent.map(s => s.stream_bitrate), [120000]);
+  assert.match(directFail.elements.get("hl-veil-sub").textContent, /HTTP 500/);
+
   const explicitCustom = network({ path: "relay", tunnel: true });
   explicitCustom.app._lastStreamingSettings.quality_preset = "custom";
   await explicitCustom.runTo(6000);

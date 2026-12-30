@@ -45,8 +45,20 @@
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
   const MAC_MAX_STREAM_FPS = 120;
-  const RELAY_MAX_STREAM_FPS = ctx.usingPublicRelay === true ? 30 : 60;
-  const RELAY_ADAPTIVE_BITRATE_KBPS = ctx.usingPublicRelay === false ? 8000 : 5000;
+  const publicRelay = ctx.usingPublicRelay === true;
+  const RELAY_MAX_STREAM_FPS = publicRelay ? 30 : 60;
+  const RELAY_ADAPTIVE_BITRATE_KBPS = publicRelay ? 3400 : ctx.usingPublicRelay === false ? 8000 : 5000;
+  // Match the Rust handshake on every launch and VDD change. Fit custom
+  // desktops into the same box without upscaling or sending odd dimensions.
+  function publicRelaySize(custom, width, height) {
+    const [maxW, maxH] = ctx.publicRelaySize;
+    if (!custom) return { width: maxW, height: maxH };
+    const scale = Math.min(1, maxW / width, maxH / height);
+    return {
+      width: Math.max(640, Math.round(width * scale) & ~1),
+      height: Math.max(480, Math.round(height * scale) & ~1),
+    };
+  }
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const usesInprocessVdd = false;
   function macAbsMouseMinIntervalMs() {
@@ -165,6 +177,8 @@
     }
   } catch (_) {}
   const launchRates = new WeakMap();
+  // A standby view may be created after the route has already changed.
+  window.__HOMELOOK_RELAY_ENHANCE__ = result => launchRates.get(result)?.relayEnhance === true;
   const micRequestedViews = new WeakSet();
   const micRefusedReasons = new WeakMap();
   const viewAttempts = new WeakMap();
@@ -248,8 +262,7 @@
         || /homelook\s+virtual/i.test(displayNameText(model, card.label));
     }
     if (card.id === "1000") {
-      // MoonlightWeb 0.5+ maps Root\MttVDD exclusively to id 1000 ("moonlightweb-virtual-display")
-      // and populates device.gpu only while MTT1337 is actually active on a GPU.
+      // Some hosts expose only the owned display. Never trust its idle placeholder.
       return Boolean(
         model?.device?.key === "moonlightweb-virtual-display"
         && typeof model?.device?.gpu === "string"
@@ -257,6 +270,19 @@
       );
     }
     return vddNamePattern.test(displayNameText(model, card.label));
+  }
+
+  function selectManagedVdd(app, cards, models, allowOwned = true) {
+    // Windows can list both the real MTT monitor and MoonlightWeb's launcher
+    // (1000). Launching the latter can run a second creation task and fail HTTP 500.
+    let owned;
+    for (const card of cards) {
+      if (models && !models.has(card.id)) continue;
+      if (!isMttVirtualDisplay(app, card, models?.get(card.id))) continue;
+      if (card.id !== "1000") return card;
+      if (allowOwned) owned = card;
+    }
+    return owned;
   }
 
   function isTransientLaunchFailure(detail) {
@@ -298,7 +324,10 @@
             }
           }
           if (options.stream_bitrate > 0) {
-            launchRates.set(result, { requested, effective: options.stream_bitrate, adaptive: prepared.adaptive });
+            launchRates.set(result, {
+              requested, effective: options.stream_bitrate, adaptive: prepared.adaptive,
+              relayEnhance: prepared.relayEnhance,
+            });
           }
         }
         return result;
@@ -1017,22 +1046,35 @@
       }
       const onRelay = connectionPath() === "relay";
       syncPerfModeGlobals(draftStreamSettings, onRelay);
-      if (settings.video_enhancement === "on"
-          && typeof navigator !== "undefined" && Boolean(navigator.gpu)
-          && (!settings.video_enhancement_algo || settings.video_enhancement_algo === "auto")) {
-        // QP-adaptive DCT deblocking + MWSR cleans motion block artifacts (QP >= 22)
-        // and automatically bypasses deblocking on crisp high-bitrate/static frames (QP < 20).
-        settings = { ...settings, video_enhancement_algo: "mwsr-dbq" };
-      }
       const adaptive = adaptiveBitrate(settings);
+      const relayEnhance = adaptive && onRelay && publicRelay
+        && ctx.controllerOs === "macos" && Boolean(globalThis.navigator?.gpu);
+      if (relayEnhance) {
+        // Override latency mode for this launch only, never the saved settings.
+        settings.video_enhancement = "on";
+        settings.video_enhancement_algo = "mwsr-dbq";
+      } else if (settings.video_enhancement === "on" && globalThis.navigator?.gpu
+          && (!settings.video_enhancement_algo || settings.video_enhancement_algo === "auto")) {
+        settings.video_enhancement_algo = "mwsr-dbq";
+      }
       if (adaptive && onRelay) {
-        // Public community relays police single flows and saturate at high resolutions/120fps+.
-        // Cap adaptive relay streams to RELAY_ADAPTIVE_BITRATE_KBPS, <= 60fps, and <= 1080p across
-        // ALL resolution modes so motion frames retain enough bits-per-pixel instead of smearing.
-        if (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS) {
-          settings = { ...settings, stream_fps: RELAY_MAX_STREAM_FPS, stream_fps_max: RELAY_MAX_STREAM_FPS };
-        }
-        if (settings.stream_resolution === "device"
+        settings.stream_fps = Math.min(Number(settings.stream_fps) || RELAY_MAX_STREAM_FPS, RELAY_MAX_STREAM_FPS);
+        settings.stream_fps_max = Math.min(Number(settings.stream_fps_max) || settings.stream_fps, RELAY_MAX_STREAM_FPS);
+        if (publicRelay) {
+          const custom = settings.stream_resolution === "custom";
+          const { width, height } = publicRelaySize(custom,
+            clampCustomWidth(settings.stream_custom_width), clampCustomHeight(settings.stream_custom_height));
+          // MoonlightWeb resolves size before launchApp. Supply the actual fit
+          // box as well as the custom fields, replacing stale device hints.
+          if (!Number(settings.stream_height) || Number(settings.stream_height) >= height || custom) {
+            Object.assign(settings, {
+              stream_resolution: "custom", stream_custom_width: width, stream_custom_height: height,
+              stream_height: height, stream_aspect: width + ":" + height, stream_fit_box: true,
+              stream_match_display: false, stream_allow_upscale: false,
+              stream_fallback_width: 0, stream_fallback_height: 0,
+            });
+          }
+        } else if (settings.stream_resolution === "device"
             || settings.stream_resolution === "auto"
             || settings.stream_resolution === "source"
             || (settings.stream_resolution === "fixed" && Number(settings.stream_height) > 1080)) {
@@ -1049,7 +1091,7 @@
       if (rate > 0 && rate < settings.stream_bitrate) {
         settings = { ...settings, stream_bitrate: rate, stream_bitrate_auto: false };
       }
-      return { settings, adaptive };
+      return { settings, adaptive, relayEnhance };
     };
     function configuredRate() {
       return presetBitrates[draftStreamSettings.quality_preset] ?? draftStreamSettings.bitrate_mbps;
@@ -1657,7 +1699,7 @@
       }
 
       if (vddState === "active" && !usesInprocessVdd) {
-        const nextVddMode = computeVddTargetMode(app);
+        const nextVddMode = computeVddTargetMode(app, res.moonlight);
         const modeChanged = !activeVddMode
           || activeVddMode.width !== nextVddMode.width
           || activeVddMode.height !== nextVddMode.height
@@ -1703,13 +1745,7 @@
         settings.stream_fps = MAC_MAX_STREAM_FPS;
         settings.stream_fps_max = MAC_MAX_STREAM_FPS;
       }
-      if (adaptiveBitrate(settings) && connectionPath() === "relay"
-          && (!Number(settings.stream_fps) || Number(settings.stream_fps) > RELAY_MAX_STREAM_FPS)) {
-        // Clamp relay FPS BEFORE _applyPixelBudget so 60fps relay streams don't lose resolution
-        // budgeting against an unreachable 120fps target.
-        settings.stream_fps = RELAY_MAX_STREAM_FPS;
-        settings.stream_fps_max = RELAY_MAX_STREAM_FPS;
-      }
+      // Clamp only in prepareLaunch. Keep requested FPS for the next direct relaunch.
       const size = window.__HOMELOOK_RESOLVE_STREAM_SIZE__?.({
         mode: settings.stream_resolution,
         height: settings.stream_height,
@@ -1903,6 +1939,21 @@
         }
       }
       return displays;
+    }
+
+    function findActiveVdd(app, cards, now, elapsed) {
+      // After unlocking, the launcher may still carry the previous GPU while
+      // the new monitor has not yet appeared. Give it two fresh enumerations.
+      const canRefresh = typeof app.hostListView?._refreshApps === "function";
+      const display = selectManagedVdd(app, cards, null, !canRefresh || elapsed >= 1000);
+      if (!display && canRefresh && !vddListRefreshing && now >= nextVddListRefresh) {
+        vddListRefreshing = true;
+        nextVddListRefresh = now + 500;
+        Promise.resolve(app.hostListView._refreshApps(nativeHostUuid))
+          .catch(() => {})
+          .finally(() => { vddListRefreshing = false; });
+      }
+      return display;
     }
 
     function physicalDisplaysOf(list = cachedDisplays) {
@@ -2319,9 +2370,9 @@
       return 0;
     }
 
-    function computeVddTargetMode(app) {
-      const relayAdaptive = connectionPath() === "relay" && adaptiveBitrate(app?._lastStreamingSettings);
-      const streamFps = Number(app?._lastStreamingSettings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
+    function computeVddTargetMode(app, settings = app?._lastStreamingSettings) {
+      const relayAdaptive = connectionPath() === "relay" && adaptiveBitrate(settings);
+      const streamFps = Number(settings?.stream_fps) || Number(draftStreamSettings.fps) || 60;
       const maxFps = relayAdaptive ? Math.max(60, RELAY_MAX_STREAM_FPS) : (isRemoteMac ? MAC_MAX_STREAM_FPS : 240);
       const fps = Math.max(30, Math.min(maxFps, Math.round(streamFps)));
       const res = draftStreamSettings.resolution;
@@ -2348,7 +2399,9 @@
           }
         }
       }
-      if (relayAdaptive && height > 1080) {
+      if (relayAdaptive && publicRelay) {
+        ({ width, height } = publicRelaySize(res === "custom", width, height));
+      } else if (relayAdaptive && height > 1080) {
         width = Math.max(640, Math.round((width * 1080) / height) & ~1);
         height = 1080;
       }
@@ -2407,15 +2460,14 @@
         const result = await postWindowAction(formatVddEnterAction(targetMode));
         if (result?.ok !== true) return failVirtualDisplay(app, transition, result?.ok === false);
         activeVddMode = targetMode;
+        const discoveryStarted = Date.now();
         while (vddTransition === transition) {
           const entry = await app.hostListView?._refreshApps?.(nativeHostUuid);
           if (vddTransition !== transition) return;
           const cards = queryDisplayCards(app);
           const models = new Map((entry?.fromCache === true ? [] : entry?.apps ?? [])
             .map(model => [String(model.id), model]));
-          // The built-in virtual display card can be present before the VDD lease starts.
-          const display = cards.find(card => models.has(card.id)
-            && isMttVirtualDisplay(app, card, models.get(card.id)));
+          const display = selectManagedVdd(app, cards, models, Date.now() - discoveryStarted >= 1000);
           if (display && canSwitch(app)) {
             const current = cachedDisplays[currentDisplayIdx];
             previousPhysicalDisplayId = current && !current.virtual ? current.id : physicalDisplaysOf(cards)[0]?.id;
@@ -3780,7 +3832,8 @@
     }
     function beginReconnect(app, level, now) {
       if (reconnect || closingSent || watchdogStopped) return;
-      if (level === 1 && typeof app._relaunchTransport !== "function") level = 2;
+      if (level === 1 && (typeof app._relaunchTransport !== "function"
+          || (vddState === "active" && cachedDisplays[currentDisplayIdx]?.id === "1000"))) level = 2;
       ++launchEpoch;
       hasLiveFrame = false;
       ignoredView = app.streamView || activeViewRef;
@@ -3843,7 +3896,27 @@
           pinSubmitted = false;
         }
         if (app.state === "streaming" || app.state === "launching") await stopStream(app);
-        if (attemptCurrent(attempt)) attempt.ready = true;
+        if (!attemptCurrent(attempt)) return;
+        // A long tunnel outage can outlive the Windows VDD lease. Reprobe
+        // does not acquire it, so restore the desktop before choosing a card.
+        if (!isRemoteMac && vddState === "active" && response.virtualDisplayActive === false) {
+          const mode = computeVddTargetMode(app);
+          attempt.deadline = Date.now() + vddDiscoveryTimeout;
+          const acquired = await postWindowAction(formatVddEnterAction(mode));
+          if (!attemptCurrent(attempt)) return;
+          if (acquired?.ok !== true) {
+            attempt.failed = true;
+            return;
+          }
+          activeVddMode = mode;
+          initialDpiApplied = false;
+          pendingVddReexclude = true;
+          try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+          if (!attemptCurrent(attempt)) return;
+        }
+        attempt.ready = true;
+        attempt.readyAt = Date.now();
+        attempt.deadline = attempt.readyAt + 12000;
       } catch (_) {
         if (attemptCurrent(attempt)) attempt.failed = true;
       }
@@ -3876,7 +3949,9 @@
       if (attempt) {
         if (attemptCurrent(attempt) && attempt.ready && inDisplayList && !attempt.starting) {
           const cards = queryDisplayCards(app);
-          const display = cards.find(card => card.id === state.displayId);
+          const display = vddState === "active"
+            ? findActiveVdd(app, cards, now, now - attempt.readyAt)
+            : cards.find(card => card.id === state.displayId);
           if (display) void launchReconnect(app, state, attempt, cards, display);
         } else if (attempt.launched && inDisplayList) attempt.failed = true;
         if (!attempt.failed && now < attempt.deadline) return;
@@ -4183,17 +4258,8 @@
         if (isSplitWindow) {
           display = physicals.find(card => card.id === targetDisplayId);
         } else if (vddState === "active") {
-          display = cards.find(card => isMttVirtualDisplay(app, card));
-          if (!display && elapsed < 6000) {
-            if (!vddListRefreshing && now >= nextVddListRefresh && typeof app.hostListView?._refreshApps === "function") {
-              vddListRefreshing = true;
-              nextVddListRefresh = now + 500;
-              Promise.resolve(app.hostListView._refreshApps(nativeHostUuid))
-                .catch(() => {})
-                .finally(() => { vddListRefreshing = false; });
-            }
-            return;
-          }
+          display = findActiveVdd(app, cards, now, elapsed);
+          if (!display && elapsed < 6000) return;
           if (!display) {
             display = cards.find(card => card.virtual && card.id !== "1000") || physicals[0];
           }

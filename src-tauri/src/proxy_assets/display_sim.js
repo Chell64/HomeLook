@@ -649,6 +649,7 @@ async function checkCurtainPrivacy() {
 async function checkVirtualDisplay() {
   const nativeHost = "moonlightweb-native-host";
   const builtIn = { id: 1000, name: "MoonlightWeb Virtual Display", isMadeForStream: true };
+  const owned = { ...builtIn, device: { key: "moonlightweb-virtual-display", gpu: "Test GPU" } };
   const gameViewer = { id: 6, name: "GameViewer Virtual Display" };
   const mtt = { id: 7, name: "VDD by MTT", device: { model: "VDD by MTT" } };
   const enterAction = "vdd_enter:3024x1964@240";
@@ -667,6 +668,8 @@ async function checkVirtualDisplay() {
         app._lastStreamHost = { uuid: nativeHost };
         app._lastStreamApp = apps.find(model => String(model.id) === id);
         app._lastStreamingSettings = { stream_fps: 240 };
+        // This VDD-only mock starts the view without the backend launch wrapper.
+        if (context?.usingPublicRelay) app._lastStreamingSettings.stream_bitrate = 3400;
         app._startStreamView({ _firstFrameRendered: true });
       }
     });
@@ -708,7 +711,7 @@ async function checkVirtualDisplay() {
   let physicalFrameReady = true;
   const headless = setup({
     context: { virtualDisplayReady: true, virtualDisplayActive: true, defaultVirtualDisplay: true },
-    appCards: [], hostCards: [], apps: [builtIn, gameViewer, mtt],
+    appCards: [], hostCards: [], apps: [owned, gameViewer, mtt],
     launch: app => app._startStreamView({ _firstFrameRendered: true })
   });
   headless.app._selectedHost = { uuid: nativeHost };
@@ -725,19 +728,39 @@ async function checkVirtualDisplay() {
   const preAcquiredWithPhysical = setup({
     context: { virtualDisplayReady: true, virtualDisplayActive: true, defaultVirtualDisplay: true },
     appCards: [physical, secondPhysical], hostCards: [physical, secondPhysical],
-    apps: [models[1], models[3], builtIn, gameViewer],
+    apps: [models[1], models[3], owned, gameViewer],
     launch: app => app._startStreamView({ _firstFrameRendered: true })
   });
   preAcquiredWithPhysical.app._selectedHost = { uuid: nativeHost };
   preAcquiredWithPhysical.app.hostListView._refreshApps = async uuid => {
     assert.equal(uuid, nativeHost);
-    const refreshed = { apps: ++preAcquiredRefreshes >= 2 ? [models[1], models[3], builtIn, gameViewer, mtt] : [models[1], models[3], builtIn, gameViewer] };
+    const refreshed = { apps: ++preAcquiredRefreshes >= 2 ? [models[1], models[3], owned, gameViewer, mtt] : [models[1], models[3], owned, gameViewer] };
     preAcquiredWithPhysical.app.hostListView.appsByHost[uuid] = refreshed;
     return refreshed;
   };
   await preAcquiredWithPhysical.runTo(1500);
   assert.deepEqual(preAcquiredWithPhysical.launches, ["7"]);
   assert.deepEqual(vddActions(preAcquiredWithPhysical), []);
+
+  // A reprobe can report a lost lease after a long outage. Reacquire at
+  // relay size and follow the new monitor ID, even when 1000 is listed first.
+  const reconnectVdd = setup({
+    context: { virtualDisplayReady: true, virtualDisplayActive: true, defaultVirtualDisplay: true,
+      route: { path: "relay" }, usingPublicRelay: true },
+    appCards: [], hostCards: [], apps: [models[1], owned, mtt],
+    onAction: ({ action }) => action === "reprobe_handshake"
+      ? { ok: true, virtualDisplayActive: false } : undefined,
+    launch: app => app._startStreamView({ _firstFrameRendered: true })
+  });
+  reconnectVdd.app._selectedHost = { uuid: nativeHost };
+  await reconnectVdd.runTo(500);
+  reconnectVdd.app.hostListView._refreshApps = async uuid =>
+    reconnectVdd.app.hostListView.appsByHost[uuid] = { apps: [models[1], owned, { ...mtt, id: 9 }] };
+  reconnectVdd.app.state = "app_list";
+  reconnectVdd.app.streamView = null;
+  await reconnectVdd.runTo(3500);
+  assert.deepEqual(vddActions(reconnectVdd), ["vdd_enter:1600x900@60"]);
+  assert.deepEqual(reconnectVdd.launches, ["7", "9"]);
 
   // Transient 502 / DXGI 0x80070005 on backend.launchApp retries once after 600ms.
   const retrySim = setup({ state: "streaming" });
@@ -831,11 +854,15 @@ async function checkVirtualDisplay() {
   assert.equal(mac.button.attributes.get("aria-pressed"), "false");
   assert.equal(mac.elements.get("hl-cap-privacy").attributes.get("aria-pressed"), "true");
 
-  const available = streaming({ existingDisplays: [gameViewer, mtt], discoveredDisplay: null });
+  const available = streaming({ existingDisplays: [owned, gameViewer, mtt], discoveredDisplay: null,
+    context: { route: "relay", usingPublicRelay: true, rawStreamSettings: {
+      resolution: "custom", custom_width: 2560, custom_height: 1600,
+    } } });
   await available.runTo(500);
   void available.button.onclick();
   await available.runTo(1500);
   assert.deepEqual(available.switches, [mtt.id]);
+  assert.deepEqual(vddActions(available), ["vdd_enter:1440x900@60"]);
   assert.equal(available.button.attributes.get("aria-pressed"), "true");
 
   const delayedActivation = deferred();
@@ -1916,7 +1943,8 @@ async function checkFirstFrameAndNotices() {
 }
 
 async function checkSmartNetwork() {
-  function network({ path, custom = false, tunnel = false, usingPublicRelay, stunProxyHijack } = {}) {
+  function network({ path, custom = false, tunnel = false, usingPublicRelay, stunProxyHijack,
+    controllerOs, webgpu = false, performanceMode = "balanced", withVdd = false } = {}) {
     const link = { type: "host", rtt: 0.03, loss: 0, received: 0, lost: 0, path };
     const rates = [];
     const launches = [];
@@ -1939,6 +1967,8 @@ async function checkSmartNetwork() {
       }
     };
     const raw = JSON.parse(defaultContext).rawStreamSettings;
+    raw.performance_mode = performanceMode;
+    if (withVdd) Object.assign(raw, { resolution: "1440p", fps: 120 });
     if (custom) Object.assign(raw, { quality_preset: "custom", bitrate_mbps: 100 });
     const backend = {
       async launchApp(host, id, settings) {
@@ -1948,7 +1978,13 @@ async function checkSmartNetwork() {
       }
     };
     const sim = setup({
-      context: { rawStreamSettings: raw, route: { path }, tunnel, usingPublicRelay, stunProxyHijack },
+      context: {
+        rawStreamSettings: raw, route: { path }, tunnel, usingPublicRelay, stunProxyHijack, controllerOs,
+        virtualDisplayActive: withVdd, preAcquiredVddRelayCapped: withVdd,
+        preAcquiredVddMode: withVdd ? { width: 1600, height: 900, fps: 60 } : null,
+      },
+      appCards: withVdd ? [{ id: "7", name: "VDD by MTT", art: "host" }] : cards,
+      appBindings: { navigator: webgpu ? { gpu: {} } : {} },
       onAction: ({ action }) => action === "tunnel_status" ? { ok: true, route: { path: link.path } } : undefined,
       launch: app => app._relaunchTransport(0)
     });
@@ -1957,11 +1993,15 @@ async function checkSmartNetwork() {
       stream_bitrate: custom ? 100000 : 60000,
       stream_bitrate_auto: false,
       stream_fps: 120,
-      video_enhancement: "on",
+      video_enhancement: performanceMode === "latency" ? "off" : "on",
     };
-    sim.app._createStreamView = () => ({ _firstFrameRendered: true, videoCodec: "h264", webrtc: { pc } });
+    sim.app._createStreamView = result => ({
+      _firstFrameRendered: true, videoCodec: "h264", webrtc: { pc },
+      renderer: sim.window.rendererFor(result, sim.app._lastStreamingSettings, "webrtc"),
+      mediaRenderer: sim.window.rendererFor(result, sim.app._lastStreamingSettings, "webrtc-media"),
+    });
     sim.app._relaunchTransport = async function() {
-      const result = await backend.launchApp("native", "1", this._lastStreamingSettings);
+      const result = await backend.launchApp("native", withVdd ? "7" : "1", this._lastStreamingSettings);
       this._startStreamView(this._createStreamView(result));
     };
     return { ...sim, rates, launches, link, badge: sim.elements.get("hl-cap-status") };
@@ -2011,21 +2051,60 @@ async function checkSmartNetwork() {
   assert.equal(relay.launches.at(-1).stream_fps, 120);
   assert.match(relay.badge.textContent, /直连 · CBR 60M/);
 
-  // Public community relays cap adaptive FPS to 30fps (2x bits/frame + 2:1 60Hz cadence lock)
-  // and surface a one-time hint when a local proxy hijacks EasyTier STUN.
-  const pubRelay = network({ path: "relay", tunnel: true, usingPublicRelay: true, stunProxyHijack: true });
-  pubRelay.app._lastStreamingSettings.stream_resolution = "fixed";
-  pubRelay.app._lastStreamingSettings.stream_height = 1440;
+  const publicLink = { path: "relay", tunnel: true, usingPublicRelay: true, controllerOs: "macos" };
+  const pubRelay = network({ ...publicLink, webgpu: true, performanceMode: "latency", stunProxyHijack: true, withVdd: true });
+  Object.assign(pubRelay.app._lastStreamingSettings, {
+    stream_resolution: "fixed", stream_height: 1440, stream_aspect: "1720:968",
+    stream_fps_max: 240, video_enhancement: "off",
+  });
   await pubRelay.runTo(5000);
-  assert.deepEqual(pubRelay.rates, [5000]);
-  assert.equal(pubRelay.launches.at(-1).stream_fps, 30);
-  assert.equal(pubRelay.launches.at(-1).stream_fps_max, 30);
-  assert.equal(pubRelay.launches.at(-1).stream_height, 1080);
+  assert.deepEqual(pubRelay.rates, [3400]);
+  assert.match(pubRelay.badge.textContent, /中继自适应 3\.4M/);
+  const capped = pubRelay.launches.at(-1);
+  assert.equal(capped.stream_fps, 30);
+  assert.equal(capped.stream_fps_max, 30);
+  assert.equal(capped.stream_height, 900);
+  assert.equal(capped.stream_aspect, "1600:900");
+  assert.equal(capped.stream_fit_box, true);
+  assert.equal(capped.stream_match_display, false);
+  assert.equal(pubRelay.app.streamView.renderer, "on/mwsr-dbq");
+  assert.equal(pubRelay.app.streamView.mediaRenderer, "off/auto");
   assert.match(pubRelay.elements.get("hl-toast").textContent, /easytier-core/);
   pubRelay.link.path = "p2p";
   await pubRelay.runTo(8500);
-  assert.deepEqual(pubRelay.rates, [5000, 60000]);
+  assert.deepEqual(pubRelay.rates, [3400, 60000]);
+  assert.deepEqual(pubRelay.actions.filter(a => a.startsWith("vdd_enter:")), ["vdd_enter:2560x1440@120"]);
   assert.equal(pubRelay.launches.at(-1).stream_fps, 120);
+  assert.equal(pubRelay.launches.at(-1).stream_height, 1440);
+  assert.equal(pubRelay.launches.at(-1).stream_aspect, "1720:968");
+  assert.equal(pubRelay.app.streamView.renderer, "off/auto");
+
+  for (const [mode, w, h, expected] of [
+    ["device", 3024, 1964, "1600:900"], ["auto", 3840, 2160, "1600:900"],
+    ["custom", 2560, 1600, "1440:900"], ["custom", 3440, 1440, "1600:670"],
+    ["custom", 1280, 720, "1280:720"],
+  ]) {
+    const sim = network({ ...publicLink, performanceMode: "latency" });
+    Object.assign(sim.app._lastStreamingSettings, {
+      stream_resolution: mode, stream_height: h, stream_custom_width: w, stream_custom_height: h,
+      stream_aspect: "16:9", stream_match_display: true, stream_allow_upscale: true,
+    });
+    await sim.runTo(18000);
+    assert.deepEqual(sim.rates, [3400]);
+    assert.equal(sim.launches[0].stream_aspect, expected);
+    assert.equal(sim.launches[0].stream_height, Number(expected.split(":")[1]));
+    assert.equal(sim.launches[0].stream_allow_upscale, false);
+    assert.equal(sim.launches[0].video_enhancement, "off");
+    assert.equal(sim.app.streamView.renderer, "off/auto");
+  }
+
+  const privateRelay = network({ ...publicLink, webgpu: true, usingPublicRelay: false });
+  Object.assign(privateRelay.app._lastStreamingSettings, { stream_resolution: "fixed", stream_height: 1440 });
+  await privateRelay.runTo(5000);
+  assert.deepEqual(privateRelay.rates, [8000]);
+  assert.equal(privateRelay.launches[0].stream_height, 1080);
+  assert.equal(privateRelay.launches[0].stream_fps, 60);
+  assert.equal(privateRelay.app.streamView.renderer, "on/auto");
 
   for (const metric of ["loss", "rtt"]) {
     const weakHard = network();
@@ -2050,10 +2129,11 @@ async function checkSmartNetwork() {
     await weak.runTo(25000);
     assert.deepEqual(weak.rates, [60000, 24000, 60000]);
   }
-  const custom = network({ path: "relay", custom: true, tunnel: true });
+  const custom = network({ ...publicLink, custom: true, webgpu: true });
   custom.link.rtt = 0.4;
   await custom.runTo(10000);
   assert.deepEqual(custom.rates, [100000]);
+  assert.equal(custom.app.streamView.renderer, "on/auto");
   assert.equal(custom.launches.at(-1).stream_fps, 120);
   assert.equal(custom.launches.at(-1).video_enhancement, "on");
   assert.match(custom.badge.textContent, /中继 · CBR 100M/);

@@ -958,10 +958,22 @@ fn handshake_url_with_vdd_hint(
     url
 }
 
+const PUBLIC_RELAY_SIZE: (u32, u32) = (1600, 900);
+
+fn public_relay_size(custom: bool, width: u32, height: u32) -> (u32, u32) {
+    let (max_w, max_h) = PUBLIC_RELAY_SIZE;
+    if !custom {
+        return PUBLIC_RELAY_SIZE;
+    }
+    let scale = (max_w as f64 / width as f64).min(max_h as f64 / height as f64).min(1.0);
+    let even = |n: u32| (n as f64 * scale).round() as u32 & !1;
+    (even(width).max(640), even(height).max(480))
+}
+
 fn compute_handshake_vdd_hint(
     app: &AppHandle,
     cfg: &crate::host::PersistedConfig,
-    prefer_relay_1080p: bool,
+    public_relay: bool,
 ) -> VddHint {
     let s = &cfg.stream_settings;
     let primary = app.primary_monitor().ok().flatten();
@@ -983,11 +995,9 @@ fn compute_handshake_vdd_hint(
         }
     };
     let mut fps = if s.fps == 0 { 60 } else { s.fps.clamp(30, 240) };
-    if prefer_relay_1080p {
-        if height > 1080 {
-            width = ((width as f64 * 1080.0 / height as f64).round() as u32).max(640) & !1;
-            height = 1080;
-        }
+    if public_relay {
+        (width, height) = public_relay_size(s.resolution == "custom", width, height);
+        // Capture every other refresh of a 60 Hz desktop for the 30 fps stream.
         fps = fps.min(60);
     } else if s.performance_mode == "latency"
         && !matches!(s.resolution.as_str(), "1080p" | "1440p" | "2160p" | "custom")
@@ -1000,7 +1010,7 @@ fn compute_handshake_vdd_hint(
     }
     let scale = if crate::protocol::is_valid_remote_dpi_scale(s.remote_dpi_scale) && s.remote_dpi_scale > 0 {
         s.remote_dpi_scale
-    } else if prefer_relay_1080p && width < 2400 {
+    } else if public_relay {
         100
     } else if dpr >= 1.75 {
         200
@@ -1356,10 +1366,10 @@ pub async fn connect_to_remote(
                     .any(|def| lower == *def)
                     || lower == "udp://easytier.weiai.org.cn:11010"
             });
-        let prefer_relay_1080p = !lan_direct
+        let cap_public_relay_vdd = !lan_direct
             && using_public_relay
             && cfg.stream_settings.quality_preset != "custom";
-        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg, prefer_relay_1080p));
+        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg, cap_public_relay_vdd));
         let hs = wait_for_remote_handshake_with_hint(
             session_state, device_id, generation, fwd_hs, passcode, &session_id, vdd_hint, &mut cancel_rx,
         ).await?;
@@ -1436,7 +1446,7 @@ pub async fn connect_to_remote(
                 "virtualDisplayReady": hs.virtual_display_ready,
                 "virtualDisplayActive": hs.virtual_display_active,
                 "preAcquiredVddMode": pre_acquired_vdd_mode,
-                "preAcquiredVddRelayCapped": hs.virtual_display_active && prefer_relay_1080p,
+                "preAcquiredVddRelayCapped": hs.virtual_display_active && cap_public_relay_vdd,
                 "defaultVirtualDisplay": cfg.default_virtual_display || hs.default_virtual_display,
                 "inputPermissionOk": hs.input_permission_ok,
                 "screenLocked": hs.screen_locked,
@@ -1686,6 +1696,7 @@ fn windows_virtual_display(name: &str) -> bool {
 }
 
 fn build_direct_stream_init_js(hl_ctx_json: &str, mut stream_settings: Value) -> String {
+    stream_settings["publicRelaySize"] = json!(PUBLIC_RELAY_SIZE);
     stream_settings["maxPng"] = json!(MAX_CLIPBOARD_IMAGE_BYTES);
     stream_settings["maxUpload"] = json!(crate::transfer::MAX_UPLOAD_BYTES);
     let stream_settings_json = &stream_settings.to_string();
@@ -3262,6 +3273,15 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 "        settings.hdr_enabled = cap.ok && !this._nativeHdrDeclined;",
                 "        settings.hdr_enabled = (window.__HOMELOOK_PROXY__ ? settings.hdr_enabled === true && !settings.chroma_444_enabled : true) && cap.ok && !this._nativeHdrDeclined;",
             )
+            // Release builds resolve saved enhancer choices to 'auto'. Apply the
+            // public relay override only to its own view and keep MediaTrack off.
+            .replace(
+                "const videoEnhancementAlgo = launchEnhancerAlgo(",
+                r#"const hlRelayEnhance = internalTransport !== 'webrtc-media'
+            && window.__HOMELOOK_RELAY_ENHANCE__?.(result) === true;
+        if (hlRelayEnhance) videoEnhancement = 'on';
+        const videoEnhancementAlgo = hlRelayEnhance ? 'mwsr-dbq' : launchEnhancerAlgo("#,
+            )
             .replace(
                 "MoonlightApp.init();",
                 r#"window.__HOMELOOK_APP__ = typeof MoonlightApp !== 'undefined' ? MoonlightApp : undefined;
@@ -3764,6 +3784,14 @@ mod tests {
     }
 
     #[test]
+    fn public_relay_vdd_fits_custom_modes_without_upscaling() {
+        assert_eq!(public_relay_size(false, 3024, 1964), (1600, 900));
+        assert_eq!(public_relay_size(true, 2560, 1600), (1440, 900));
+        assert_eq!(public_relay_size(true, 3440, 1440), (1600, 670));
+        assert_eq!(public_relay_size(true, 1280, 720), (1280, 720));
+    }
+
+    #[test]
     fn display_launch_and_transport_recovery() {
         let context = json!({
             "origin": "http://localhost:49200", "hostName": "Test host", "safePin": "123456",
@@ -3771,7 +3799,17 @@ mod tests {
         });
         let init = build_direct_stream_init_js(&context.to_string(), json!({}));
         let init = serde_json::to_string(&init).unwrap();
-        let app_script = rewrite_moonlight_asset("/js/app.js", b"MoonlightApp.init();").unwrap();
+        // Like the release renderer, use the original settings (not the POST
+        // body) and resolve saved algorithms to auto before creating the view.
+        let app_script = rewrite_moonlight_asset("/js/app.js", br#"
+window.rendererFor = (result, streamingSettings, internalTransport) => {
+    let videoEnhancement = streamingSettings.video_enhancement === 'on' ? 'on' : 'off';
+    if (internalTransport === 'webrtc-media') videoEnhancement = 'off';
+    const launchEnhancerAlgo = () => 'auto';
+    const videoEnhancementAlgo = launchEnhancerAlgo(streamingSettings.video_enhancement_algo, false);
+    return [videoEnhancement, videoEnhancementAlgo].join('/');
+};
+MoonlightApp.init();"#).unwrap();
         let app_script = serde_json::to_string(std::str::from_utf8(&app_script).unwrap()).unwrap();
         let custom_cbr_settings = crate::host::StreamSettings {
             quality_preset: "custom".into(),
@@ -4504,6 +4542,9 @@ const vm = require('node:vm');
             let rewritten = rewrite_moonlight_asset(web_path, &raw)
                 .unwrap_or_else(|| panic!("{web_path} was not rewritten by rewrite_moonlight_asset"));
             let code = String::from_utf8(rewritten).unwrap();
+            if web_path == "/js/app.js" {
+                assert!(code.contains("window.__HOMELOOK_RELAY_ENHANCE__?.(result)"));
+            }
             if web_path == "/js/ui/StreamView.js" {
                 assert!(
                     !code.contains("IS_WEBKIT"),

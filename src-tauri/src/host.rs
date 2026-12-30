@@ -1878,21 +1878,16 @@ pub fn prepare_moonlightweb_config(mw_cfg: &Path, stream_settings: &StreamSettin
 }
 
 fn build_moonlight_native_tuning(performance_mode: &str) -> &'static str {
-    // Tune NVENC motion clarity (full 2-pass rate control, spatial/temporal AQ, 3-4 frame VBV
-    // bit reservoir) plus kernel-level SCTP burst cap, relaxed retransmit cutback (2.0%),
-    // non-sticky overflow ceiling (ovfgood=0), 10/20ms Opus framing, and pregate skipping.
-    // Deliberately omit `pace=` because software chunk pacing stalls FrameSender at low relay
-    // bitrates and triggers gatedDelta IDR storms on DPB=1 decoders.
+    // Keep the 20 ms Opus cadence on Windows, including latency mode. Hold the
+    // encoder briefly when the SCTP queue fills instead of dropping references.
+    // Software pacing stalls FrameSender at low relay bitrates, so omit pace=.
     if cfg!(windows) {
         match performance_mode {
             "quality" => {
-                "preset=5,multipass=full,aq=1,taq=1,vbv=4,nvminqp=15,sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
-            }
-            "latency" => {
-                "preset=3,multipass=full,aq=1,taq=1,vbv=3,sctpburst=10,retrcut=20,ovfgood=0,audioframe=10,pregate=1"
+                "preset=6,multipass=full,aq=1,taq=1,vbv=4,nvminqp=15,sctpburst=10,sctpbuf=256,linkhold=35,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
             }
             _ => {
-                "preset=4,multipass=full,aq=1,taq=1,vbv=3,sctpburst=10,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
+                "preset=5,multipass=full,aq=1,taq=1,vbv=3,sctpburst=10,sctpbuf=256,linkhold=35,retrcut=20,ovfgood=0,audioframe=20,pregate=1"
             }
         }
     } else {
@@ -7183,6 +7178,19 @@ mod tests {
             assert!(tuning.contains("vbv=3"));
         } else {
             assert!(!tuning.contains("audioframe="));
+        }
+    }
+
+    #[test]
+    fn windows_tuning_uses_longer_audio_frames_and_guards_the_send_queue() {
+        for (mode, preset) in [("latency", "preset=5"), ("balanced", "preset=5"), ("quality", "preset=6")] {
+            let tuning = build_moonlight_native_tuning(mode);
+            let options = tuning.split(',').collect::<Vec<_>>();
+            for item in [preset, "audioframe=20", "sctpbuf=256", "linkhold=35"] {
+                assert_eq!(options.contains(&item), cfg!(windows), "{mode}: {item}");
+            }
+            assert!(!tuning.contains("audioframe=10"));
+            assert!(!tuning.contains("pace="));
         }
     }
 

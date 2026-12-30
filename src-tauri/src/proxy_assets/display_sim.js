@@ -1944,7 +1944,8 @@ async function checkFirstFrameAndNotices() {
 
 async function checkSmartNetwork() {
   function network({ path, custom = false, tunnel = false, usingPublicRelay, stunProxyHijack,
-    controllerOs, webgpu = false, performanceMode = "balanced", withVdd = false } = {}) {
+    controllerOs, remoteOs, webgpu = false, webgl = false, lanDirect,
+    performanceMode = "balanced", withVdd = false } = {}) {
     const link = { type: "host", rtt: 0.03, loss: 0, received: 0, lost: 0, path };
     const rates = [];
     const launches = [];
@@ -1979,12 +1980,13 @@ async function checkSmartNetwork() {
     };
     const sim = setup({
       context: {
-        rawStreamSettings: raw, route: { path }, tunnel, usingPublicRelay, stunProxyHijack, controllerOs,
+        rawStreamSettings: raw, route: { path }, tunnel, usingPublicRelay, stunProxyHijack,
+        controllerOs, remoteOs, lanDirect,
         virtualDisplayActive: withVdd, preAcquiredVddRelayCapped: withVdd,
         preAcquiredVddMode: withVdd ? { width: 1600, height: 900, fps: 60 } : null,
       },
       appCards: withVdd ? [{ id: "7", name: "VDD by MTT", art: "host" }] : cards,
-      appBindings: { navigator: webgpu ? { gpu: {} } : {} },
+      appBindings: { navigator: webgpu ? { gpu: {} } : {}, WebGL2RenderingContext: webgl ? class {} : undefined },
       onAction: ({ action }) => action === "tunnel_status" ? { ok: true, route: { path: link.path } } : undefined,
       launch: app => app._relaunchTransport(0)
     });
@@ -1995,14 +1997,15 @@ async function checkSmartNetwork() {
       stream_fps: 120,
       video_enhancement: performanceMode === "latency" ? "off" : "on",
     };
-    sim.app._createStreamView = result => ({
+    sim.app._createStreamView = (result, host, settings) => ({
       _firstFrameRendered: true, videoCodec: "h264", webrtc: { pc },
-      renderer: sim.window.rendererFor(result, sim.app._lastStreamingSettings, "webrtc"),
-      mediaRenderer: sim.window.rendererFor(result, sim.app._lastStreamingSettings, "webrtc-media"),
+      renderer: sim.window.rendererFor(result, settings, "webrtc"),
+      mediaRenderer: sim.window.rendererFor(result, settings, "webrtc-media"),
+      viewSettings: settings, fpsCapped: sim.window.__HOMELOOK_VIEW_FPS_CAPPED__(result),
     });
     sim.app._relaunchTransport = async function() {
       const result = await backend.launchApp("native", withVdd ? "7" : "1", this._lastStreamingSettings);
-      this._startStreamView(this._createStreamView(result));
+      this._startStreamView(this._createStreamView(result, {}, this._lastStreamingSettings));
     };
     return { ...sim, rates, launches, link, badge: sim.elements.get("hl-cap-status") };
   }
@@ -2138,8 +2141,111 @@ async function checkSmartNetwork() {
   assert.equal(custom.launches.at(-1).video_enhancement, "on");
   assert.match(custom.badge.textContent, /中继 · CBR 100M/);
 
-  // Windows controlling a Mac. A manual stream is left alone unless startup
-  // fails. Retry the very same display once and restore the manual rate on P2P.
+  const winMac = { ...publicLink, controllerOs: "windows", remoteOs: "macos",
+    webgpu: true, performanceMode: "latency" };
+  for (const [mode, width, height, aspect] of [
+    ["device", 1500, 900, "1920:1080"], ["auto", 3840, 2160, "1920:1080"],
+    ["fixed", 1280, 720, "1920:1080"], ["custom", 1500, 900, "1920:1152"],
+    ["custom", 2560, 1600, "1920:1200"],
+  ]) {
+    const sim = network(winMac);
+    Object.assign(sim.app._lastStreamingSettings, {
+      stream_resolution: mode, stream_custom_width: width, stream_custom_height: height,
+      stream_height: height, stream_aspect: "1500:900", stream_fps_max: 240,
+    });
+    await sim.runTo(2500);
+    const req = sim.launches[0], view = sim.app.streamView;
+    assert.equal(req.stream_aspect, aspect);
+    assert.ok(req.stream_height >= 1080 && req.stream_custom_width >= 1920);
+    assert.equal(req.stream_allow_upscale, false);
+    assert.equal(req.stream_fit_box, false);
+    assert.equal(req.stream_fps_max, 30);
+    assert.equal(view.viewSettings.stream_height, req.stream_height);
+    assert.equal(view.viewSettings.stream_fps, 30);
+    assert.equal(view.viewSettings.tearing_enabled, false);
+    assert.equal(view.fpsCapped, true);
+    assert.equal(view.renderer, "on/mwsr-q");
+    assert.equal(view.mediaRenderer, "off/auto");
+    assert.equal(sim.app._lastStreamingSettings.stream_height, height);
+    assert.equal(sim.app._lastStreamingSettings.video_enhancement, "off");
+  }
+
+  const toggle = network(winMac);
+  await toggle.runTo(1000);
+  toggle.elements.get("hl-cap-host").onclick();
+  const enhance = toggle.elements.get("hl-sp-enhance");
+  assert.equal(enhance.checked, true);
+  enhance.checked = false;
+  enhance.onchange();
+  await toggle.elements.get("hl-sp-apply").onclick();
+  await toggle.runTo(2000);
+  assert.equal(toggle.app.streamView.renderer, "off/auto");
+  assert.ok(!toggle.actions.includes("save_stream_settings"));
+  toggle.elements.get("hl-cap-host").onclick();
+  enhance.checked = true;
+  enhance.onchange();
+  assert.equal(toggle.elements.get("hl-sp-perf").value, "latency");
+  await toggle.elements.get("hl-sp-apply").onclick();
+  await toggle.runTo(3000);
+  assert.equal(toggle.app.streamView.renderer, "on/mwsr-q");
+  assert.ok(!toggle.actions.includes("save_stream_settings"));
+
+  // No WebGPU: use the WebGL2 quality pass when supported, else keep playback.
+  for (const webgl of [true, false]) {
+    const sim = network({ ...winMac, webgpu: false, webgl });
+    await sim.runTo(1000);
+    assert.equal(sim.app.streamView.renderer, webgl ? "on/gl-mwsr-q" : "off/auto");
+  }
+  const hd = network({ ...winMac, path: "p2p", custom: true });
+  Object.assign(hd.app._lastStreamingSettings, { stream_resolution: "fixed", stream_height: 2160 });
+  await hd.runTo(1000);
+  assert.deepEqual(hd.rates, [100000]);
+  assert.equal(hd.app.streamView.viewSettings.stream_height, 2160);
+  assert.equal(hd.app.streamView.fpsCapped, false);
+  assert.equal(hd.app.streamView.renderer, "on/mwsr-q");
+
+  // A public tunnel without its first route report must not launch at 120M.
+  const early = network({ ...winMac, path: undefined, lanDirect: false, custom: true });
+  await early.runTo(1000);
+  assert.deepEqual(early.rates, [3400]);
+  const lan = network({ ...winMac, path: undefined, lanDirect: true, custom: true });
+  await lan.runTo(1000);
+  assert.deepEqual(lan.rates, [100000]);
+
+  // Reproduce the DataChannel counters in the overlay (no RTP packet loss).
+  // One spike, idle time and a decoder rate limit must not trigger a restart.
+  const scrolling = network(winMac);
+  await scrolling.runTo(700);
+  const sv = scrolling.app.streamView, caps = [];
+  Object.assign(sv, { _nativeHost: true, _lastFrameId: 0, stats: { networkLost: 0 },
+    _sendToHost(msg) { if (msg.type === "clientfpscap") caps.push(msg.fps); } });
+  let t = 700;
+  const sampleFrames = async (count, lost) => {
+    sv._lastFrameId += count;
+    sv.stats.networkLost += lost;
+    await scrolling.runTo(t += 2000);
+  };
+  await sampleFrames(60, 0);
+  await sampleFrames(60, 3);
+  await sampleFrames(3, 1);
+  await sampleFrames(60, 3);
+  assert.deepEqual(caps, []);
+  await sampleFrames(60, 3);
+  assert.deepEqual(caps, [20]);
+  for (let i = 0; i < 4; i++) await sampleFrames(40, 0);
+  assert.deepEqual(caps, [20]);
+  await sampleFrames(40, 0);
+  assert.deepEqual(caps, [20, 0]);
+  sv._decodeRateCap = 15;
+  await sampleFrames(30, 3);
+  await sampleFrames(30, 3);
+  assert.deepEqual(caps, [20, 0]);
+  assert.deepEqual(scrolling.rates, [3400]);
+  assert.equal(scrolling.app.streamView, sv);
+  assert.equal(sv.viewSettings.stream_height, 1080);
+
+  // Keep the high-rate profile for direct connections and the same virtual
+  // desktop at full HD during the one public-relay startup retry.
   function manualStart({ path = "relay", error, neverRender = false, ownedVdd = false } = {}) {
     const sent = [];
     const link = { path };
@@ -2158,6 +2264,7 @@ async function checkSmartNetwork() {
       context: {
         controllerOs: "windows", remoteOs: "macos", route: { path }, tunnel: true,
         usingPublicRelay: true, virtualDisplayActive: ownedVdd, defaultPrivacyMode: true,
+        preAcquiredVddMode: ownedVdd ? { width: 1500, height: 900, fps: 60, scale: 100 } : null,
         rawStreamSettings: { quality_preset: "custom", bitrate_mbps: 120, resolution: "2160p",
           fps: 240, performance_mode: "latency" },
       },
@@ -2176,20 +2283,22 @@ async function checkSmartNetwork() {
   const recovered = manualStart({ ownedVdd: true });
   await recovered.runTo(33000);
   assert.deepEqual(recovered.sent.map(s => [s.id, s.stream_bitrate, s.stream_height, s.stream_fps]),
-    [["7", 120000, 2160, 120], ["7", 3400, 900, 30]]);
+    [["7", 3400, 1080, 30], ["7", 3400, 1080, 20]]);
   assert.equal(recovered.settings.stream_bitrate, 120000);
   assert.equal(recovered.settings.stream_height, 2160);
   assert.ok(recovered.hidden());
   assert.ok(!recovered.actions.includes("vdd_exit"));
+  assert.deepEqual(recovered.actions.filter(s => s.startsWith("vdd_enter:")), ["vdd_enter:1920x1080@60s150"]);
   assert.ok(!recovered.requests.some(r => r.action === "set_privacy_curtain" && !r.enabled));
   recovered.link.path = "p2p";
   await recovered.runTo(43000);
-  assert.deepEqual(recovered.sent.map(s => s.stream_bitrate), [120000, 3400, 120000]);
+  assert.deepEqual(recovered.sent.map(s => s.stream_bitrate), [3400, 3400, 120000]);
   assert.equal(recovered.sent.at(-1).stream_height, 2160);
+  assert.ok(recovered.actions.includes("vdd_enter:3840x2160@120s200"));
 
   const exhausted = manualStart({ neverRender: true });
   await exhausted.runTo(95000);
-  assert.deepEqual(exhausted.sent.map(s => s.stream_bitrate), [120000, 3400]);
+  assert.deepEqual(exhausted.sent.map(s => s.stream_bitrate), [3400, 3400]);
   assert.match(exhausted.elements.get("hl-veil-sub").textContent, /3\.4 Mbps/);
   const captureFailed = manualStart({ error: {
     statusCode: 503, responseBody: { code: "video_capture_failed" }, message: "private device detail",

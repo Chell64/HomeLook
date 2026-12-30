@@ -44,6 +44,11 @@
   }
   let inputPrefs = controllerInputs(readStored(inputKey));
   const isRemoteMac = ctx.remoteOs === "macos";
+  const windowsToMac = isRemoteMac && ctx.controllerOs === "windows";
+  globalThis.__HOMELOOK_MAC_DESKTOP__ = windowsToMac;
+  const desktopEnhancer = windowsToMac && (globalThis.navigator?.gpu ? "mwsr-q"
+    : typeof globalThis.WebGL2RenderingContext === "function" ? "gl-mwsr-q" : null);
+  let desktopEnhanceEnabled = Boolean(desktopEnhancer);
   const MAC_MAX_STREAM_FPS = 120;
   const publicRelay = ctx.usingPublicRelay === true;
   const RELAY_MAX_STREAM_FPS = publicRelay ? 30 : 60;
@@ -59,6 +64,26 @@
       width: Math.max(640, Math.round(width * scale) & ~1),
       height: Math.max(480, Math.round(height * scale) & ~1),
     };
+  }
+  // Match mac_desktop_size in the handshake. The virtual display and encoder
+  // must both be large enough; enlarging an already encoded 900p frame loses text.
+  function macDesktopSize(width, height, relay, custom, dpi = 0) {
+    // macOS renders at twice the logical size. Above 200% zoom enlarge
+    // the backing desktop, not the encoded stream, to keep full HD.
+    const [minW, minH] = ctx.macDesktopMin.map(n => (n * Math.max(200, dpi) / 200 + 1) & ~1);
+    if (relay && !custom) return { width: minW, height: minH };
+    const scale = Math.max(relay ? 0 : 1, minW / width, minH / height);
+    const even = n => (Math.round(n * scale) + 1) & ~1;
+    return { width: Math.min(4096, even(width)), height: Math.min(2560, even(height)) };
+  }
+  function setLaunchSize(settings, { width, height }, fitBox = true) {
+    // launchApp already resolved the device size, so replace its derived fields too.
+    Object.assign(settings, {
+      stream_resolution: "custom", stream_custom_width: width, stream_custom_height: height,
+      stream_height: height, stream_aspect: width + ":" + height, stream_fit_box: fitBox,
+      stream_match_display: false, stream_allow_upscale: false,
+      stream_fallback_width: 0, stream_fallback_height: 0,
+    });
   }
   const CONGESTED_ADAPTIVE_BITRATE_KBPS = 24000;
   const usesInprocessVdd = false;
@@ -179,7 +204,9 @@
   } catch (_) {}
   const launchRates = new WeakMap();
   // A standby view may be created after the route has already changed.
-  window.__HOMELOOK_RELAY_ENHANCE__ = result => launchRates.get(result)?.relayEnhance === true;
+  const viewOptions = new WeakMap();
+  window.__HOMELOOK_VIEW_ENHANCER__ = result => viewOptions.get(result)?.enhancer;
+  window.__HOMELOOK_VIEW_FPS_CAPPED__ = result => viewOptions.get(result)?.capped === true;
   const micRequestedViews = new WeakSet();
   const micRefusedReasons = new WeakMap();
   const viewAttempts = new WeakMap();
@@ -188,7 +215,7 @@
   let launchEpoch = 0;
   let prepareLaunch = settings => ({ settings, adaptive: false });
   let launchFailure = null;
-  let retryCustomRelay = false;
+  let retryRelayStart = false;
   let useRelayFallback = false;
 
   function postWindowAction(action, fields = {}, keepalive = false) {
@@ -329,7 +356,7 @@
       const prepared = prepareLaunch(settings, id);
       settings = prepared.settings;
       launchFailure = null;
-      retryCustomRelay = prepared.retryCustomRelay;
+      retryRelayStart = prepared.retryRelayStart;
       const start = async options => {
         if (closingSent || epoch !== launchEpoch) throw new Error("串流启动已取消");
         let result;
@@ -354,11 +381,21 @@
               micRefusedReasons.set(result, String(result.mic_why));
             }
           }
+          // Keep the stats card's "host limit" comparison tied to the actual
+          // request instead of comparing a capped stream to a saved 4K profile.
+          viewOptions.set(result, {
+            enhancer: prepared.enhancer,
+            capped: prepared.capped,
+            media: windowsToMac ? {
+              stream_height: options.stream_height, stream_aspect: options.stream_aspect,
+              stream_fit_box: options.stream_fit_box, stream_match_display: options.stream_match_display,
+              stream_allow_upscale: options.stream_allow_upscale, stream_fps: options.stream_fps,
+              video_enhancement: options.video_enhancement,
+              tearing_enabled: options.tearing_enabled, tearing_default_v2: options.tearing_default_v2,
+            } : null,
+          });
           if (options.stream_bitrate > 0) {
-            launchRates.set(result, {
-              requested, effective: options.stream_bitrate, adaptive: prepared.adaptive,
-              relayEnhance: prepared.relayEnhance,
-            });
+            launchRates.set(result, { requested, effective: options.stream_bitrate, adaptive: prepared.adaptive });
           }
         }
         return result;
@@ -636,7 +673,7 @@
           <div class="hl-sp-toggles">
             <label><input id="hl-sp-chroma" type="checkbox">4:4:4</label>
             <label><input id="hl-sp-hdr" type="checkbox">HDR</label>
-            <label><input id="hl-sp-enhance" type="checkbox">锐化增强</label>
+            <label><input id="hl-sp-enhance" type="checkbox">${desktopEnhancer ? "GPU 超分" : "锐化增强"}</label>
             <label><input id="hl-sp-mute" type="checkbox">被控端静音</label>
             <label><input id="hl-sp-mic" type="checkbox"><span id="hl-mic-state">麦克风透传</span></label>
             <label><input id="hl-sp-gamepad" type="checkbox">手柄透传</label>
@@ -879,6 +916,7 @@
     let vddTransition = null;
     let vddCleanup = null;
     let vddListRefreshing = false;
+    let macVddChecked = false, macVddResizing = false;
     let nextVddListRefresh = 0;
     const guardedApps = new WeakSet();
     const scaledViews = new WeakSet();
@@ -927,7 +965,7 @@
         if (fields.performance_mode.value === "latency") {
           fields.chroma_444.checked = false;
           fields.hdr.checked = false;
-          fields.video_enhancement.checked = false;
+          if (!desktopEnhancer) fields.video_enhancement.checked = false;
         }
       };
     }
@@ -950,7 +988,7 @@
       }
     };
     fields.video_enhancement.onchange = () => {
-      if (fields.video_enhancement.checked && fields.performance_mode?.value === "latency") {
+      if (!desktopEnhancer && fields.video_enhancement.checked && fields.performance_mode?.value === "latency") {
         fields.performance_mode.value = "balanced";
       }
     };
@@ -1015,19 +1053,25 @@
       if (icePath) return icePath;
       if (/relay|turn/.test(path)) return "relay";
       if (/^(direct|lan|p2p)$/.test(path)) return "direct";
+      // Start conservatively until EasyTier reports the path. Never guess a
+      // public route for a LAN connection or a user-operated relay.
+      if (windowsToMac && publicRelay && ctx.tunnel && ctx.lanDirect === false) return "relay";
       return null;
     }
     function adaptiveBitrate(settings) {
-      // Respect manual CBR unless this window already failed to get a first
-      // frame on a public relay. A direct relaunch still uses the original CBR.
+      // On the public relay a saved 120 Mbps Windows profile can stall before
+      // the first Mac frame. Keep that value as the ceiling for a direct route.
       return settings?.stream_bitrate_auto !== true
-        && ((settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom"
+        && ((windowsToMac && publicRelay)
+            || (settings?.quality_preset ?? draftStreamSettings.quality_preset) !== "custom"
             || (useRelayFallback && connectionPath() === "relay"));
     }
     function limitedRate(kbps, adaptive) {
       if (!adaptive) return kbps;
       if (connectionPath() === "relay") return Math.min(kbps, RELAY_ADAPTIVE_BITRATE_KBPS);
-      if (congested) return Math.min(kbps, CONGESTED_ADAPTIVE_BITRATE_KBPS);
+      if (congested && draftStreamSettings.quality_preset !== "custom") {
+        return Math.min(kbps, CONGESTED_ADAPTIVE_BITRATE_KBPS);
+      }
       return kbps;
     }
     // Clamp only the outgoing request. Moonlight's settings and saved CBR remain the user's ceiling.
@@ -1081,32 +1125,51 @@
       const onRelay = connectionPath() === "relay";
       syncPerfModeGlobals(draftStreamSettings, onRelay);
       const adaptive = adaptiveBitrate(settings);
-      const relayEnhance = adaptive && onRelay && publicRelay
-        && ctx.controllerOs === "macos" && Boolean(globalThis.navigator?.gpu);
-      if (relayEnhance) {
-        // Override latency mode for this launch only, never the saved settings.
+      let enhancer = null;
+      if (desktopEnhanceEnabled) {
+        enhancer = desktopEnhancer;
+      } else if (adaptive && onRelay && publicRelay && ctx.controllerOs === "macos" && globalThis.navigator?.gpu) {
+        enhancer = "mwsr-dbq";
+      }
+      if (enhancer) {
         settings.video_enhancement = "on";
-        settings.video_enhancement_algo = "mwsr-dbq";
+        settings.video_enhancement_algo = enhancer;
+      } else if (windowsToMac && desktopEnhancer) {
+        settings.video_enhancement = "off";
       } else if (settings.video_enhancement === "on" && globalThis.navigator?.gpu
           && (!settings.video_enhancement_algo || settings.video_enhancement_algo === "auto")) {
         settings.video_enhancement_algo = "mwsr-dbq";
       }
-      if (adaptive && onRelay) {
-        settings.stream_fps = Math.min(Number(settings.stream_fps) || RELAY_MAX_STREAM_FPS, RELAY_MAX_STREAM_FPS);
-        settings.stream_fps_max = Math.min(Number(settings.stream_fps_max) || settings.stream_fps, RELAY_MAX_STREAM_FPS);
+      const capRelay = adaptive && onRelay;
+      if (capRelay) {
+        if (windowsToMac) {
+          settings.tearing_enabled = false;
+          settings.tearing_default_v2 = true;
+        }
+        const fpsLimit = windowsToMac && publicRelay && useRelayFallback ? 20 : RELAY_MAX_STREAM_FPS;
+        settings.stream_fps = Math.min(Number(settings.stream_fps) || fpsLimit, fpsLimit);
+        settings.stream_fps_max = Math.min(Number(settings.stream_fps_max) || settings.stream_fps, fpsLimit);
+      }
+      const custom = settings.stream_resolution === "custom";
+      const width = clampCustomWidth(settings.stream_custom_width);
+      const height = clampCustomHeight(settings.stream_custom_height);
+      if (windowsToMac) {
+        const [minW, minH] = ctx.macDesktopMin;
+        const h = Number(settings.stream_height) || 0;
+        const aspect = String(settings.stream_aspect || "").split(":").map(Number);
+        const narrow = aspect[1] > 0 && h * aspect[0] / aspect[1] < minW;
+        if (capRelay || h < minH || narrow || (custom && (width < minW || height < minH))) {
+          // For non-custom desktops, ask the native host to preserve height
+          // instead of fitting an ultrawide screen into a short 16:9 box.
+          const size = custom ? macDesktopSize(width, height, capRelay, true)
+            : { width: minW, height: minH };
+          setLaunchSize(settings, size, false);
+        }
+      } else if (capRelay) {
         if (publicRelay) {
-          const custom = settings.stream_resolution === "custom";
-          const { width, height } = publicRelaySize(custom,
-            clampCustomWidth(settings.stream_custom_width), clampCustomHeight(settings.stream_custom_height));
-          // MoonlightWeb resolves size before launchApp. Supply the actual fit
-          // box as well as the custom fields, replacing stale device hints.
-          if (!Number(settings.stream_height) || Number(settings.stream_height) >= height || custom) {
-            Object.assign(settings, {
-              stream_resolution: "custom", stream_custom_width: width, stream_custom_height: height,
-              stream_height: height, stream_aspect: width + ":" + height, stream_fit_box: true,
-              stream_match_display: false, stream_allow_upscale: false,
-              stream_fallback_width: 0, stream_fallback_height: 0,
-            });
+          const size = publicRelaySize(custom, width, height);
+          if (!Number(settings.stream_height) || Number(settings.stream_height) >= size.height || custom) {
+            setLaunchSize(settings, size);
           }
         } else if (settings.stream_resolution === "device"
             || settings.stream_resolution === "auto"
@@ -1126,9 +1189,10 @@
         settings = { ...settings, stream_bitrate: rate, stream_bitrate_auto: false };
       }
       return {
-        settings, adaptive, relayEnhance,
-        retryCustomRelay: publicRelay && onRelay && !adaptive && settings.stream_bitrate_auto !== true
-          && Number(settings.stream_bitrate) > RELAY_ADAPTIVE_BITRATE_KBPS,
+        settings, adaptive, enhancer, capped: windowsToMac && capRelay,
+        retryRelayStart: publicRelay && onRelay && settings.stream_bitrate_auto !== true
+          && (windowsToMac ? settings.stream_fps > 20
+            : !adaptive && Number(settings.stream_bitrate) > RELAY_ADAPTIVE_BITRATE_KBPS),
       };
     };
     function configuredRate() {
@@ -1208,6 +1272,40 @@
       if (badSamples >= 3) congested = true;
       if (goodSamples >= 5) congested = false;
     }
+    function adjustMacRelayFps(view, sample) {
+      // DataChannel video has no inbound-rtp packet loss counters. Use the
+      // same frame-ID gaps as MoonlightWeb's stats overlay, per sample rather
+      // than over the whole session. Idle desktops must not trigger a change.
+      if (!windowsToMac || !publicRelay || !view._nativeHost || typeof view._sendToHost !== "function") return;
+      const onRelay = connectionPath() === "relay";
+      const id = view._lastFrameId, lost = view.stats?.networkLost;
+      const previous = sample.frames;
+      sample.frames = Number.isFinite(id) && id >= 0 && Number.isFinite(lost) ? { id, lost } : null;
+      if (!onRelay || view._decodeRateCap > 0) {
+        // A decoder limit owns this control until it clears.
+        if (sample.fpsReduced && !(view._decodeRateCap > 0)) view._sendToHost({ type: "clientfpscap", fps: 0 });
+        sample.fpsReduced = false;
+        sample.lossStreak = sample.cleanStreak = 0;
+        return;
+      }
+      if (!sample.frames || !previous || id - previous.id < 20 || lost < previous.lost) {
+        sample.lossStreak = sample.cleanStreak = 0;
+        return;
+      }
+      const loss = (lost - previous.lost) / (id - previous.id);
+      sample.lossStreak = loss >= 0.03 ? (sample.lossStreak || 0) + 1 : 0;
+      sample.cleanStreak = loss <= 0.01 ? (sample.cleanStreak || 0) + 1 : 0;
+      // 30 -> 20 stays on the 60 Hz grid and gives each encoded frame 50%
+      // more of the same bitrate budget. Release slowly, without reconnecting.
+      if (!sample.fpsReduced && sample.lossStreak >= 2 && !useRelayFallback
+          && !(view._streamFps > 0 && view._streamFps <= 20)) {
+        view._sendToHost({ type: "clientfpscap", fps: 20 });
+        sample.fpsReduced = true;
+      } else if (sample.fpsReduced && sample.cleanStreak >= 5) {
+        view._sendToHost({ type: "clientfpscap", fps: 0 });
+        sample.fpsReduced = false;
+      }
+    }
     async function sampleNetwork(app, view, now) {
       const pc = view.webrtc?.pc ?? view.pc;
       if (view !== sampleView || mediaStats?.pc !== pc) {
@@ -1241,6 +1339,7 @@
           if (!current()) return;
           if (report) media = readMediaStats(report, sample);
         }
+        adjustMacRelayFps(view, sample);
         observeQuality(Number.isFinite(media?.rtt) ? media.rtt : tunnelStats?.rtt, media?.loss ?? tunnelStats?.loss);
         refreshStreamStatusBadge(app);
         const { requested, effective, adaptive } = streamRate(app);
@@ -1623,6 +1722,7 @@
         if (toggleFields.includes(key)) field.checked = Boolean(draftStreamSettings[key]);
         else field.value = String(draftStreamSettings[key] ?? "");
       }
+      if (desktopEnhancer) fields.video_enhancement.checked = desktopEnhanceEnabled;
       fields.scale_mode.value = displayScale;
       if (fields.scale_percent) fields.scale_percent.value = String(displayScalePercent);
       refreshConditionalFields();
@@ -1639,6 +1739,14 @@
       if (isRemoteMac && vddState !== "active") {
         if (!silent && percent > 0) showToast("已保存缩放偏好，开启虚拟屏后生效");
         return true;
+      }
+      if (windowsToMac && vddState === "active" && activeVddMode
+          && (percent > 200 || activeVddMode.scale > 200)) {
+        const mode = computeVddTargetMode(window.__HOMELOOK_APP__);
+        const updated = await postWindowAction(formatVddEnterAction(mode));
+        if (updated?.ok === true) activeVddMode = mode;
+        else if (!silent) showToast("Mac 虚拟屏缩放失败");
+        return updated?.ok === true;
       }
       const res = await postWindowAction("set_dpi_scale", { percent: clampDpiScale(percent) });
       if (res?.ok === true) return true;
@@ -1663,6 +1771,10 @@
           && ((fields.custom_width && !fields.custom_width.reportValidity())
               || (fields.custom_height && !fields.custom_height.reportValidity()))) return;
       if (nextSettings.scale_mode === "custom" && fields.scale_percent && !fields.scale_percent.reportValidity()) return;
+      // The Windows-to-Mac enhancer switch is session-local. It must not
+      // flip the user's global performance preset when changing other options.
+      const enhanceChanged = desktopEnhancer && nextSettings.video_enhancement !== desktopEnhanceEnabled;
+      if (desktopEnhancer) nextSettings.video_enhancement = draftStreamSettings.video_enhancement;
       const nonCoreKeys = new Set(["scale_mode", "scale_percent", "remote_dpi_scale"]);
       const coreChanged = Object.keys(fields).some(key =>
         !nonCoreKeys.has(key) && nextSettings[key] !== draftStreamSettings[key]);
@@ -1677,9 +1789,10 @@
       const scaleChanged = scaleModeChanged || scalePctChanged;
       const dpiChanged = !isSplitWindow
         && nextSettings.remote_dpi_scale !== draftStreamSettings.remote_dpi_scale;
-      if (!coreChanged && !scaleChanged && !dpiChanged && !micChanged && !micDevChanged && !padChanged) return closePopover();
+      const relaunchNeeded = coreChanged || micChanged || enhanceChanged;
+      if (!relaunchNeeded && !scaleChanged && !dpiChanged && !micDevChanged && !padChanged) return closePopover();
       const app = window.__HOMELOOK_APP__;
-      if ((coreChanged || micChanged) && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
+      if (relaunchNeeded && (!canSwitch(app) || openingSplit || vddBusy())) return showToast("请在画面稳定后重试");
       if (micChanged && mic && (globalThis.isSecureContext === false || !globalThis.navigator?.mediaDevices?.getUserMedia)) {
         refreshMicField();
         return showToast("当前窗口不支持麦克风");
@@ -1705,6 +1818,7 @@
         return showToast(coreChanged ? "保存串流设置失败" : "保存缩放设置失败");
       }
       if (coreChanged) useRelayFallback = false;
+      if (enhanceChanged) desktopEnhanceEnabled = !desktopEnhanceEnabled;
       draftStreamSettings = normalizeStreamDraft(res.streamSettings || { ...draftStreamSettings, ...patch });
       syncPerfModeGlobals(draftStreamSettings);
       applyDisplayScale(draftStreamSettings.scale_mode, draftStreamSettings.scale_percent);
@@ -1718,7 +1832,7 @@
         saveInputPrefs({ ...(micChanged ? { mic } : {}), ...(padChanged ? { gamepad } : {}) });
       }
       closePopover();
-      if (!coreChanged && !micChanged) {
+      if (!relaunchNeeded) {
         if (dpiChanged) {
           const ok = await applyRemoteDpiScale(draftStreamSettings.remote_dpi_scale, false);
           if (ok) {
@@ -1980,6 +2094,34 @@
       return displays;
     }
 
+    function alignInitialMacDisplay(app) {
+      if (!windowsToMac || !preAcquiredVdd || macVddChecked) return macVddResizing;
+      macVddChecked = true;
+      // A first visit has no cached OS. The handshake may have provisioned a
+      // generic 900p VDD or the full manual 4K mode. Correct it before /start.
+      const mode = computeVddTargetMode(app);
+      const [minW, minH] = ctx.macDesktopMin;
+      const relay = publicRelay && connectionPath() === "relay";
+      if (activeVddMode && activeVddMode.width >= minW && activeVddMode.height >= minH
+          && (!relay || (mode.width === activeVddMode.width && mode.height === activeVddMode.height
+            && mode.scale === activeVddMode.scale && mode.fps === activeVddMode.fps))) return false;
+      macVddResizing = true;
+      void postWindowAction(formatVddEnterAction(mode)).then(async result => {
+        if (closingSent || vddState !== "active") return;
+        if (result?.ok !== true) {
+          showToast("Mac 虚拟屏未能切换分辨率，已保留当前屏幕");
+          return;
+        }
+        activeVddMode = mode;
+        preAcquiredRelayVdd = relay;
+        try { await app.hostListView?._refreshApps?.(nativeHostUuid); } catch (_) {}
+      }).finally(() => {
+        macVddResizing = false;
+        displayListEnteredAt = 0;
+      });
+      return true;
+    }
+
     function findActiveVdd(app, cards, now, elapsed) {
       // After unlocking, the launcher may still carry the previous GPU while
       // the new monitor has not yet appeared. Give it two fresh enumerations.
@@ -2073,6 +2215,11 @@
       if (typeof createView === "function") {
         app._createStreamView = function(result, ...args) {
           if (!mayStartView(result)) return null;
+          // MoonlightWeb passes the original profile to _createStreamView
+          // (result, host, settings, ...). Give this view its real frame rate,
+          // size and renderer without mutating the next direct launch.
+          const media = viewOptions.get(result)?.media;
+          if (media && args[1]) args[1] = { ...args[1], ...media };
           const view = createView.call(this, result, ...args);
           bindView(view, result);
           return view;
@@ -2224,7 +2371,7 @@
       queuedDisplayId = null;
       launchAttemptAt = now;
       launchFailure = null;
-      retryCustomRelay = false;
+      retryRelayStart = false;
       fallbackAttemptAt = isFallback ? now : 0;
       activeViewRef = null;
       streamViewEnteredAt = viewConnectedAt = viewGapStartedAt = relaunchStartedAt = 0;
@@ -2258,12 +2405,13 @@
       // Keep a working VDD/curtain while retrying the same screen. Do this at
       // most once, before falling back to a different (possibly physical) display.
       const current = cachedDisplays[currentDisplayIdx];
-      if (!everStreamed && !useRelayFallback && retryCustomRelay && current && !vddBusy()
+      if (!everStreamed && !useRelayFallback && retryRelayStart && current && !vddBusy()
           && connectionPath() === "relay" && launchFailure?.retry !== false) {
         useRelayFallback = true;
         fallbackAttemptAt = now;
         queuedDisplayId = current.id;
-        showVeil("正在降低中继码率", "正在以 " + relayRateLabel + " 重试当前屏幕", false);
+        if (windowsToMac) showVeil("正在重试当前屏幕", "保持 1080p，暂时改用 20 帧", false);
+        else showVeil("正在降低中继码率", "正在以 " + relayRateLabel + " 重试当前屏幕", false);
         return stopForRecovery(app);
       }
       if (vddState === "entering") return failVirtualDisplay(app, vddTransition);
@@ -2459,17 +2607,22 @@
           }
         }
       }
-      if (relayAdaptive && publicRelay) {
+      let scale = clampDpiScale(draftStreamSettings.remote_dpi_scale);
+      if (windowsToMac) {
+        ({ width, height } = macDesktopSize(width, height, relayAdaptive, res === "custom", scale));
+      } else if (relayAdaptive && publicRelay) {
         ({ width, height } = publicRelaySize(res === "custom", width, height));
       } else if (relayAdaptive && height > 1080) {
         width = Math.max(640, Math.round((width * 1080) / height) & ~1);
         height = 1080;
       }
-      let scale = clampDpiScale(draftStreamSettings.remote_dpi_scale);
       if (isRemoteMac && scale === 0) {
         const dpr = window.devicePixelRatio || 1;
-        if (dpr >= 1.15) {
+        if (windowsToMac && relayAdaptive) {
+          scale = 150;
+        } else if (dpr >= 1.15) {
           scale = clampDpiScale(Math.round(dpr * 100));
+          if (windowsToMac) scale = Math.min(scale, 200);
         } else if (width >= 3200) {
           scale = 200;
         } else if (width >= 2400) {
@@ -4318,6 +4471,7 @@
         if (isSplitWindow) {
           display = physicals.find(card => card.id === targetDisplayId);
         } else if (vddState === "active") {
+          if (alignInitialMacDisplay(app)) return;
           display = findActiveVdd(app, cards, now, elapsed);
           if (!display && elapsed < 6000) return;
           if (!display) {

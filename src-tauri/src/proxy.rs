@@ -959,6 +959,28 @@ fn handshake_url_with_vdd_hint(
 }
 
 const PUBLIC_RELAY_SIZE: (u32, u32) = (1600, 900);
+const MAC_DESKTOP_MIN: (u32, u32) = (1920, 1080);
+
+// The handshake precedes OS discovery. For an unknown peer the client checks
+// the returned platform and corrects the VDD before starting the first stream.
+fn mac_desktop_hint(controller: &str, known_os: Option<&str>) -> bool {
+    controller == "windows" && known_os == Some("macos")
+}
+
+fn mac_desktop_size(width: u32, height: u32, relay: bool, custom: bool, dpi: u32) -> (u32, u32) {
+    let zoom = dpi.clamp(200, 300);
+    let min_w = (MAC_DESKTOP_MIN.0 * zoom / 200 + 1) & !1;
+    let min_h = (MAC_DESKTOP_MIN.1 * zoom / 200 + 1) & !1;
+    if relay && !custom {
+        return (min_w, min_h);
+    }
+    // A fit box can lose rows on ultrawide screens. Cover both dimensions,
+    // keeping the requested aspect ratio even when it is not 16:9.
+    let scale = (min_w as f64 / width as f64).max(min_h as f64 / height as f64);
+    let scale = if relay { scale } else { scale.max(1.0) };
+    let even = |n: u32| ((n as f64 * scale).round() as u32 + 1) & !1;
+    (even(width).clamp(min_w, 4096), even(height).clamp(min_h, 2560))
+}
 
 fn public_relay_size(custom: bool, width: u32, height: u32) -> (u32, u32) {
     let (max_w, max_h) = PUBLIC_RELAY_SIZE;
@@ -974,6 +996,7 @@ fn compute_handshake_vdd_hint(
     app: &AppHandle,
     cfg: &crate::host::PersistedConfig,
     public_relay: bool,
+    mac_desktop: bool,
 ) -> VddHint {
     let s = &cfg.stream_settings;
     let primary = app.primary_monitor().ok().flatten();
@@ -996,7 +1019,9 @@ fn compute_handshake_vdd_hint(
     };
     let mut fps = if s.fps == 0 { 60 } else { s.fps.clamp(30, 240) };
     if public_relay {
-        (width, height) = public_relay_size(s.resolution == "custom", width, height);
+        if !mac_desktop {
+            (width, height) = public_relay_size(s.resolution == "custom", width, height);
+        }
         // Capture every other refresh of a 60 Hz desktop for the 30 fps stream.
         fps = fps.min(60);
     } else if s.performance_mode == "latency"
@@ -1010,6 +1035,9 @@ fn compute_handshake_vdd_hint(
     }
     let scale = if crate::protocol::is_valid_remote_dpi_scale(s.remote_dpi_scale) && s.remote_dpi_scale > 0 {
         s.remote_dpi_scale
+    } else if public_relay && mac_desktop {
+        // 1920x1080 at 150% is a 1280x720 workspace backed by 2560x1440 pixels.
+        150
     } else if public_relay {
         100
     } else if dpr >= 1.75 {
@@ -1019,6 +1047,9 @@ fn compute_handshake_vdd_hint(
     } else {
         100
     };
+    if mac_desktop {
+        (width, height) = mac_desktop_size(width, height, public_relay, s.resolution == "custom", scale);
+    }
     VddHint {
         width,
         height,
@@ -1366,10 +1397,13 @@ pub async fn connect_to_remote(
                     .any(|def| lower == *def)
                     || lower == "udp://easytier.weiai.org.cn:11010"
             });
+        let known_os = cfg.recent_peers.iter().find(|peer| peer.device_id == device_id)
+            .map(|peer| peer.os.as_str());
+        let mac_desktop = mac_desktop_hint(std::env::consts::OS, known_os);
         let cap_public_relay_vdd = !lan_direct
             && using_public_relay
-            && cfg.stream_settings.quality_preset != "custom";
-        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg, cap_public_relay_vdd));
+            && (mac_desktop || cfg.stream_settings.quality_preset != "custom");
+        let vdd_hint = Some(compute_handshake_vdd_hint(app, &cfg, cap_public_relay_vdd, mac_desktop));
         let hs = wait_for_remote_handshake_with_hint(
             session_state, device_id, generation, fwd_hs, passcode, &session_id, vdd_hint, &mut cancel_rx,
         ).await?;
@@ -1433,6 +1467,7 @@ pub async fn connect_to_remote(
                 "mediaPort": tunnel.media,
                 "tunnel": true,
                 "usingPublicRelay": using_public_relay,
+                "lanDirect": lan_direct,
                 "stunProxyHijack": stun_proxy_hijack,
                 "route": initial_route,
                 "hostName": hs.hostname,
@@ -1697,6 +1732,7 @@ fn windows_virtual_display(name: &str) -> bool {
 
 fn build_direct_stream_init_js(hl_ctx_json: &str, mut stream_settings: Value) -> String {
     stream_settings["publicRelaySize"] = json!(PUBLIC_RELAY_SIZE);
+    stream_settings["macDesktopMin"] = json!(MAC_DESKTOP_MIN);
     stream_settings["maxPng"] = json!(MAX_CLIPBOARD_IMAGE_BYTES);
     stream_settings["maxUpload"] = json!(crate::transfer::MAX_UPLOAD_BYTES);
     let stream_settings_json = &stream_settings.to_string();
@@ -3273,14 +3309,18 @@ fn rewrite_moonlight_asset(path_only: &str, raw: &[u8]) -> Option<Vec<u8>> {
                 "        settings.hdr_enabled = cap.ok && !this._nativeHdrDeclined;",
                 "        settings.hdr_enabled = (window.__HOMELOOK_PROXY__ ? settings.hdr_enabled === true && !settings.chroma_444_enabled : true) && cap.ok && !this._nativeHdrDeclined;",
             )
-            // Release builds resolve saved enhancer choices to 'auto'. Apply the
-            // public relay override only to its own view and keep MediaTrack off.
+            // Release builds discard the saved algorithm. Use the choice made
+            // for this launch (including standby views). MediaTrack has no canvas.
             .replace(
                 "const videoEnhancementAlgo = launchEnhancerAlgo(",
-                r#"const hlRelayEnhance = internalTransport !== 'webrtc-media'
-            && window.__HOMELOOK_RELAY_ENHANCE__?.(result) === true;
-        if (hlRelayEnhance) videoEnhancement = 'on';
-        const videoEnhancementAlgo = hlRelayEnhance ? 'mwsr-dbq' : launchEnhancerAlgo("#,
+                r#"const hlEnhancer = internalTransport !== 'webrtc-media'
+            && window.__HOMELOOK_VIEW_ENHANCER__?.(result);
+        if (hlEnhancer) videoEnhancement = 'on';
+        const videoEnhancementAlgo = hlEnhancer || launchEnhancerAlgo("#,
+            )
+            .replace(
+                "fpsAuto: this._fpsAuto === true,",
+                "fpsAuto: this._fpsAuto === true && !window.__HOMELOOK_VIEW_FPS_CAPPED__?.(result),",
             )
             .replace(
                 "MoonlightApp.init();",
@@ -3593,6 +3633,12 @@ window.__HOMELOOK_APP__?.init();"#,
             // With swapped keys the physical Command key presents as Ctrl.
             // Keep macOS paste detection and missing-keyup handling on Command.
             let mut script = format!("{before}{timer}{body}25000);{rest}")
+                // WebGPU's quality kernel supports a QP-sensitive input pass as
+                // well as its final sharpening pass. Leave fine detail alone at low QP.
+                .replace(
+                    "this._mwsrDeblock = algo === 'mwsr' ? mwsrDeblock : null;",
+                    "this._mwsrDeblock = algo === 'mwsr-q' && globalThis.__HOMELOOK_MAC_DESKTOP__ ? 'qp' : algo === 'mwsr' ? mwsrDeblock : null;",
+                )
                 .replace("this._appleKeyboard ? e.metaKey && !e.ctrlKey : e.ctrlKey",
                     "this._appleKeyboard && !e.hlSwapped ? e.metaKey && !e.ctrlKey : e.ctrlKey")
                 .replace("this._appleKeyboard && e.metaKey && !StreamView.MODIFIER_CODES.has(e.code)",
@@ -3781,6 +3827,24 @@ mod tests {
         assert!(!has_conflicting_public_ipv4s(duplicate));
         assert!(!has_conflicting_public_ipv4s(b"{}"));
         assert!(!has_conflicting_public_ipv4s(b"not-json"));
+    }
+
+    #[test]
+    fn windows_requests_a_full_hd_mac_desktop_before_the_first_frame() {
+        assert!(!mac_desktop_hint("windows", None));
+        assert!(mac_desktop_hint("windows", Some("macos")));
+        assert!(!mac_desktop_hint("macos", Some("windows")));
+        assert!(!mac_desktop_hint("windows", Some("windows")));
+        assert_eq!(mac_desktop_size(3840, 2160, true, false, 150), (1920, 1080));
+        assert_eq!(mac_desktop_size(1500, 900, true, true, 150), (1920, 1152));
+        assert_eq!(mac_desktop_size(2560, 1600, true, true, 150), (1920, 1200));
+        assert_eq!(mac_desktop_size(1280, 720, false, false, 150), (1920, 1080));
+        assert_eq!(mac_desktop_size(3840, 2160, false, false, 150), (3840, 2160));
+        let (w, h) = mac_desktop_size(1920, 1080, true, false, 300);
+        let zoomed = crate::native_ui::compute_macos_hidpi_layout(w, h, 60, 300);
+        assert_eq!((zoomed.pixel_width, zoomed.pixel_height), (1920, 1080));
+        let layout = crate::native_ui::compute_macos_hidpi_layout(1920, 1080, 60, 150);
+        assert_eq!((layout.pixel_width, layout.pixel_height), (2560, 1440));
     }
 
     #[test]
@@ -4543,9 +4607,11 @@ const vm = require('node:vm');
                 .unwrap_or_else(|| panic!("{web_path} was not rewritten by rewrite_moonlight_asset"));
             let code = String::from_utf8(rewritten).unwrap();
             if web_path == "/js/app.js" {
-                assert!(code.contains("window.__HOMELOOK_RELAY_ENHANCE__?.(result)"));
+                assert!(code.contains("window.__HOMELOOK_VIEW_ENHANCER__?.(result)"));
+                assert!(code.contains("window.__HOMELOOK_VIEW_FPS_CAPPED__?.(result)"));
             }
             if web_path == "/js/ui/StreamView.js" {
+                assert!(code.contains("globalThis.__HOMELOOK_MAC_DESKTOP__ ? 'qp'"));
                 assert!(
                     !code.contains("IS_WEBKIT"),
                     "rewritten StreamView.js must not reference unimported IS_WEBKIT"
